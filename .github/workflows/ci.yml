@@ -130,7 +130,7 @@ jobs:
           # `WLR_COVERAGE_BINDINGS` that is not a file.
           export CARGO_TARGET_DIR="$PWD/target/coverage-allfeatures"
           cargo build -p wlr-sys --all-features
-          bindings=$(find "$CARGO_TARGET_DIR/debug/build" -maxdepth 3 -name bindings.rs \
+          bindings=$(find "$CARGO_TARGET_DIR/debug/build" -maxdepth 4 -name bindings.rs \
             -path '*wlr-sys*' | head -1)
           if [ -z "$bindings" ]; then
             echo "::error::no wlr-sys bindings.rs under $CARGO_TARGET_DIR"
@@ -166,7 +166,7 @@ jobs:
           # Isolation answers the question by construction instead.
           export CARGO_TARGET_DIR="$PWD/target/coverage-nodefault"
           cargo build -p wlr-sys --no-default-features
-          bindings=$(find "$CARGO_TARGET_DIR/debug/build" -maxdepth 3 -name bindings.rs \
+          bindings=$(find "$CARGO_TARGET_DIR/debug/build" -maxdepth 4 -name bindings.rs \
             -path '*wlr-sys*' | head -1)
           if [ -z "$bindings" ]; then
             echo "::error::no wlr-sys bindings.rs under $CARGO_TARGET_DIR"
@@ -237,7 +237,7 @@ jobs:
       - name: Committed bindings snapshot is current
         run: |
           cargo build -p wlr-sys --all-features
-          latest=$(find target/debug/build -maxdepth 3 -name bindings.rs -path '*wlr-sys*' \
+          latest=$(find target/debug/build -maxdepth 4 -name bindings.rs -path '*wlr-sys*' \
             -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
           diff -u crates/wlr-sys/prebuilt/bindings-docsrs.rs "$latest" || {
             echo "::error::prebuilt/bindings-docsrs.rs is stale; see docs/RELEASING.md"
