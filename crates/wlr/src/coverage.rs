@@ -859,7 +859,9 @@ pub fn workspace_root(start: &Path) -> Result<PathBuf, String> {
 ///
 /// `WLR_COVERAGE_BINDINGS` wins when set, so a caller that just ran a specific
 /// feature configuration can point at exactly its output. Otherwise the newest
-/// `target/*/build/wlr-sys-*/out/bindings.rs` is used.
+/// `bindings.rs` under `target/*/build/` is used, in either of Cargo's build
+/// layouts: `wlr-sys-<hash>/out/` (the original one) or `wlr-sys/<hash>/out/`
+/// (the one newer Cargo writes).
 ///
 /// mtime is compared only *between* candidate `bindings.rs` files, never against
 /// a source file: every file in a freshly created git worktree carries the
@@ -893,18 +895,31 @@ pub fn find_bindings(workspace_root: &Path) -> Result<PathBuf, String> {
         };
         for dir in dirs.flatten() {
             let name = dir.file_name();
-            if !name.to_string_lossy().starts_with("wlr-sys-") {
-                continue;
-            }
-            let candidate = dir.path().join("out/bindings.rs");
-            let Ok(meta) = fs::metadata(&candidate) else {
+            let name = name.to_string_lossy();
+            // Each entry is a build-script output directory holding `out/`.
+            let unit_dirs: Vec<PathBuf> = if name == "wlr-sys" {
+                // Newer layout: `build/wlr-sys/<hash>/out/`.
+                let Ok(units) = fs::read_dir(dir.path()) else {
+                    continue;
+                };
+                units.flatten().map(|unit| unit.path()).collect()
+            } else if name.starts_with("wlr-sys-") {
+                // Original layout: `build/wlr-sys-<hash>/out/`.
+                vec![dir.path()]
+            } else {
                 continue;
             };
-            let Ok(mtime) = meta.modified() else {
-                continue;
-            };
-            if best.as_ref().is_none_or(|(best_at, _)| mtime > *best_at) {
-                best = Some((mtime, candidate));
+            for unit in unit_dirs {
+                let candidate = unit.join("out/bindings.rs");
+                let Ok(meta) = fs::metadata(&candidate) else {
+                    continue;
+                };
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(best_at, _)| mtime > *best_at) {
+                    best = Some((mtime, candidate));
+                }
             }
         }
     }
