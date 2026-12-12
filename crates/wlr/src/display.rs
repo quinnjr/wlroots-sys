@@ -43,7 +43,111 @@ impl Display {
         Ok(Display { raw })
     }
 
+    /// Create a Wayland socket with the first free `wayland-N` name and
+    /// return that name.
+    ///
+    /// The name is what a client's `WAYLAND_DISPLAY` must be set to. libwayland
+    /// owns the returned string for the display's life, so it is copied out
+    /// rather than borrowed — a `&str` tied to `&self` would be a lifetime
+    /// this crate cannot actually prove.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Operation`] if libwayland could not bind any socket name,
+    /// which in practice means `XDG_RUNTIME_DIR` is unset or full.
+    pub fn add_socket_auto(&self) -> Result<String> {
+        use sys::wayland_sys::ffi_dispatch;
+        // `allow`, not `expect`: unused only under the `dlopen` expansion of
+        // `ffi_dispatch!`. See the identical comment on `Display::new`.
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        // SAFETY: `self` is live, so its display is.
+        let name = unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_add_socket_auto,
+                self.raw.as_ptr()
+            )
+        };
+        if name.is_null() {
+            return Err(Error::Operation("wl_display_add_socket_auto"));
+        }
+        // SAFETY: libwayland returned a non-null, NUL-terminated C string that
+        // it owns for the display's life; this reads it and copies it out
+        // before returning, and never frees it.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) };
+        Ok(name.to_string_lossy().into_owned())
+    }
+
+    /// Push queued protocol messages out to every client.
+    ///
+    /// Necessary on every turn of a hand-driven loop, and easy to forget:
+    /// libwayland's own `wl_display_run` does this for you, but this crate
+    /// drives `wl_event_loop_dispatch` directly, so nothing else will.
+    /// [`Backend::run_all`](crate::Backend::run_all) calls it once per turn,
+    /// which is why a consumer using that entry point never has to.
+    ///
+    /// Reports per-client flush failures by killing the offending client, and
+    /// returns nothing about them to the caller — so `Some(())` means the
+    /// flush ran, not that every client survived it.
+    ///
+    /// `None`, having done nothing, while a handler or a scene borrow is on
+    /// this thread's stack. That killing *is* the reason: disassembling
+    /// `wl_display_flush_clients` shows it calling `wl_client_destroy`
+    /// directly for any client whose socket errors with anything but `EAGAIN`
+    /// — a crashed or exited client, which is routine — and this crate parents
+    /// client surfaces into the scene, so that frees scene nodes. A handler
+    /// holding a `SceneNode<'_>`, or a `with_node` closure, is then holding a
+    /// dangling one:
+    ///
+    /// ```ignore
+    /// rt.with_node(id, |n| { display.flush_clients(); n.position() })
+    /// ```
+    ///
+    /// No `unsafe` anywhere in that. It is the same hazard as driving the
+    /// event loop from inside a handler, by a different route:
+    /// [`EventLoop::dispatch`](crate::EventLoop::dispatch) and
+    /// [`Backend::run_all`](crate::Backend::run_all) refuse for it, and this
+    /// is the third door onto the same room — the one that does not look like
+    /// a loop at all, which is why it stayed open longest.
+    ///
+    /// A hand-driven loop is unaffected: it flushes between turns, not from
+    /// inside a handler.
+    pub fn flush_clients(&self) -> Option<()> {
+        if crate::dispatch::in_handler() {
+            return None;
+        }
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        // SAFETY: `self` is live, so its display is.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_flush_clients,
+                self.raw.as_ptr()
+            )
+        };
+        Some(())
+    }
+
+    /// The raw display, for the one in-crate caller that has to compare it
+    /// against a backend's event loop.
+    pub(crate) fn as_ptr(&self) -> *mut sys::wl_display {
+        self.raw.as_ptr()
+    }
+
     /// The display's event loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if libwayland reports that this display has no event loop.
+    /// Unreachable in normal use: `wl_display_create` creates the loop and
+    /// libwayland never tears it down separately, so a null here would mean
+    /// libwayland broke its own contract. Threading it through a [`Result`]
+    /// every caller would have to unwrap would be the worse trade.
     pub fn event_loop(&self) -> EventLoop<'_> {
         use sys::wayland_sys::ffi_dispatch;
         // `allow`, not `expect`: unused only under the `dlopen` expansion of
@@ -83,9 +187,41 @@ impl Drop for Display {
         #[allow(unused_imports)]
         use sys::wayland_sys::server::*;
 
-        // SAFETY: we own this display and destroy it exactly once, here, as
-        // the display goes out of scope.
+        // Destroy every still-connected client BEFORE the display, which is
+        // the teardown order every wlroots compositor follows (`tinywl`, sway)
+        // and which `wl_display_destroy` alone does not give us.
+        //
+        // The hazard it closes is a use-after-free during teardown. A number
+        // of seat-scoped protocol objects — a `wlr_data_control_device_v1`, a
+        // `zwp_virtual_keyboard_v1`, a `zwp_relative_pointer_v1`, a
+        // `zwp_locked/confined_pointer_v1` — are *client resources* linked into
+        // a list owned by their *manager global*. Each manager frees itself
+        // from its own `display_destroy` listener, and `wlr_seat_destroy` frees
+        // the devices from its own `events.destroy`; both listeners fire from
+        // inside `wl_display_destroy`, in registration order. Because the seat
+        // is created after those managers, its listener runs *after* they have
+        // already `free()`d themselves, so each device's seat-destroy handler
+        // then `wl_list_remove`s itself out of a manager list that now lives in
+        // freed heap — a write through a dangling pointer. It is normally
+        // silent (the freed block is not yet reused), but any allocation churn
+        // during teardown — e.g. the output-management manager's config/heads —
+        // can reuse that block first and turn the stray write into glibc heap
+        // corruption ("corrupted double-linked list").
+        //
+        // `wl_display_destroy_clients` destroys those client resources first,
+        // while their managers are still alive, so every device unlinks from a
+        // live list. By the time `wl_display_destroy` fires the manager and
+        // seat destroy listeners there are no device children left to dangle.
+        //
+        // SAFETY: we own this display and destroy it exactly once, here, as the
+        // display goes out of scope; `destroy_clients` immediately precedes it
+        // on the same live pointer, as libwayland requires.
         unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_destroy_clients,
+                self.raw.as_ptr()
+            );
             ffi_dispatch!(
                 sys::wayland_sys::server::wayland_server_handle(),
                 wl_display_destroy,
@@ -102,20 +238,6 @@ pub struct EventLoop<'d> {
 }
 
 impl<'d> EventLoop<'d> {
-    /// Re-borrow a loop pointer this crate already holds.
-    ///
-    /// # Safety
-    ///
-    /// `raw` must name a live `wl_event_loop` belonging to a display that
-    /// outlives `'d`. [`Backend`](crate::Backend) is the only caller: it keeps
-    /// the pointer it was created from, and its own `'d` is that display's.
-    pub(crate) unsafe fn from_raw(raw: NonNull<sys::wl_event_loop>) -> EventLoop<'d> {
-        EventLoop {
-            raw,
-            _display: PhantomData,
-        }
-    }
-
     pub(crate) fn as_ptr(&self) -> *mut sys::wl_event_loop {
         self.raw.as_ptr()
     }
@@ -186,6 +308,7 @@ mod tests {
     /// the "rather than the display's own" half of the claim above.
     #[test]
     fn a_display_yields_a_non_null_event_loop() {
+        let _guard = crate::test_support::test_display_guard();
         let display = Display::new().expect("wl_display_create failed");
         let loop_ = display.event_loop();
         assert_ne!(
@@ -200,11 +323,39 @@ mod tests {
     /// for handlers must not catch it.
     #[test]
     fn dispatching_outside_a_handler_is_allowed() {
+        let _guard = crate::test_support::test_display_guard();
         let display = Display::new().expect("wl_display_create failed");
         assert_eq!(
             display.event_loop().dispatch(0),
             Ok(()),
             "no handler is running, so there is nothing to refuse"
         );
+    }
+
+    /// The socket name is the thing a client's `WAYLAND_DISPLAY` is set to,
+    /// so it has to come back as an owned, non-empty `wayland-N`.
+    #[test]
+    fn a_display_can_bind_an_automatic_socket() {
+        let _guard = crate::test_support::test_display_guard();
+        let display = Display::new().expect("wl_display_create failed");
+        match display.add_socket_auto() {
+            Ok(name) => assert!(
+                name.starts_with("wayland-"),
+                "libwayland names automatic sockets wayland-N, got {name:?}"
+            ),
+            // CI containers without an XDG_RUNTIME_DIR cannot bind at all,
+            // and that is a property of the machine rather than of this code.
+            Err(e) => assert_eq!(e, Error::Operation("wl_display_add_socket_auto")),
+        }
+    }
+
+    /// Flushing with no clients connected must be a harmless no-op rather
+    /// than a fault — `run_all` calls it on every single turn.
+    #[test]
+    fn flushing_a_clientless_display_is_harmless() {
+        let _guard = crate::test_support::test_display_guard();
+        let display = Display::new().expect("wl_display_create failed");
+        display.flush_clients();
+        display.flush_clients();
     }
 }

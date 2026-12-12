@@ -1,0 +1,3057 @@
+# Symbols the safe `wlr` API deliberately does not cover — yet, or ever.
+#
+# `reason = "not-yet"` rows are the backlog: 100% coverage is defined as this
+# file containing none of them. Every other reason is a permanent decision and
+# needs no milestone. See README.md in this directory before editing.
+#
+# A `not-yet` row whose symbol already appears in a `sys::` use under
+# `crates/wlr/src` fails `cargo test -p wlr --test coverage_audit`: the wrapper
+# exists, so the row belongs in wrapped.toml. Move it in the same commit as the
+# wrapper.
+
+[[waived]]
+symbol    = "wlr_addon_set"
+reason    = "interface-impl-only"
+note      = "Only an object that owns its own addon set calls these; nothing in wlr does."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_addon_set_finish"
+reason    = "interface-impl-only"
+note      = "Only an object that owns its own addon set calls these; nothing in wlr does."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_addon_set_init"
+reason    = "interface-impl-only"
+note      = "Only an object that owns its own addon set calls these; nothing in wlr does."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_allocator_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_allocator_interface"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_alpha_modifier_surface_v1_state"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_alpha_modifier_v1"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_alpha_modifier_v1_create"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_alpha_modifier_v1_get_surface_state"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_backend_commit"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_destroy"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_get_drm_fd"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_drm"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_headless"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_libinput"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_multi"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_wl"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_is_x11"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_output_state"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_backend_test"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_lock"
+reason    = "internal"
+note      = "buffers arrive already owned (allocator hands out producer refs, swapchain hands out locked consumer refs); the crate never takes an extra lock on a borrowed buffer, so wlr_buffer_lock is unreachable."
+
+[[waived]]
+symbol    = "wlr_buffer_register_resource_interface"
+reason    = "not-yet"
+note      = "Installs a process-global wl_buffer vtable (wlr/interfaces/wlr_buffer.h) — the custom-vtable class M13 collects; also needs a public wl_resource surface the crate does not have."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_resource_interface"
+reason    = "not-yet"
+note      = "The vtable struct wlr_buffer_register_resource_interface takes; has no meaning apart from that registration, so it moves with it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_buffer_try_from_resource"
+reason    = "not-yet"
+note      = "Takes a client-supplied `struct wl_resource *`; the crate exposes no wl_resource publicly, so it needs M10's client-buffer plumbing."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_button_state"
+reason    = "internal"
+note      = "Button state is read as wl_pointer_button_state off wlr_pointer_button_event; the wlr_button_state enum is never named."
+
+[[waived]]
+symbol    = "wlr_client_buffer"
+reason    = "internal"
+note      = "opaque to the safe API; a client buffer is viewed through its first-field base wlr_buffer (Buffer) and the scene objects holding that buffer, so the struct itself is never named."
+
+[[waived]]
+symbol    = "wlr_client_buffer_get"
+reason    = "not-yet"
+note      = "A downcast that returns NULL for anything but a client buffer, and every Buffer reachable today is compositor-produced; needs M10's wlr_surface.buffer source."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_create"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_features"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_options"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_primaries_from_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_primaries_list_from_renderer"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_primaries_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_set_surface_preferred_image_description"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_transfer_function_from_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_transfer_function_list_from_renderer"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_manager_v1_transfer_function_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_manager_v1"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_manager_v1_create"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_manager_v1_create_with_renderer"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_alpha_mode_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_chroma_location_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_coeffs_and_range"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_color_encoding_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_color_range_to_wlr"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_get_surface_state"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_options"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_color_representation_v1_surface_state"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_compositor_set_renderer"
+reason    = "not-yet"
+note      = "Tied to renderer-ownership design — which component owns and may re-point the compositor's renderer — the same bucket as begin_render_pass; re-homed to M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_cursor_detach_input_device"
+reason    = "internal"
+note      = "Devices stay attached for their whole life; removal is destroy-driven (on_input_destroy forgets, never detaches)."
+
+[[waived]]
+symbol    = "wlr_cursor_map_input_to_output"
+reason    = "internal"
+note      = "Every device attaches to the whole layout at create_seat (T4: per-output mapping would strand multi-output cursors); mapping fns are never issued."
+
+[[waived]]
+symbol    = "wlr_cursor_map_input_to_region"
+reason    = "internal"
+note      = "Every device attaches to the whole layout at create_seat; region mapping is never issued."
+
+[[waived]]
+symbol    = "wlr_cursor_set_buffer"
+reason    = "superseded-by"
+note      = "The single image path is wlr_cursor_set_xcursor (Runtime::set_cursor_shape); per-buffer sets are never issued."
+
+[[waived]]
+symbol    = "wlr_cursor_set_surface"
+reason    = "superseded-by"
+note      = "The single image path is wlr_cursor_set_xcursor (Runtime::set_cursor_shape); per-surface sets are never issued."
+
+[[waived]]
+symbol    = "wlr_cursor_state"
+reason    = "internal"
+note      = "Opaque to the crate: x/y are own-tracked (CursorState.mapped_output plus the warp path, T1 ruling); the struct type itself is never named."
+
+[[waived]]
+symbol    = "wlr_cursor_unset_image"
+reason    = "superseded-by"
+note      = "Images change by setting another xcursor, never by unsetting (Runtime::set_cursor_shape persists until focus moves)."
+
+[[waived]]
+symbol    = "wlr_cursor_warp"
+reason    = "superseded-by"
+note      = "Runtime::warp_cursor uses wlr_cursor_warp_closest, which moves unconditionally; warp no-ops out-of-bounds by design."
+
+[[waived]]
+symbol    = "wlr_damage_ring_buffer"
+reason    = "internal"
+note      = "damage-ring internals driven through wlr_scene_output_commit, which the crate already wraps."
+
+[[waived]]
+symbol    = "wlr_data_control_device_v1"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_control_device_v1_destroy"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_device_manager"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_offer"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_offer_type"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_accept"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_destroy"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_dnd_action"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_dnd_drop"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_dnd_finish"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_impl"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_init"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_data_source_send"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_device"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_device_change_event"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_device_change_type"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_device_hotplug_event"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_direction"
+reason    = "internal"
+note      = "Bitflags for wlr_output_layout_adjacent_output, itself internal (M5 audit: the crate maintains its own layout, exposing only output_layout_box); no other consumer."
+
+[[waived]]
+symbol    = "wlr_dmabuf_v1_buffer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_dmabuf_v1_buffer_try_from_buffer_resource"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drag_create"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_drag_drop_event"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_drag_grab_type"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_drag_icon"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_drag_motion_event"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_drm"
+reason    = "not-yet"
+note      = "types/wlr_drm.h: the legacy wl_drm global, not the DRM backend."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_backend"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_backend_get_non_master_fd"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_backend_get_parent"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_buffer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_buffer_try_from_resource"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_connector_add_mode"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_connector_get_id"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_connector_get_panel_orientation"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_create"
+reason    = "not-yet"
+note      = "types/wlr_drm.h: the legacy wl_drm global, not the DRM backend."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_create_lease"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_format_finish"
+reason    = "superseded-by"
+note      = "DrmFormat owns its modifiers as a Vec, so this would free Rust's memory; a C-owned format belongs to a set or a swapchain, which frees it with wlr_drm_format_set_finish / wlr_swapchain_destroy."
+
+[[waived]]
+symbol    = "wlr_drm_lease"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_connector_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_device_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_request_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_request_v1_grant"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_request_v1_reject"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_terminate"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1_manager"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1_manager_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1_manager_offer_output"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1_manager_withdraw_output"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_lease_v1_revoke"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_drm_mode_get_info"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_drm_syncobj_merger"
+reason    = "not-yet"
+note      = "Opaque, and reachable only as a field of wlr_linux_drm_syncobj_v1_surface_state — no constructor, no functions. Belongs to that protocol, not to render/drm_syncobj.h."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_export_dmabuf_frame_v1"
+reason    = "deprecated"
+note      = "wlroots documents it as superseded by ext-image-copy-capture-v1, wrapped in M10."
+
+[[waived]]
+symbol    = "wlr_export_dmabuf_manager_v1"
+reason    = "deprecated"
+note      = "wlroots documents it as superseded by ext-image-copy-capture-v1, wrapped in M10."
+
+[[waived]]
+symbol    = "wlr_export_dmabuf_manager_v1_create"
+reason    = "deprecated"
+note      = "wlroots documents it as superseded by ext-image-copy-capture-v1, wrapped in M10."
+
+[[waived]]
+symbol    = "wlr_ext_data_control_device_v1"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_ext_data_control_device_v1_destroy"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_ext_data_control_manager_v1"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_ext_data_control_manager_v1_create"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_ext_foreign_toplevel_handle_v1_from_resource"
+reason    = "not-yet"
+note      = "Re-homed to M13: exists for custom protocol impls; the crate gets identity from callbacks, not resources."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_ext_foreign_toplevel_image_capture_source_manager_v1"
+reason    = "not-yet"
+note      = "Re-homed to M10: depends on ext-image-capture."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_foreign_toplevel_image_capture_source_manager_v1_create"
+reason    = "not-yet"
+note      = "Re-homed to M10: depends on ext-image-capture."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request"
+reason    = "not-yet"
+note      = "Re-homed to M10: depends on ext-image-capture."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept"
+reason    = "not-yet"
+note      = "Re-homed to M10: depends on ext-image-capture."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_create_resource"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_create_with_scene_node"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_cursor"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_cursor_finish"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_cursor_init"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_finish"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_frame_event"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_from_resource"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_init"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_interface"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_capture_source_v1_set_constraints_from_swapchain"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_frame_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_frame_v1_copy_buffer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_frame_v1_fail"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_frame_v1_ready"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_manager_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_manager_v1_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_image_copy_capture_session_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_output_image_capture_source_manager_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_ext_output_image_capture_source_manager_v1_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol = "wlr_foreign_toplevel_handle_v1_output"
+reason = "internal"
+note   = "wlroots' per-output bookkeeping node for a toplevel. The crate names an output through Output and only calls output_enter/output_leave, so this struct is never addressed."
+[[waived]]
+symbol    = "wlr_gamma_control_manager_v1_get_control"
+reason    = "internal"
+note      = "Manual non-scene gamma driving; the scene integration applies ramps automatically, so the crate never names a control object."
+
+[[waived]]
+symbol    = "wlr_gamma_control_v1"
+reason    = "internal"
+note      = "Manual non-scene gamma driving; the scene integration applies ramps automatically, so the crate never names a control object."
+
+[[waived]]
+symbol    = "wlr_gamma_control_v1_apply"
+reason    = "internal"
+note      = "Manual non-scene gamma driving; the scene integration applies ramps automatically."
+
+[[waived]]
+symbol    = "wlr_gamma_control_v1_get_color_transform"
+reason    = "internal"
+note      = "Manual non-scene gamma driving; the color-transform type (M12) does not change this, the crate never drives gamma manually."
+
+[[waived]]
+symbol    = "wlr_gamma_control_v1_send_failed_and_destroy"
+reason    = "internal"
+note      = "Manual non-scene gamma driving; the scene integration signals failed itself."
+
+[[waived]]
+symbol    = "wlr_headless_add_output"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_headless_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_image_description_v1_data"
+reason    = "not-yet"
+note      = "Colour-management protocol; layered on M5's render/color.h types."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_input_device_get_virtual_keyboard"
+reason    = "internal"
+note      = "on_new_input dispatches on the wlr_input_device type field directly; virtual keyboards resolve through their own creation signal, never by probing a device."
+
+[[waived]]
+symbol    = "wlr_input_device_is_libinput"
+reason    = "internal"
+note      = "on_new_input dispatches on the wlr_input_device type field directly; the predicate helpers are never named."
+
+[[waived]]
+symbol    = "wlr_input_device_is_wl"
+reason    = "internal"
+note      = "on_new_input dispatches on the wlr_input_device type field directly; the predicate helpers are never named."
+
+[[waived]]
+symbol    = "wlr_input_device_is_x11"
+reason    = "internal"
+note      = "on_new_input dispatches on the wlr_input_device type field directly; the predicate helpers are never named."
+
+[[waived]]
+symbol    = "wlr_keyboard_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_keyboard_grab_interface"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_group_add_keyboard"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_group_from_wlr_keyboard"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_group_remove_keyboard"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_keyboard_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_keyboard_keymaps_match"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_keysym_to_pointer_button"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_keysym_to_pointer_motion"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_led"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_led_update"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_modifiers"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_notify_key"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_keyboard_notify_modifiers"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+
+[[waived]]
+symbol    = "wlr_layer_surface_v1_from_resource"
+reason    = "not-yet"
+note      = "Client-driven identity; custom protocol implementations belong to the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_layer_surface_v1_state"
+reason    = "internal"
+note      = "The layer surface's state struct, read field by field through LayerSurface accessors."
+
+[[waived]]
+symbol    = "wlr_layer_surface_v1_state_field"
+reason    = "internal"
+note      = "Bitmask naming which layer fields a commit changed; never inspected."
+
+[[waived]]
+symbol    = "wlr_libinput_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_libinput_get_device_handle"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_libinput_get_tablet_tool_handle"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_add_tranche"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1_compiled"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1_finish"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1_init_options"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1_init_with_options"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_feedback_v1_tranche"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_v1_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_v1_create_with_renderer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_v1_set_check_dmabuf_callback"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_dmabuf_v1_set_surface_feedback"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_manager_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_manager_v1_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_surface_v1_state"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_v1_get_surface_state"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_v1_state_add_release_point"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_multi_backend_add"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_multi_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_multi_backend_remove"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_multi_for_each_backend"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_multi_is_empty"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_output_add_software_cursors_to_render_pass"
+reason    = "not-yet"
+note      = "Custom frame-loop path; sound wrapping needs the reentrancy guard keyed to the output runtime-owned renderer (Runtime keeps only the raw pointer, no owning Renderer handle exists) plus a borrow model for the output-internal buffer. Revisit with a renderer-handle ownership design (M13)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_begin_render_pass"
+reason    = "not-yet"
+note      = "Custom frame-loop path; sound wrapping needs the reentrancy guard keyed to the output runtime-owned renderer (Runtime keeps only the raw pointer, no owning Renderer handle exists) plus a borrow model for the output-internal buffer. Revisit with a renderer-handle ownership design (M13)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_configuration_v1_build_state"
+reason    = "not-yet"
+note      = "Returns backend-commit states for wlr_backend_test/commit; wrap as one unit in M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_configure_primary_swapchain"
+reason    = "not-yet"
+note      = "Backend-internal primary-buffer plumbing; out-param swapchain allocator ownership needs the allocator-lifetime model from M13 backends work."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_create_global"
+reason    = "internal"
+note      = "Backend-internal advertising; backends self-manage output globals on output creation."
+
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_destroy"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_destroy_global"
+reason    = "internal"
+note      = "Backend-internal advertising; backends self-manage output globals."
+
+
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_image_description"
+reason    = "not-yet"
+note      = "Colorimetry image description type (M12), with set_image_description."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_output_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+
+
+
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_layout_adjacent_output"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_closest_point"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_contains_point"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_destroy"
+reason    = "internal"
+note      = "wlroots destroys the layout itself on display death (its own destroy listener; see Runtime layout docs); never called directly."
+
+[[waived]]
+symbol    = "wlr_output_layout_farthest_output"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_get"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_get_center_output"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_intersects"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_output"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_output_at"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_output_coords"
+reason    = "internal"
+note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
+
+[[waived]]
+symbol    = "wlr_output_layout_remove"
+reason    = "internal"
+note      = "outputs leave the layout via display teardown only; per-output removal is never needed (see layout docs)."
+
+
+
+[[waived]]
+symbol    = "wlr_output_mode_aspect_ratio"
+reason    = "internal"
+note      = "Descriptive field of wlr_output_mode with no consumer: Mode copies its fields without retaining aspect, and adding a field would break the published struct."
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_state_set_color_transform"
+reason    = "not-yet"
+note      = "Needs the color-transform type (M12)."
+milestone = "M12"
+
+
+[[waived]]
+symbol    = "wlr_output_state_set_image_description"
+reason    = "not-yet"
+note      = "Needs the image-description type (M12)."
+milestone = "M12"
+
+
+
+[[waived]]
+symbol    = "wlr_output_state_set_signal_timeline"
+reason    = "not-yet"
+note      = "Needs the drm-syncobj timeline type (M10)."
+milestone = "M10"
+
+
+[[waived]]
+symbol    = "wlr_output_state_set_wait_timeline"
+reason    = "not-yet"
+note      = "Needs the drm-syncobj timeline type (M10)."
+milestone = "M10"
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_output_swapchain_manager_prepare"
+reason    = "not-yet"
+note      = "Backend-commit flow: takes wlr_backend_output_state array plus wlr_backend_commit; wrap as one unit in M13 (see SwapchainManager docs for the &mut self requirement)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_try_from_ext_image_capture_source_v1"
+reason    = "not-yet"
+note      = "with M10 (image-capture sources)."
+milestone = "M10"
+
+
+[[waived]]
+symbol    = "wlr_pointer_constraint_v1_state"
+reason    = "internal"
+note      = "Read field-wise as constraint.current through Runtime::constraint_state_for_surface; the struct type itself is never named."
+
+[[waived]]
+symbol    = "wlr_pointer_constraint_v1_state_field"
+reason    = "internal"
+note      = "Read field-wise as constraint.current fields through Runtime::constraint_state_for_surface; the struct type itself is never named."
+
+
+[[waived]]
+symbol    = "wlr_pointer_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_pointer_grab_interface"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_pointer_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_pointer_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_pointer_notify_button"
+reason    = "internal"
+note      = "Hardware-side event synthesis; real devices emit themselves and test paths inject at seat level, so device notifies are never issued."
+
+[[waived]]
+symbol    = "wlr_primary_selection_source"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_primary_selection_source_destroy"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_primary_selection_source_impl"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_primary_selection_source_init"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_primary_selection_source_send"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_primary_selection_v1_device"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_readonly_data_buffer"
+reason    = "internal"
+note      = "data-backed buffer impl detail never named by the safe API."
+
+[[waived]]
+symbol    = "wlr_region_from_resource"
+reason    = "not-yet"
+note      = "Takes a wl_resource; exists to serve custom protocol impls, which this crate does not re-wrap. Re-homed to M13 with the other *_from_resource symbols."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_relative_pointer_v1"
+reason    = "internal"
+note      = "Motion goes out as a manager broadcast (wlr_relative_pointer_manager_v1_send_relative_motion); per-client objects are never resolved."
+
+[[waived]]
+symbol    = "wlr_relative_pointer_v1_from_resource"
+reason    = "internal"
+note      = "Motion goes out as a manager broadcast (wlr_relative_pointer_manager_v1_send_relative_motion); per-client objects are never resolved from resources."
+
+[[waived]]
+symbol    = "wlr_render_pass_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_pass_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_rect_options_get_box"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_texture_options_get_alpha"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_texture_options_get_dst_box"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_texture_options_get_src_box"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_render_timer_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_renderer_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_renderer_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_scene_buffer_point_accepts_input_func_t"
+reason    = "interface-impl-only"
+note      = "A callback typedef, not a function: it types wlr_scene_buffer.point_accepts_input (wlr_scene.h:181), so the only thing wrappable is installing a C function pointer wlroots calls back per hit-test. No symbol here for a safe API to name."
+
+[[waived]]
+symbol    = "wlr_scene_buffer_set_buffer_with_damage"
+reason    = "superseded-by"
+note      = "Strict subset of wlr_scene_buffer_set_buffer_with_options, which the crate already calls behind Runtime::set_scene_buffer + SceneBufferOptions::damage — the options form carries the same damage region plus the wait timeline."
+
+[[waived]]
+symbol    = "wlr_scene_debug_damage_option"
+reason    = "internal"
+note      = "Selected by the WLR_SCENE_DEBUG_DAMAGE environment variable, not by API."
+
+[[waived]]
+symbol    = "wlr_scene_output_build_state"
+reason    = "internal"
+note      = "reached only through wlr_scene_output_commit, which the crate wraps; never called directly. Cf. wlr_xdg_popup_grab."
+
+[[waived]]
+symbol    = "wlr_scene_set_color_manager_v1"
+reason    = "not-yet"
+note      = "Needs a wlr_color_manager_v1 the crate cannot create; color_management_v1 lands in M12. Asserts one is not already set, so it must be a checked once-only setter."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_scene_set_linux_dmabuf_v1"
+reason    = "not-yet"
+note      = "Needs a wlr_linux_dmabuf_v1, which arrives with M10 (scene/surface.rs:23 already defers dmabuf feedback on it). Same assert-if-already-set hazard."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_scene_surface_create"
+reason    = "internal"
+note      = "scene surfaces in this crate's graphs arrive via the wrapped xdg/layer helpers and subsurface trees, which build on it; the raw constructor is never called directly (zero sys:: uses)."
+
+[[waived]]
+symbol    = "wlr_screencopy_frame_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_screencopy_v1_client"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_clear_focus"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_end_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_enter"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_focus_change_event"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_send_key"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_send_modifiers"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_start_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_keyboard_state"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_seat_pointer_button"
+reason    = "internal"
+note      = "Per-button press counts are never read; the implicit press-grab is modeled crate-side (PointerGrab records the press origin for drag continuation)."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_clear_focus"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct clear; focus clears through wlr_seat_pointer_notify_clear_focus (PointerFrame::clear_focus)."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_end_grab"
+reason    = "interface-impl-only"
+note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (the implicit press-grab is automatic, modeled crate-side as PointerGrab)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_seat_pointer_enter"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct enter; focus moves through wlr_seat_pointer_notify_enter (PointerFrame::send_enter)."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_grab"
+reason    = "internal"
+note      = "The crate never takes a wlroots seat grab (implicit press-grab is wlroots-automatic; xdg grabs stay wlroots-internal); grab state structs are never named."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_request_set_cursor_event"
+reason    = "superseded-by"
+note      = "Legacy seat cursor-request signal; images arrive via wp_cursor_shape_device_v1 (SeatHandler::request_set_shape), which the crate gates on seat focus itself."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_send_axis"
+reason    = "superseded-by"
+note      = "`wlr_seat_pointer_notify_axis` (wrapped) is the grab-aware form and is what `SeatHandler::pointer_axis` forwards through; the raw send bypasses the seat's pointer grab, which no compositor on this crate should do."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_send_button"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; forwards go through wlr_seat_pointer_notify_button (PointerFrame::send_button), which defers to grabs."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_send_frame"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; frames close through wlr_seat_pointer_notify_frame (PointerFrame::finish)."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_send_motion"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; forwards go through wlr_seat_pointer_notify_motion (PointerFrame::send_motion), which defers to grabs."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_start_grab"
+reason    = "interface-impl-only"
+note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (the implicit press-grab is automatic, modeled crate-side as PointerGrab)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_seat_pointer_surface_has_focus"
+reason    = "internal"
+note      = "Focus is tracked through the crate's own motion and hit-test path; the query helper is never called."
+
+[[waived]]
+symbol    = "wlr_seat_pointer_warp"
+reason    = "internal"
+note      = "Seat warps are never issued; position lives in the cursor (Runtime::warp_cursor via wlr_cursor_warp_closest)."
+
+[[waived]]
+symbol    = "wlr_seat_request_set_primary_selection"
+reason    = "not-yet"
+note      = "Selection and drag entry points on the seat."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_seat_request_set_selection"
+reason    = "not-yet"
+note      = "Selection and drag entry points on the seat."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_seat_request_start_drag"
+reason    = "not-yet"
+note      = "Selection and drag entry points on the seat."
+milestone = "M11"
+
+
+[[waived]]
+symbol    = "wlr_seat_start_drag"
+reason    = "not-yet"
+note      = "Selection and drag entry points on the seat."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_seat_touch_end_grab"
+reason    = "interface-impl-only"
+note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (touch forwards defer to whatever grab wlroots holds)."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_seat_touch_grab"
+reason    = "internal"
+note      = "The crate never takes a wlroots seat grab; touch grab state structs are never named."
+
+
+
+[[waived]]
+symbol    = "wlr_seat_touch_notify_clear_focus"
+reason    = "internal"
+note      = "Touch focus clears only via up and cancel forwards; explicit clear-focus is never issued."
+
+
+[[waived]]
+symbol    = "wlr_seat_touch_num_points"
+reason    = "internal"
+note      = "TouchState walks the seat's live touch_points list itself; the count helper is never named."
+
+[[waived]]
+symbol    = "wlr_seat_touch_point_clear_focus"
+reason    = "internal"
+note      = "Touch focus clears only via up and cancel forwards; explicit per-point clear-focus is never issued."
+
+[[waived]]
+symbol    = "wlr_seat_touch_send_cancel"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; cancels go through wlr_seat_touch_notify_cancel (TouchFrame::send_cancel)."
+
+[[waived]]
+symbol    = "wlr_seat_touch_send_down"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; forwards go through wlr_seat_touch_notify_down (TouchFrame::send_down), which defers to grabs."
+
+[[waived]]
+symbol    = "wlr_seat_touch_send_frame"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; frames close through wlr_seat_touch_notify_frame (TouchFrame::send_frame)."
+
+[[waived]]
+symbol    = "wlr_seat_touch_send_motion"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; forwards go through wlr_seat_touch_notify_motion (TouchFrame::send_motion)."
+
+[[waived]]
+symbol    = "wlr_seat_touch_send_up"
+reason    = "superseded-by"
+note      = "Grab-bypassing direct send; forwards go through wlr_seat_touch_notify_up (TouchFrame::send_up)."
+
+[[waived]]
+symbol    = "wlr_seat_touch_start_grab"
+reason    = "interface-impl-only"
+note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (touch forwards defer to whatever grab wlroots holds)."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_seat_touch_state"
+reason    = "internal"
+note      = "Read field-wise (touch_points walk plus has_grab) through Runtime::touch_state; the struct type itself is never named."
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_button"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_enter"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_leave"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_mode"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_ring"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_pad_strip"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_button"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_distance"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_down"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_motion"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_pressure"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_proximity_in"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_proximity_out"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_rotation"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_slider"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_tilt"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_up"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_send_tablet_v2_tablet_tool_wheel"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_serial_range"
+reason    = "internal"
+note      = "Seat-internal serial bookkeeping; reachable only as a wlr_seat_client field."
+
+[[waived]]
+symbol    = "wlr_serial_ringset"
+reason    = "internal"
+note      = "Seat-internal serial bookkeeping; reachable only as a wlr_seat_client field."
+
+[[waived]]
+symbol    = "wlr_server_decoration"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_server_decoration_manager"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_server_decoration_manager_create"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_server_decoration_manager_mode"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_server_decoration_manager_set_default_mode"
+reason    = "not-yet"
+note      = "Selection, drag-and-drop and the small standalone protocols."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_session"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_add_event"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_change_vt"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_close_file"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_destroy"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_find_gpus"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_session_open_file"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_shm"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_shm_create"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_shm_create_with_renderer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_single_pixel_buffer_v1"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_single_pixel_buffer_v1_try_from_buffer"
+reason    = "not-yet"
+note      = "Buffer-sharing, screen capture and DRM lease protocols."
+milestone = "M10"
+
+[[waived]]
+symbol    = "wlr_surface_accepts_tablet_v2"
+reason    = "internal"
+note      = "The per-tablet tablet object is wlroots-internal; this crate exposes no handle for it."
+
+[[waived]]
+symbol    = "wlr_surface_from_resource"
+reason    = "not-yet"
+note      = "Client-driven identity; custom protocol implementations belong to the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_get_content_type_v1"
+reason    = "not-yet"
+note      = "content-type-v1 belongs to the buffer/protocol milestone."
+milestone = "M11"
+
+[[waived]]
+symbol    = "wlr_surface_get_image_description_v1_data"
+reason    = "not-yet"
+note      = "The image-description and color-management milestone."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_surface_get_texture"
+reason    = "internal"
+note      = "Returns a surface-owned texture the surface frees on its next commit; this crate's Texture owns and destroys, so wrapping it would double-free."
+
+[[waived]]
+symbol    = "wlr_surface_output"
+reason    = "internal"
+note      = "Bookkeeping node for a surface's per-output enter list; a struct, not a call."
+
+[[waived]]
+symbol    = "wlr_surface_reject_pending"
+reason    = "interface-impl-only"
+note      = "Only valid inside a client-commit hook (wlroots asserts handling_commit), which the crate does not link; a Rust role impl in M13 is the first caller that can hold that window."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_role"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_set_role"
+reason    = "interface-impl-only"
+note      = "Implements wlr_surface_role; a caller must supply the vtable and the error resource, so it belongs with the M13 role impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_set_role_object"
+reason    = "interface-impl-only"
+note      = "Implements wlr_surface_role; the role object is the client's own resource, so it belongs with the M13 role impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_state"
+reason    = "internal"
+note      = "The committed-state struct, read field by field through Surface accessors."
+
+[[waived]]
+symbol    = "wlr_surface_state_field"
+reason    = "internal"
+note      = "Bitmask naming which state fields a commit changed; the crate never inspects it."
+
+[[waived]]
+symbol    = "wlr_surface_state_has_buffer"
+reason    = "internal"
+note      = "The state-struct form of the buffer test; Surface::has_buffer reports the same fact."
+
+[[waived]]
+symbol    = "wlr_surface_synced"
+reason    = "interface-impl-only"
+note      = "The synced-state object whose lifecycle wlr_surface_synced_impl drives; belongs with the M13 vtable impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_synced_finish"
+reason    = "interface-impl-only"
+note      = "Part of the wlr_surface_synced_impl lifecycle; belongs with the M13 vtable impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_synced_get_state"
+reason    = "interface-impl-only"
+note      = "Part of the wlr_surface_synced_impl lifecycle; belongs with the M13 vtable impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_synced_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_surface_synced_init"
+reason    = "interface-impl-only"
+note      = "Part of the wlr_surface_synced_impl lifecycle; belongs with the M13 vtable impl."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_switch_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_switch_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_switch_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+
+
+
+[[waived]]
+symbol    = "wlr_tablet_client_v2"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_create"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_tablet_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_tablet_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_tablet_pad_button_event"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_client_v2"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+[[waived]]
+symbol    = "wlr_tablet_pad_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_tablet_pad_group"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_ring_event"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_ring_source"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_strip_event"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_strip_source"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_v2_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_pad_v2_grab_interface"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+[[waived]]
+symbol    = "wlr_tablet_tool_axes"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+
+[[waived]]
+symbol    = "wlr_tablet_tool_client_v2"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+
+[[waived]]
+symbol    = "wlr_tablet_tool_proximity_state"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+[[waived]]
+symbol    = "wlr_tablet_tool_tip_state"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_type"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_end_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_grab_interface"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_has_implicit_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_start_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_tool_v2_start_implicit_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_end_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_event_cursor"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_event_feedback"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_start_grab"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_button"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_enter"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_leave"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_mode"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_ring"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad_notify_strip"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_button"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_distance"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_down"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_motion"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_pressure"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_proximity_in"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_proximity_out"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_rotation"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_slider"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_tilt"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_up"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool_notify_wheel"
+reason    = "not-yet"
+note      = "Keyboard depth, tablet, and the input-method/text-input pair."
+milestone = "M8"
+
+
+
+[[waived]]
+symbol    = "wlr_texture_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_texture_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_texture_read_pixel_options_get_data"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_texture_read_pixels_options_get_src_box"
+reason    = "interface-impl-only"
+note      = "Accessor a renderer implementation calls on options wlroots hands it."
+milestone = "M13"
+
+
+
+
+[[waived]]
+symbol    = "wlr_touch_finish"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_touch_grab_interface"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_touch_impl"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_touch_init"
+reason    = "interface-impl-only"
+note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."
+milestone = "M13"
+
+
+
+[[waived]]
+symbol    = "wlr_version_get_major"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_version_get_micro"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_version_get_minor"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_backend_get_remote_display"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_output_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_output_create_from_surface"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_output_get_surface"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_output_set_app_id"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_wl_output_set_title"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_x11_backend_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_x11_output_create"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_x11_output_set_title"
+reason    = "not-yet"
+note      = "Backend-specific construction and the interfaces milestone."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_xcursor"
+reason    = "internal"
+note      = "Theme and image structs stay inside wlr_cursor_set_xcursor; the crate passes names, never resolves images itself."
+
+[[waived]]
+symbol    = "wlr_xcursor_frame"
+reason    = "internal"
+note      = "Cursor animation stepping happens inside wlr_cursor_set_xcursor; frame indexes are never computed crate-side."
+
+[[waived]]
+symbol    = "wlr_xcursor_get_resize_name"
+reason    = "internal"
+note      = "Shapes are named via wlr_cursor_shape_v1_name (CursorShape::to_raw); the edges-to-name lookup is never used."
+
+[[waived]]
+symbol    = "wlr_xcursor_image"
+reason    = "internal"
+note      = "Theme and image structs stay inside wlr_cursor_set_xcursor; the crate passes names, never resolves images itself."
+
+[[waived]]
+symbol    = "wlr_xcursor_image_get_buffer"
+reason    = "internal"
+note      = "Theme-image buffers are never extracted; images reach the cursor only through wlr_cursor_set_xcursor."
+
+[[waived]]
+symbol    = "wlr_xcursor_manager_destroy"
+reason    = "internal"
+note      = "One boot-owned manager per runtime (T4 REUSE verdict); destruction is display teardown, never a call."
+
+[[waived]]
+symbol    = "wlr_xcursor_manager_get_xcursor"
+reason    = "internal"
+note      = "Theme-to-image resolution happens inside wlr_cursor_set_xcursor; the crate never looks an image up itself."
+
+[[waived]]
+symbol    = "wlr_xcursor_manager_theme"
+reason    = "internal"
+note      = "Manager-internals list node (scale, theme, link); never named - the manager is used, never inspected."
+
+[[waived]]
+symbol    = "wlr_xcursor_theme_get_cursor"
+reason    = "internal"
+note      = "Theme-to-image resolution happens inside wlr_cursor_set_xcursor; the crate never looks a cursor up itself."
+
+[[waived]]
+symbol    = "wlr_xdg_client"
+reason    = "internal"
+note      = "wlroots-internal per-client bookkeeping object; the crate never names or hands one to a consumer and reaches every client-scoped fact through the id tables instead."
+
+[[waived]]
+symbol    = "wlr_xdg_exported_v1"
+reason    = "internal"
+note      = "wlroots-owned protocol object created and freed inside the client-driven xdg-exporter path; a compositor never names or holds one. Its effect reaches consumers through Runtime::create_xdg_foreign_v1 and Runtime::find_foreign_exported."
+
+[[waived]]
+symbol    = "wlr_xdg_exported_v2"
+reason    = "internal"
+note      = "wlroots-owned protocol object created and freed inside the client-driven xdg-exporter path; a compositor never names or holds one. Its effect reaches consumers through Runtime::create_xdg_foreign_v2 and Runtime::find_foreign_exported."
+
+[[waived]]
+symbol    = "wlr_xdg_imported_child_v1"
+reason    = "internal"
+note      = "wlroots-owned child record of a v1 import, created and freed from the imported object's own request handlers; no compositor-facing API touches it."
+
+[[waived]]
+symbol    = "wlr_xdg_imported_child_v2"
+reason    = "internal"
+note      = "wlroots-owned child record of a v2 import, created and freed from the imported object's own request handlers; no compositor-facing API touches it."
+
+[[waived]]
+symbol    = "wlr_xdg_imported_v1"
+reason    = "internal"
+note      = "wlroots-owned protocol object created and freed inside the client-driven xdg-importer path; a compositor never names or holds one. The registry lookup an import performs is the one Runtime::find_foreign_exported exposes."
+
+[[waived]]
+symbol    = "wlr_xdg_imported_v2"
+reason    = "internal"
+note      = "wlroots-owned protocol object created and freed inside the client-driven xdg-importer path; a compositor never names or holds one. The registry lookup an import performs is the one Runtime::find_foreign_exported exposes."
+
+[[waived]]
+symbol    = "wlr_xdg_output_v1"
+reason    = "internal"
+note      = "wlroots-managed per-output object; compositors address xdg-output through the manager global, never this object."
+
+[[waived]]
+symbol    = "wlr_xdg_popup_from_resource"
+reason    = "not-yet"
+note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_xdg_popup_grab"
+reason    = "internal"
+note      = "wlroots constructs and destroys this itself on xdg_popup.grab and installs three seat grabs from it; the export table has no wlr_xdg_popup_grab_* function at all, so a consumer can never hold one. The observables this crate offers instead are Popup::grab_requested (popup->seat) and Runtime::seat_has_explicit_grab (wlr_seat_pointer_has_grab / wlr_seat_keyboard_has_grab)."
+
+[[waived]]
+symbol    = "wlr_xdg_positioner"
+reason    = "internal"
+note      = "wlroots consumes the positioner inside `xdg_popup` creation and hands the compositor only a copied `wlr_xdg_positioner_rules` (wrapped as `PositionerRules`); the live object is unreachable without `wlr_xdg_positioner_from_resource` (deferred to M13)."
+
+[[waived]]
+symbol    = "wlr_xdg_positioner_from_resource"
+reason    = "not-yet"
+note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_xdg_positioner_is_complete"
+reason    = "internal"
+note      = "takes a live positioner, which (per `wlr_xdg_positioner`) this crate never holds; wlroots validates completeness itself at popup creation."
+
+[[waived]]
+symbol    = "wlr_xdg_surface_configure"
+reason    = "internal"
+note      = "wlroots' private per-configure list record; the crate schedules configures through `wlr_xdg_surface_schedule_configure` and never builds or holds one."
+
+[[waived]]
+symbol    = "wlr_xdg_surface_from_resource"
+reason    = "not-yet"
+note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_xdg_surface_state"
+reason    = "internal"
+note      = "wlroots' per-xdg-surface committed/pending record; the crate reads committed size from `wlr_surface.current` and the initialized flags directly, and never touches this record."
+
+[[waived]]
+symbol    = "wlr_xdg_surface_state_field"
+reason    = "internal"
+note      = "the single bitmask value tagging that record; unused because the record itself is not read."
+
+[[waived]]
+symbol    = "wlr_xdg_toplevel_configure_field"
+reason    = "internal"
+note      = "the `bounds`/`wm_capabilities` sub-field bitmask; the crate stages through the granular `wlr_xdg_toplevel_set_*` calls, which set those bits internally, and never reads it."
+
+[[waived]]
+symbol    = "wlr_xdg_toplevel_from_resource"
+reason    = "not-yet"
+note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_xdg_toplevel_move_event"
+reason    = "internal"
+note      = "the payload struct wlroots hands `request_move`, whose seat and serial this crate deliberately drops; only the id of `ToplevelHandler::request_move` is exposed, so the type is never named."
+
+[[waived]]
+symbol    = "wlr_xwayland_create_with_server"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_destroy"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_get_xwm_connection"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_icccm_input_model"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_remove_startup_info_event"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_server"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_server_create"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_server_destroy"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_server_options"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_server_ready_event"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_set_cursor"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_set_workareas"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_shell_v1"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_shell_v1_create"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_shell_v1_destroy"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_shell_v1_set_client"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_shell_v1_surface_from_serial"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_decorations"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_fetch_icon"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_icccm_input_model"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_offer_focus"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_ping"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_above"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_below"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_demands_attention"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_shaded"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_skip_pager"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_skip_taskbar"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_sticky"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_set_withdrawn"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_try_from_wlr_surface"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwayland_surface_v1"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_xwm"
+reason    = "not-yet"
+note      = "Xwayland, feature-gated."
+milestone = "M12"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_pad"
+reason    = "not-yet"
+note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
+milestone = "M8"
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool"
+reason    = "not-yet"
+note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
+milestone = "M8"
+[[waived]]
+symbol    = "wlr_output_cursor_size"
+reason    = "not-yet"
+note      = "size-list element for renderer get_cursor_sizes vtable (M13); cursor extents are read off the live object instead."
+milestone = "M13"
+
+[[waived]]
+symbol    = "wlr_output_layer_feedback_event"
+reason    = "not-yet"
+note      = "Delivered on wlr_output_layer.events.feedback; M6-protocols landed; still needs per-layer listener registration in Output::create_layer with session plumbing — (M13 interfaces scope)."
+milestone = "M13"
+
+
+[[waived]]
+symbol    = "wlr_output_power_v1"
+reason    = "internal"
+note      = "wlroots-owned per-output object lived in the manager list; observed through set_mode delivery (OutputHandler::output_power_mode_requested), never named by the crate."
+
+[[waived]]
+symbol    = "wlr_output_head_v1_state"
+reason    = "internal"
+note      = "consumed by reference through wlr_output_head_v1_state_apply inside run_head_state; the type itself is never named."

@@ -4,15 +4,53 @@ name = "wlr"
 # tells consumers and how `wlr-sys` is versioned. Not a semver-from-zero
 # sequence: publishing a 0.1.0 would make that promise false on the first
 # release and leave no way back to 0.20 without an unexplained jump.
-version = "0.20.0"
+version = "0.20.37"
 description = "Safe bindings to wlroots"
 keywords = ["wayland", "wlroots", "compositor"]
 categories = ["api-bindings", "gui"]
 readme = "README.md"
+# The coverage audit is development machinery, not part of the published
+# crate: `coverage/*.toml` is ~200K of ledger, and `src/coverage.rs` is
+# pulled into `tests/coverage_audit.rs` by `#[path]` rather than through
+# `lib.rs` precisely so it never ships. Nothing enforced that until CI grew a
+# `cargo package -p wlr` step, and all three were going out in the tarball.
+#
+# All three together: the test `#[path]`-includes the module, so excluding the
+# module alone would leave a test that cannot compile from a clean extraction.
+exclude = ["coverage/**", "src/coverage.rs", "tests/coverage_audit.rs"]
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[features]
+# Re-exported 1:1 from `wlr-sys`, name for name, and deliberately nothing more:
+# a consumer who turns a wlroots subsystem off there must be able to spell the
+# same thing here, and a name that meant something different in the two crates
+# would be worse than no name at all. `default` mirrors `wlr-sys`' own default
+# for the same reason.
+#
+# These decide which *headers* `wlr-sys` binds, which is what makes the
+# `wlr_has_*` cfgs in `build.rs` true or false. Turning `gles2-renderer` off
+# removes `Renderer::as_gles2` and friends, because the symbols behind them are
+# no longer bound.
+default = [
+    "drm-backend",
+    "x11-backend",
+    "libinput-backend",
+    "session",
+    "gles2-renderer",
+    "xwayland",
+]
+
+drm-backend = ["wlr-sys/drm-backend"]
+x11-backend = ["wlr-sys/x11-backend"]
+libinput-backend = ["wlr-sys/libinput-backend"]
+session = ["wlr-sys/session"]
+gles2-renderer = ["wlr-sys/gles2-renderer"]
+# Off by default, exactly as in `wlr-sys`: it needs `vulkan-headers` installed.
+vulkan-renderer = ["wlr-sys/vulkan-renderer"]
+xwayland = ["wlr-sys/xwayland"]
 
 [dependencies]
 # This branch binds wlroots 0.20, so it names the workspace member directly.
@@ -20,9 +58,30 @@ rust-version.workspace = true
 # packages with `links = "wlroots"` in the graph and breaking the whole
 # workspace. Older wlroots minors live on `support/*` branches, each with its
 # own `wlr` minor — cargo cannot resolve a manifest listing two of them.
-wlr-sys = { version = "0.20", path = "../wlr-sys" }
+#
+# `default-features = false` because the `[features]` table above forwards them
+# one for one. Without it `wlr --no-default-features` would still hand `wlr-sys`
+# its own defaults, and the re-export would be a lie: turning `gles2-renderer`
+# off here would leave the subsystem bound and the `wlr_has_*` cfg set. `wlr`'s
+# own `default` list is the same six names, so the default build is unchanged.
+wlr-sys = { version = "0.20", path = "../wlr-sys", default-features = false }
+# The same xkbcommon this branch's wlr-sys blocklists and re-imports, so the
+# `xkb_state`/`xkb_keymap` pointers on `wlr_keyboard` are the same nominal
+# types here as they are there. Naming a different version would silently
+# produce look-alike types (see wlr-sys's own tests/interop.rs).
+xkbcommon-sys = "1.4"
+
+[build-dependencies]
+# build.rs re-emits wlr-sys's subsystem cfgs (they do not cross the package
+# boundary) and probes pixman-1, which wlroots keeps in Requires.private and so
+# never puts on our link line.
+pkg-config = "0.3"
 
 [dev-dependencies]
+# The bench harness. A dev-dependency only: it is compiled for the bench
+# target and never reaches a consumer of the crate. 0.8 declares MSRV 1.86,
+# inside the workspace's 1.88 floor.
+criterion = "0.8"
 trybuild = "1.0"
 # Asserts the `!Send`/`!Sync` premise the thread-local dispatch guard rests on.
 # A negative trait bound cannot be written directly, and the obvious
@@ -30,3 +89,42 @@ trybuild = "1.0"
 # varies with whether `rust-src` is installed. That made the fixture pass
 # locally and fail in CI's container. This asserts the property itself.
 static_assertions = "1.1"
+# Borrowed-fd I/O for the fd-source tests and examples. A dev-dependency
+# only: the crate itself never reads a consumer's fd, it only hands the
+# borrow to `FdHandler::fd_ready`.
+rustix = { version = "1", features = ["pipe", "std"] }
+# A real client for the client-driven harness: the six-leg standard had no
+# way to connect a Wayland client to the display, so commit/ack sequencing
+# could not be reached. Dev-dependency only; the crate wraps the server.
+# `=`-pinned: the workspace is a library set whose root `Cargo.lock` is
+# force-added as a deliberate policy exception (not the gitignored default),
+# so the lock records reviewed revisions for CI — but downstream consumers
+# never see it, and for them a caret range would float across unreviewed
+# patch releases. Re-pin deliberately when bumping.
+wayland-client = "=0.31.15"
+# xdg-shell client bindings for the seed toplevel test. `client` selects the
+# client-side generated code; xdg-shell itself is stable, so it comes from the
+# ungated `xdg` module. (`unstable` is enabled below, for xdg-decoration.)
+# `staging` adds the staging protocols the client-driven tests drive —
+# xdg-activation-v1 (Task 5) plus xdg-toplevel-icon-v1 and
+# xdg-toplevel-tag-v1 (Task 6). `unstable` adds the one unstable protocol a
+# client leg drives: xdg-decoration-unstable-v1, for the live decoration
+# negotiation test. 0.32 is the first line that carries the
+# icon/tag bindings; its own MSRV is 1.86, inside the workspace's 1.88 floor.
+# Dev-dependency only, like the rest. `=`-pinned for the same reason as
+# `wayland-client` above (the committed lockfile does not reach downstream):
+# re-pin deliberately.
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging", "unstable"] }
+# wlr-protocols client bindings (foreign-toplevel-management) for the
+# client-driven export/request tests. `wlr-protocols` is not part of
+# wayland-protocols; this companion crate carries the wlroots extensions.
+# Its own MSRV is 1.71, inside the workspace's 1.88 floor, and it resolves
+# against the same wayland-protocols 0.32 / wayland-client 0.31 already in the
+# graph. Dev-dependency only, like the rest. `=`-pinned (see above).
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+
+# The dispatch bench compares each safe call with the raw `wlr_sys` call it
+# wraps. `harness = false` hands `main` to criterion instead of libtest.
+[[bench]]
+name = "dispatch"
+harness = false

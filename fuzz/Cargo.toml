@@ -1,0 +1,35 @@
+[package]
+name = "wlr-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Standalone workspace root. The root manifest excludes `fuzz`, but Cargo walks
+# up past this checkout to any enclosing repository root (the case when `fuzz/`
+# lives inside a linked git worktree), so the package must declare itself a
+# workspace root to be buildable by `cargo-fuzz` from any layout.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+wlr = { path = "../crates/wlr" }
+# Real client for the client-driven operations: a genuine `wayland-client`
+# connection mints live toplevels against the headless compositor on the same
+# thread (interleaved flush / `run_all` / `dispatch_pending`, never a blocking
+# round-trip). `=`-pinned to the exact revisions the workspace's `wlr`
+# dev-dependencies already use (`wayland-protocols 0.32`, `wayland-client`
+# 0.31); re-pin deliberately. Nightly-only crate, so MSRV does not apply.
+wayland-client = "=0.31.15"
+# `client` selects the client-side generated code; xdg-shell itself is stable
+# so no `staging` gate is needed for the toplevel lifecycle.
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+
+[[bin]]
+name = "operations"
+path = "fuzz_targets/operations.rs"
+test = false
+doc = false

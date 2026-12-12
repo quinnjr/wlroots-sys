@@ -70,25 +70,140 @@
 //! `wlr`'s minor version tracks the wlroots minor it binds; see this crate's
 //! README. `docs/superpowers/specs/2026-08-03-wlr-safe-wrapper-design.md` in the
 //! repository records why, along with the rest of the design.
+//!
+//! Within a `wlr` minor line, releases are additive only, and handler traits
+//! are where that promise bites: every new handler method is defaulted, so an
+//! `impl OutputHandler for MyState {}` (or any other handler trait) written
+//! against any earlier 0.20.x still compiles unchanged. New behaviour lands
+//! as defaulted methods on the existing traits rather than as new supertraits
+//! on [`Handlers`], which would break every consumer that does not also
+//! implement them. Per-method docs note only which release added the method
+//! and point here for the guarantee itself.
 
 #![warn(missing_docs)]
 
 pub(crate) mod sys;
 
+mod addon;
 mod backend;
+mod buffer;
+// `#[macro_use]` so the capability-bitmask core is available to every module
+// declared below; the list is otherwise alphabetical.
+#[macro_use]
+mod capability_mask;
+mod decoration;
 mod dispatch;
 mod display;
 mod error;
+mod ext_foreign_toplevel;
+mod ext_workspace;
+mod fixes;
+mod foreign_toplevel;
+mod geom;
 mod handler;
 mod id;
+mod interest;
+mod layer;
+mod log;
 mod output;
+mod owned_handle;
+mod popup;
+mod presentation;
+mod region;
+mod render;
+mod runtime;
+mod scene;
+mod seat;
+mod security_context;
+mod session_lock;
+mod subsurface;
+mod surface;
+mod tearing;
+#[cfg(test)]
+mod test_support;
+mod toplevel;
+mod xdg_activation;
+mod xdg_dialog;
+mod xdg_foreign;
+mod xdg_system_bell;
+mod xdg_toplevel_icon;
+mod xdg_toplevel_tag;
+#[cfg(wlr_has_xwayland)]
+mod xwayland;
 
-pub use backend::Backend;
+pub use backend::{Backend, Until};
+pub use buffer::{Buffer, BufferDataAccess, BufferId, DataPtrAccess};
+pub use decoration::DecorationMode;
 pub use display::{Display, EventLoop};
 pub use error::{Error, Result};
-pub use handler::OutputHandler;
-pub use id::OutputId;
-pub use output::Output;
+pub use ext_foreign_toplevel::{ExtForeignToplevelHandle, ExtForeignToplevelState};
+pub use ext_workspace::{
+    StaleRequestKind, WorkspaceCapabilities, WorkspaceGroupCapabilities, WorkspaceGroupHandle,
+    WorkspaceGroupId, WorkspaceHandle, WorkspaceId, WorkspaceRequest,
+};
+pub use foreign_toplevel::{ForeignToplevelHandle, ForeignToplevelId, ForeignToplevelState};
+pub use geom::{Box2D, FBox, Subpixel, Transform};
+pub use handler::{
+    AppliedHead, FdHandler, Handlers, LoopHandler, OutputHandler, SeatHandler, ToplevelHandler,
+};
+pub use id::{OutputId, SourceId};
+pub use interest::{Interest, Readiness};
+pub use layer::{Anchor, Layer, LayerSurface, LayerSurfaceId};
+pub use log::{LogLevel, init_logging, log_verbosity};
+pub use output::{
+    AdaptiveSyncStatus, CommittedFields, LayerState, Mode, ModeType, Output, OutputCursor,
+    OutputLayer, OutputState, PowerMode, PresentEvent, PresentFlags, SwapchainManager,
+};
+pub use popup::{
+    ConstraintAdjustment, Popup, PopupId, PopupParent, PositionerAnchor, PositionerGravity,
+    PositionerRules,
+};
+pub use presentation::{PresentationEvent, PresentationFeedback};
+pub use region::{Region, RegionRef};
+pub use render::{
+    Allocator, AllocatorRef, AlphaMode, BlendMode, BufferCaps, BufferPassOptions, ChromaLocation,
+    Cie1931Xy, ColorEncoding, ColorEncodings, ColorLuminances, ColorPrimaries, ColorRange,
+    ColorTransform, DMABUF_MAX_PLANES, DmabufAttributes, DmabufAttributesRef, DmabufPlane,
+    DrmFormat, DrmFormatRef, DrmFormatSet, DrmFormatSetRef, Egl, FilterMode, FourCc, LockedBuffer,
+    Modifier, NamedPrimaries, OwnedBuffer, Pixman, ReadPixels, RectOptions, RenderColor,
+    RenderPass, RenderTimer, Renderer, RendererFeatures, RendererRef, SWAPCHAIN_CAP,
+    ShmAttributesRef, Swapchain, SwapchainRef, SyncFlags, SyncTimeline, SyncWaiter, Texture,
+    TextureOptions, TransferFunction, TransferFunctions,
+};
+#[cfg(wlr_has_gles2_renderer)]
+pub use render::{Gles2, Gles2TextureAttribs};
+#[cfg(wlr_has_vulkan_renderer)]
+pub use render::{Vk, VkImageAttribs};
+pub use runtime::{
+    Band, CommittedImeState, CommittedTextInputState, ConstraintId, ConstraintLifetime,
+    ConstraintSurface, ConstraintType, CursorId, CursorImage, CursorState, GestureId, ImePreedit,
+    InhibitorId, InputPopupSurfaceId, KeyboardGroupId, KeyboardState, PendingImeState,
+    PendingKeyboardState, PendingTextInputState, PointerConstraintState, Runtime,
+    ShortcutsInhibitorId, SwitchId, SwitchState, TabletPadId, TabletToolId, ToolId, TouchId,
+    TouchPoint, TouchState, TransientSeatAnswer, TransientSeatId, VirtualKeyboardId,
+    VirtualPointerId, XcursorManagerId,
+};
+pub use scene::{
+    DamageRing, DamageRingRef, NodeId, NodeKind, RectId, SceneBuffer, SceneBufferOptions,
+    SceneNode, SceneOutput, SceneOutputId, SceneOutputStateOptions, SceneRect, SceneSurface,
+    SceneTimer, SceneTree,
+};
+pub use seat::{
+    ActivationToken, AxisRelativeDirection, AxisSource, CursorShape, CursorShapeDevice, KeyEvent,
+    Modifiers, PointerAxis, SwitchType,
+};
+pub use security_context::{SecurityContext, SecurityContextState};
+pub use session_lock::{LockSurface, LockSurfaceState};
+pub use subsurface::SubsurfaceParentState;
+pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
+pub use tearing::{TearingControl, TearingHint};
+pub use toplevel::{Edges, Toplevel, ToplevelId, ToplevelRequested, ToplevelState, WmCapabilities};
+pub use xdg_activation::ActivationTokenHandle;
+pub use xdg_dialog::Dialog;
+pub use xdg_foreign::{ForeignExportInfo, ForeignExported};
+pub use xdg_toplevel_icon::ToplevelIcon;
+#[cfg(wlr_has_xwayland)]
+pub use xwayland::{XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
 
 /// The wlroots version this build of `wlr` binds, as `(major, minor)`.
 ///
