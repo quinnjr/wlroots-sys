@@ -936,23 +936,34 @@ fn spawn_staged_request(
             .clone()
             .expect("the manager replayed a workspace");
 
-        // Stage but do not commit: the request is flushed so the server
-        // receives it while the target is still live, and the commit that
-        // drains it only follows once the server has destroyed the target.
-        // The flush comes before the channel send because only socket
-        // traffic wakes the server's blocking dispatch: a channel send
-        // alone would leave the server asleep while this thread blocks.
+        // Stage but do not commit: the request reaches the server while the
+        // target is still live, and the commit that drains it only follows
+        // once the server has destroyed the target.
+        //
+        // The roundtrip before the channel send is what guarantees "still
+        // live": its reply means the server has dispatched the staged
+        // request. A bare flush does not. The server also wakes for its own
+        // reasons (the headless backend's timers), and a `should_stop` that
+        // ran between the flush and the dispatch would see the channel
+        // message, destroy the target first, and the request would land on
+        // an inert handle and be dropped instead of arriving as `Stale`.
         match request {
             StagedRequest::Assign => workspace.assign(&group),
             StagedRequest::Activate => workspace.activate(),
             StagedRequest::Deactivate => workspace.deactivate(),
             StagedRequest::Remove => workspace.remove(),
         }
-        conn.flush().expect("flush the staged assign");
+        queue.roundtrip(&mut state).expect(
+            "roundtrip so the server dispatches the staged request while its target is live",
+        );
+        // The roundtrip that follows is socket traffic that wakes the
+        // server's blocking dispatch, so its `should_stop` sees this send: a
+        // channel send alone would leave the server asleep while this thread
+        // blocks.
         staged.send(()).expect("stage the assign");
         queue
             .roundtrip(&mut state)
-            .expect("roundtrip so the server dispatches the staged assign");
+            .expect("roundtrip so the server wakes and sees the staged signal");
         destroyed
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the server destroyed the target");
