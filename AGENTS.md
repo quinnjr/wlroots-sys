@@ -48,14 +48,14 @@ There is no committed `bindings.rs` for normal builds. To read what bindgen
 actually produced — often the fastest way to answer "is this type/symbol bound?":
 
 ```sh
-find target/debug/build -maxdepth 3 -name bindings.rs -path '*wlr-sys*' \
+find target/debug/build -maxdepth 4 -name bindings.rs -path '*wlr-sys*' \
   -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-
 ```
 
 (`ls -t` is unreliable here — some shells alias `ls` to a tool that rejects `-t`.)
 
-Multiple `wlr-sys-*/out` directories accumulate, one per feature configuration,
-and stale ones persist. **Always check mtime against `build.rs` before trusting
+Multiple `wlr-sys-*/out` (or, with newer Cargo, `wlr-sys/*/out`) directories
+accumulate, one per feature configuration, and stale ones persist. **Always check mtime against `build.rs` before trusting
 one.** `wrapper.h` in the same directory lists the headers that were bound;
 `../output` holds the emitted cargo directives.
 
@@ -67,7 +67,7 @@ drift:
 
 ```sh
 cargo build -p wlr-sys --all-features
-newest=$(find target/debug/build -maxdepth 3 -name bindings.rs -path '*wlr-sys*' \
+newest=$(find target/debug/build -maxdepth 4 -name bindings.rs -path '*wlr-sys*' \
   -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
 cp "$newest" crates/wlr-sys/prebuilt/bindings-docsrs.rs
 DOCS_RS=1 cargo doc -p wlr-sys --no-deps --all-features   # verify it renders
