@@ -514,7 +514,37 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
-## 0.20.37 — M7 review pass: input-relay correctness
+## 0.20.38 — popup keyboard focus, and an Xwayland map stall
+
+Additive: every new handler method is defaulted, so an existing implementor
+compiles unchanged.
+
+### Added
+
+- **Keyboard focus for popups.** `Runtime::focus_popup_keyboard` gives a
+  popup the keyboard; `popup_has_grab` tells whether wlroots let a popup take
+  its grab.
+- **Hit tests by kind.** `popup_at`, `layer_surface_at` and
+  `xwayland_surface_at` say which popup, layer surface or X11 window a point
+  lands on; `layer_surface_wants_keyboard_now`, `keyboard_focus_position` and
+  `toplevel_geometry_offset` round out what a compositor needs to place focus.
+- **`SeatHandler::grab_ended`**, delivered at the end of the loop turn once
+  wlroots has finished with a keyboard or pointer grab.
+
+### Fixed
+
+- **A popup's grab is judged once, when it is asked for.** It is granted only
+  to a client that has keyboard focus, was the last one the user gave input to
+  (pen included), or already has a popup on the grab; never while the session
+  is locked. A client that asks for the same popup's grab twice is ended
+  instead of corrupting wlroots' popup list. A grab whose popups are all gone
+  is ended at the end of the turn, and gestures are cancelled at unlock.
+- **X11 windows no longer wait forever to map.** wlroots up to 0.20.3 can leave
+  a window's `MapRequest` in libxcb's queue after reading the window's
+  properties outside its X11 handler (fixed upstream in wlroots!5520). After
+  each association the crate sends the window manager a no-op `ClientMessage`
+  so wlroots drains the queue. `wlr` now links `xcb` when xwayland is bound.
+
 
 A correctness pass over 0.20.35's input relays and 0.20.36's shell handles,
 from a multi-domain review loop. No trait was added and no public signature
