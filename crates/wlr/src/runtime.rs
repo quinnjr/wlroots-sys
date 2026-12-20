@@ -3445,6 +3445,25 @@ pub(crate) struct LockSurfaceRender {
     pub(crate) surface: *mut sys::wlr_surface,
 }
 
+/// One of the popups on a seat's popup grab.
+struct PopupOnGrab {
+    /// `None` if it was not announced.
+    id: Option<PopupId>,
+    raw: NonNull<sys::wlr_xdg_popup>,
+    /// Whether the grab that it asked for is over, or it was not announced.
+    over: bool,
+}
+
+impl PopupOnGrab {
+    /// # Safety
+    ///
+    /// The popup must be live.
+    unsafe fn client(&self) -> *mut sys::wl_client {
+        // SAFETY: a live popup has a live `base`, and that a surface.
+        unsafe { Runtime::surface_client((*(*self.raw.as_ptr()).base).surface) }
+    }
+}
+
 /// A live layer surface: the role object, the scene tree
 /// `wlr_scene_layer_surface_v1_create` created for it, and any configure
 /// size waiting for this surface's initial commit to become safe to send.
@@ -10540,20 +10559,12 @@ impl Runtime {
 
     /// The popup grab of `seat`, whether or not it is in force, if there is
     /// one: wlroots keeps it for as long as a popup belongs to it.
-    ///
-    /// # Safety
-    ///
-    /// `base` must be a live `wlr_xdg_surface`, `seat` this runtime's own.
-    unsafe fn popup_grab_of(
-        base: *mut sys::wlr_xdg_surface,
-        seat: NonNull<sys::wlr_seat>,
-    ) -> Option<NonNull<sys::wlr_xdg_popup_grab>> {
-        // SAFETY: a live xdg surface has a live client and shell. The shell's
-        // list holds `wlr_xdg_popup_grab`s by their `link`, and nothing here
-        // changes it.
+    fn popup_grab(&self, seat: NonNull<sys::wlr_seat>) -> Option<NonNull<sys::wlr_xdg_popup_grab>> {
+        let shell = (*self.inner.xdg_shell.borrow())?;
+        // SAFETY: the shell is this runtime's own, live here. Its list holds
+        // `wlr_xdg_popup_grab`s by their `link`, and nothing here changes it.
         unsafe {
-            let shell = (*(*base).client).shell;
-            let head = &raw mut (*shell).popup_grabs;
+            let head = &raw mut (*shell.as_ptr()).popup_grabs;
             let mut link = (*head).next;
             while link != head {
                 let grab = link
@@ -10568,53 +10579,68 @@ impl Runtime {
         None
     }
 
-    /// The popups that are on `seat`'s popup grab, in force or not, and whether
-    /// each has had its time: the grab it asked for is over.
-    fn popups_on_grab(
-        &self,
-        seat: NonNull<sys::wlr_seat>,
-    ) -> Vec<(PopupId, NonNull<sys::wlr_xdg_popup>, bool)> {
-        let popups = self.inner.popups.borrow();
-        let on_grab = popups.iter().filter(|(_, entry)| {
-            // SAFETY: a present entry names a live popup. One going off screen
-            // is off the list already, and its link nulled, when `seat` is not.
-            unsafe {
-                let popup = entry.raw.as_ptr();
-                (*popup).seat == seat.as_ptr()
-                    && !(*popup).grab_link.next.is_null()
-                    && !(*popup).base.is_null()
+    /// The popups that are on `grab`, the last that asked for it first. Also
+    /// one that is not announced, as it has no parent. A layer surface's gets
+    /// one later; until then nothing is kept waiting for it.
+    ///
+    /// # Safety
+    ///
+    /// `grab` must be live.
+    unsafe fn popups_on_grab(&self, grab: NonNull<sys::wlr_xdg_popup_grab>) -> Vec<PopupOnGrab> {
+        let known = self.inner.popups.borrow();
+        let mut popups = Vec::new();
+        // SAFETY: the list of a live grab holds live popups, by their
+        // `grab_link`, and nothing here changes it.
+        unsafe {
+            let head = &raw mut (*grab.as_ptr()).popups;
+            let mut link = (*head).next;
+            while link != head {
+                let popup = link
+                    .byte_sub(std::mem::offset_of!(sys::wlr_xdg_popup, grab_link))
+                    .cast::<sys::wlr_xdg_popup>();
+                let entry = known.iter().find(|(_, entry)| entry.raw.as_ptr() == popup);
+                popups.push(PopupOnGrab {
+                    id: entry.map(|(id, _)| *id),
+                    raw: NonNull::new_unchecked(popup),
+                    over: entry.is_none_or(|(_, entry)| entry.grab_over.get()),
+                });
+                link = (*link).next;
             }
-        });
-        on_grab
-            .map(|(id, entry)| (*id, entry.raw, entry.grab_over.get()))
-            .collect()
+        }
+        popups
+    }
+
+    /// Note whether the grab that popup `id` asked for is over.
+    fn set_popup_grab_over(&self, id: Option<PopupId>, over: bool) {
+        let popups = self.inner.popups.borrow();
+        if let Some(entry) = id.and_then(|id| popups.get(&id)) {
+            entry.grab_over.set(over);
+        }
     }
 
     /// Judge the grab that a popup just asked for, if `touch` is a popup's:
     /// it is in force at once, also if the popup is never shown.
     pub(crate) fn popup_grab_began(&self, touch: *mut sys::wlr_seat_touch_grab) {
-        let Some(seat) = self.seat_ptr() else {
+        let Some((seat, grab)) = self
+            .seat_ptr()
+            .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
+        else {
             return;
         };
-        for (id, popup, _) in self.popups_on_grab(seat) {
-            // SAFETY: the popup is live, on the grab of a live seat. The last
-            // to ask is the first on its list.
-            unsafe {
-                let base = (*popup.as_ptr()).base;
-                let Some(grab) = Self::popup_grab_of(base, seat) else {
-                    return;
-                };
-                if &raw mut (*grab.as_ptr()).touch_grab != touch {
-                    return;
-                }
-                if (*grab.as_ptr()).popups.next != &raw mut (*popup.as_ptr()).grab_link {
-                    continue;
-                }
-                let client = Self::surface_client((*base).surface);
-                if self.is_session_locked() || !self.client_may_grab(seat, client) {
-                    self.deny_popup_grab(id, seat, grab);
-                }
+        // SAFETY: the grab is live, and so are the popups on it.
+        unsafe {
+            if &raw mut (*grab.as_ptr()).touch_grab != touch {
                 return;
+            }
+            let popups = self.popups_on_grab(grab);
+            let Some(popup) = popups.first() else {
+                return;
+            };
+            // It may have had one before, if it was on screen before.
+            self.set_popup_grab_over(popup.id, false);
+            let may = !self.is_session_locked() && self.client_may_grab(seat, popup.client());
+            if !may {
+                self.deny_popup_grab(popup.raw, seat, grab);
             }
         }
     }
@@ -10635,11 +10661,10 @@ impl Runtime {
         let Some(seat) = self.seat_ptr() else {
             return;
         };
-        let mut popups = self.popups_on_grab(seat);
-        popups.retain(|(_, _, over)| !over);
-        // SAFETY: the seat is this runtime's own and the popups are live. A
-        // seat's `drag` is set for as long as the drag has a grab, and it has
-        // the live surface that it is over for its `focus` then.
+        // SAFETY: the seat is this runtime's own. Its `drag` is set for as long
+        // as the drag has a grab, and has the live surface that it is over for
+        // its `focus` then. The popup grab is live, and so are the popups on
+        // it: no grab's end frees one.
         unsafe {
             let drag = (*seat.as_ptr()).drag;
             if !drag.is_null() && (*drag).dropped {
@@ -10647,86 +10672,84 @@ impl Runtime {
                 // client may ask what to do in a menu.
                 self.record_input_client((*drag).focus);
             }
-            let drag = !drag.is_null();
-            let first = popups.first().filter(|_| drag);
-            let grab = first.and_then(|(_, popup, _)| {
-                Self::popup_grab_of((*popup.as_ptr()).base, seat).map(NonNull::as_ptr)
-            });
+            let Some(grab) = self.popup_grab(seat) else {
+                return;
+            };
+            let mut popups = self.popups_on_grab(grab);
+            popups.retain(|popup| !popup.over);
             // It was a drag's, which had taken the keyboard from the popups,
             // and the pointer or touch but not both.
-            if let Some(grab) = grab {
+            if !drag.is_null() && !popups.is_empty() {
+                let grab = grab.as_ptr();
                 if (*seat.as_ptr()).pointer_state.grab == &raw mut (*grab).pointer_grab {
                     sys::wlr_seat_pointer_end_grab(seat.as_ptr());
                 } else {
                     // Only the end of the pointer's tells the clients.
-                    for (_, popup, _) in &popups {
-                        crate::popup::send_popup_done(*popup);
+                    for popup in &popups {
+                        crate::popup::send_popup_done(popup.raw);
                     }
                     if (*seat.as_ptr()).touch_state.grab == &raw mut (*grab).touch_grab {
                         sys::wlr_seat_touch_end_grab(seat.as_ptr());
                     }
                 }
             }
-        }
-        let entries = self.inner.popups.borrow();
-        for (id, _, _) in popups {
-            if let Some(entry) = entries.get(&id) {
-                entry.grab_over.set(true);
+            for popup in popups {
+                self.set_popup_grab_over(popup.id, true);
             }
         }
+    }
+
+    /// Note that popup `id` goes off screen, and its grab with that.
+    pub(crate) fn popup_leaves_grab(&self, id: PopupId) {
+        self.set_popup_grab_over(Some(id), true);
+        self.end_orphaned_popup_grab(Some(id));
     }
 
     /// End the popup grab if only popups that had their time are left on it,
     /// `leaving` aside: wlroots would wait for those to close as well.
     pub(crate) fn end_orphaned_popup_grab(&self, leaving: Option<PopupId>) {
-        let Some(seat) = self.seat_ptr() else {
+        let Some((seat, grab)) = self
+            .seat_ptr()
+            .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
+        else {
             return;
         };
-        let mut popups = self.popups_on_grab(seat);
-        popups.retain(|(id, _, _)| Some(*id) != leaving);
-        if popups.iter().any(|(_, _, over)| !over) {
-            return;
-        }
-        let Some((_, popup, _)) = popups.first() else {
-            return;
-        };
-        // SAFETY: the popup is live and the seat this runtime's own. Ending the
-        // keyboard's grab ends the pointer's and touch's as well.
+        // SAFETY: the seat and the grab are live. Ending the keyboard's grab
+        // ends the pointer's and touch's as well.
         unsafe {
-            let grab = Self::popup_grab_of((*popup.as_ptr()).base, seat);
-            let in_force = grab.is_some_and(|grab| {
-                (*seat.as_ptr()).keyboard_state.grab == &raw mut (*grab.as_ptr()).keyboard_grab
-            });
-            if in_force {
+            let mut popups = self.popups_on_grab(grab);
+            popups.retain(|popup| popup.id.is_none() || popup.id != leaving);
+            let in_force =
+                (*seat.as_ptr()).keyboard_state.grab == &raw mut (*grab.as_ptr()).keyboard_grab;
+            if in_force && !popups.is_empty() && popups.iter().all(|popup| popup.over) {
                 sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
             }
         }
     }
 
-    /// Deny popup `id` the grab it asked for. It stays with the popup that has
-    /// the keyboard, or if none does, ends.
-    fn deny_popup_grab(
+    /// Deny `popup` the grab it asked for, and tell its client. The grab stays
+    /// with the others on it, or if there are none, ends.
+    ///
+    /// # Safety
+    ///
+    /// `popup` must be on `grab`, and that be `seat`'s.
+    unsafe fn deny_popup_grab(
         &self,
-        id: PopupId,
+        popup: NonNull<sys::wlr_xdg_popup>,
         seat: NonNull<sys::wlr_seat>,
         grab: NonNull<sys::wlr_xdg_popup_grab>,
     ) {
-        if let Some(entry) = self.inner.popups.borrow().get(&id) {
-            entry.grab_over.set(true);
-        }
-        let mut popups = self.popups_on_grab(seat);
-        popups.retain(|(_, _, over)| !over);
-        // SAFETY: the popups are live, and so are the seat and its grab.
+        // SAFETY: the caller guarantees the grab, and so the popups on it.
         unsafe {
-            let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
-            let has_it = popups
-                .iter()
-                .any(|(_, popup, _)| (*(*popup.as_ptr()).base).surface == focused);
-            if has_it {
-                (*grab.as_ptr()).client = Self::surface_client(focused);
-                if let Some(entry) = self.inner.popups.borrow().get(&id) {
-                    crate::popup::send_popup_done(entry.raw);
-                }
+            let mut popups = self.popups_on_grab(grab);
+            let denied = popups.iter().find(|other| other.raw == popup);
+            self.set_popup_grab_over(denied.and_then(|denied| denied.id), true);
+            popups.retain(|other| !other.over && other.raw != popup);
+            // wlroots gave the pointer to the one that asked. The topmost has
+            // it, as it has the keyboard.
+            if let Some(topmost) = popups.first() {
+                (*grab.as_ptr()).client = topmost.client();
+                crate::popup::send_popup_done(popup);
             } else {
                 sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
             }
@@ -12044,9 +12067,14 @@ impl Runtime {
     /// Unlike [`popup_is_grabbing`](Runtime::popup_is_grabbing), which tells
     /// whether it asked.
     pub fn popup_has_grab(&self, id: PopupId) -> bool {
-        let popups = self.seat_ptr().map(|seat| self.popups_on_grab(seat));
-        let mut popups = popups.into_iter().flatten();
-        popups.any(|(on_grab, _, over)| on_grab == id && !over)
+        let Some(grab) = self.seat_ptr().and_then(|seat| self.popup_grab(seat)) else {
+            return false;
+        };
+        // SAFETY: the grab was just found on the live shell.
+        let popups = unsafe { self.popups_on_grab(grab) };
+        popups
+            .iter()
+            .any(|popup| popup.id == Some(id) && !popup.over)
     }
 
     /// Whether *some* explicit seat grab is in force right now —
@@ -13483,7 +13511,7 @@ impl Runtime {
             if base.is_null() {
                 return None;
             }
-            let grab = Self::popup_grab_of(base, seat)?;
+            let grab = self.popup_grab(seat)?;
             // A drag may have taken the keyboard over.
             if (*seat.as_ptr()).keyboard_state.grab != &raw mut (*grab.as_ptr()).keyboard_grab {
                 return None;
@@ -13499,7 +13527,7 @@ impl Runtime {
                 return Some(());
             }
             if !self.client_may_grab(seat, client) {
-                self.deny_popup_grab(id, seat, grab);
+                self.deny_popup_grab(raw, seat, grab);
                 return None;
             }
             // wlroots hands the pointer to the last client that asked for a

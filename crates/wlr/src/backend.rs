@@ -10004,12 +10004,7 @@ unsafe extern "C" fn on_popup_unmap<S: Handlers>(
         let BoundKind::Popup(id) = (*bound).kind else {
             return;
         };
-        let runtime = (*session).runtime;
-        runtime.end_orphaned_popup_grab(Some(id));
-        // It can ask for another grab now.
-        if let Some(entry) = runtime.inner.popups.borrow().get(&id) {
-            entry.grab_over.set(false);
-        }
+        (*session).runtime.popup_leaves_grab(id);
         let deliver = (*session).deliver;
         (*session)
             .dispatcher
