@@ -12,6 +12,7 @@
 //!    our link line, but `region.rs` declares `pixman_region32_*` directly
 //!    (using the `wlr-sys` types, so the identity that matters is preserved).
 //!    Probing it here puts `-lpixman-1` where those declarations can resolve.
+//!    `xcb` gets the same treatment for `xwm_wake.rs` when xwayland is bound.
 
 use std::env;
 
@@ -74,4 +75,12 @@ fn main() {
     pkg_config::Config::new()
         .probe("pixman-1")
         .expect("wlr requires pixman-1; it is a hard dependency of wlroots itself");
+
+    // `xwm_wake.rs` declares a few xcb functions, as `region.rs` does pixman's;
+    // wlroots links libxcb but keeps it off our link line.
+    if env::var("DEP_WLROOTS_HAVE_XWAYLAND").as_deref() == Ok("true") {
+        pkg_config::Config::new()
+            .probe("xcb")
+            .expect("wlr with xwayland requires xcb; wlroots' xwayland links it");
+    }
 }

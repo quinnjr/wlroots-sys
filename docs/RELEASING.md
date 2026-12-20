@@ -102,6 +102,24 @@ newest wlroots: run `cargo package` in that branch's container instead, then
 publish from the host with `--no-verify`, since the host cannot build it. See
 `CONTRIBUTING.md`.
 
+## Publishing
+
+Pushing a crate-prefixed tag on `main` publishes that crate from CI:
+`.github/workflows/release.yml` uses crates.io Trusted Publishing (OIDC) from the
+`crates-io` environment, so no crates.io token is stored in the repo or its
+secrets. The job runs in the same Arch container as `ci.yml`, refuses a tag whose
+version does not match the crate's `Cargo.toml` or that is not on `main`, and
+skips a version that is already on crates.io, so a re-run is safe.
+
+```sh
+git tag wlr-sys-v0.20.3 && git push origin wlr-sys-v0.20.3   # wait for it to finish
+git tag wlr-v0.20.38 && git push origin wlr-v0.20.38
+```
+
+A `wlr` tag fails until the `wlr-sys` version it depends on is on crates.io, which
+enforces the publishing order above. The workflow does not publish from
+`support/*` branches: those releases stay manual, as described above.
+
 ## Frozen within a minor
 
 Under cargo's 0.x rules, `0.20.0 → 0.20.1` is an automatic upgrade for every

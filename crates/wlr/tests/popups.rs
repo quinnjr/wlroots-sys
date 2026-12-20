@@ -111,6 +111,7 @@ fn every_by_id_popup_operation_misses_on_an_id_no_popup_was_given() {
     assert_eq!(runtime.popup_parent(dead), None);
     assert_eq!(runtime.popup_position(dead), None);
     assert!(!runtime.popup_is_grabbing(dead));
+    assert!(runtime.focus_popup_keyboard(dead).is_none());
     assert!(!runtime.configure_popup(dead, &wlr::Box2D::new(0, 0, 800, 600)));
     assert_eq!(runtime.dismiss_popup(dead), 0);
     assert!(runtime.popups_of(wlr::PopupParent::Popup(dead)).is_empty());

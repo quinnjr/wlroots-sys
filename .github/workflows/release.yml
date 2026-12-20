@@ -1,0 +1,136 @@
+# Publishes wlr-sys or wlr to crates.io with Trusted Publishing (OIDC).
+#
+# No registry token is stored anywhere: the job asks GitHub for an OIDC token,
+# and crates.io exchanges it for a publish token that lives about 30 minutes
+# and is revoked when the job ends. crates.io accepts it only from this repo,
+# this workflow file (release.yml) and the `crates-io` environment, as set in
+# each crate's Trusted Publishing settings on crates.io.
+#
+# Tags name their crate (docs/RELEASING.md): pushing `wlr-sys-v<version>`
+# publishes wlr-sys, pushing `wlr-v<version>` publishes wlr. The job refuses a
+# tag whose version does not match that crate's Cargo.toml, or that is not on
+# main. `wlr` resolves `wlr-sys` from crates.io once published, so a `wlr` tag
+# also refuses to run until the wlr-sys version it depends on is on crates.io:
+# push the wlr-sys tag first. Releases from support/* branches stay manual;
+# see docs/RELEASING.md.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'wlr-sys-v[0-9]+.[0-9]+.[0-9]+'
+      - 'wlr-sys-v[0-9]+.[0-9]+.[0-9]+-*'
+      - 'wlr-v[0-9]+.[0-9]+.[0-9]+'
+      - 'wlr-v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    # Mirrors ci.yml: Arch is the only distro shipping wlroots 0.20, and
+    # cargo publish builds the crate against it to verify the package.
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Syu --noconfirm \
+            git rust clang pkgconf jq \
+            wlroots0.20 wayland wayland-protocols \
+            libxkbcommon libinput libdrm pixman mesa vulkan-headers
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
+
+      - name: Check the tag against Cargo.toml and main
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The container runs as root over a workspace owned by the runner.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          case "$TAG" in
+            wlr-sys-v*)
+              crate=wlr-sys
+              tag_version=${TAG#wlr-sys-v}
+              ;;
+            wlr-v*)
+              crate=wlr
+              tag_version=${TAG#wlr-v}
+              ;;
+            *)
+              echo "::error::Tag $TAG names no crate"
+              exit 1
+              ;;
+          esac
+          meta=$(cargo metadata --no-deps --format-version 1)
+          version=$(jq -r --arg n "$crate" '.packages[] | select(.name == $n) | .version' <<<"$meta")
+          if [ "$tag_version" != "$version" ]; then
+            echo "::error::Tag $TAG does not match $crate's version $version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          crates_io_status() {
+            curl -sS -o /dev/null -w '%{http_code}' \
+              -A "wlroots-sys-release-workflow (+https://github.com/$GITHUB_REPOSITORY)" \
+              "https://crates.io/api/v1/crates/$1/$2"
+          }
+          if [ "$crate" = "wlr" ]; then
+            sys_version=$(jq -r '.packages[] | select(.name == "wlr-sys") | .version' <<<"$meta")
+            sys_status=$(crates_io_status wlr-sys "$sys_version")
+            if [ "$sys_status" = "404" ]; then
+              echo "::error::wlr depends on wlr-sys $sys_version, which is not on crates.io yet; push wlr-sys-v$sys_version first"
+              exit 1
+            elif [ "$sys_status" != "200" ]; then
+              echo "::error::crates.io answered HTTP $sys_status for wlr-sys $sys_version"
+              exit 1
+            fi
+          fi
+          # A re-run after a successful publish must not fail on "already exists".
+          status=$(crates_io_status "$crate" "$version")
+          if [ "$status" = "200" ]; then
+            echo "::notice::$crate $version is already on crates.io; nothing to publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::crates.io answered HTTP $status for $crate $version"
+            exit 1
+          fi
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io
+        if: steps.version.outputs.published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.version.outputs.published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATE: ${{ steps.version.outputs.crate }}
+        run: cargo publish --locked -p "$CRATE"

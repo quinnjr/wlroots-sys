@@ -431,12 +431,6 @@ note      = "Selection, drag-and-drop and the small standalone protocols."
 milestone = "M11"
 
 [[waived]]
-symbol    = "wlr_data_source_destroy"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
 symbol    = "wlr_data_source_dnd_action"
 reason    = "not-yet"
 note      = "Selection, drag-and-drop and the small standalone protocols."
@@ -1040,12 +1034,6 @@ milestone = "M8"
 
 [[waived]]
 symbol    = "wlr_keyboard_led_update"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
-symbol    = "wlr_keyboard_modifiers"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
@@ -1663,24 +1651,6 @@ milestone = "M10"
 
 
 [[waived]]
-symbol    = "wlr_seat_keyboard_clear_focus"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
-symbol    = "wlr_seat_keyboard_end_grab"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
-symbol    = "wlr_seat_keyboard_enter"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
 symbol    = "wlr_seat_keyboard_focus_change_event"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
@@ -1725,12 +1695,6 @@ note      = "Per-button press counts are never read; the implicit press-grab is 
 symbol    = "wlr_seat_pointer_clear_focus"
 reason    = "superseded-by"
 note      = "Grab-bypassing direct clear; focus clears through wlr_seat_pointer_notify_clear_focus (PointerFrame::clear_focus)."
-
-[[waived]]
-symbol    = "wlr_seat_pointer_end_grab"
-reason    = "interface-impl-only"
-note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (the implicit press-grab is automatic, modeled crate-side as PointerGrab)."
-milestone = "M13"
 
 [[waived]]
 symbol    = "wlr_seat_pointer_enter"
@@ -1807,12 +1771,6 @@ symbol    = "wlr_seat_start_drag"
 reason    = "not-yet"
 note      = "Selection and drag entry points on the seat."
 milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_seat_touch_end_grab"
-reason    = "interface-impl-only"
-note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (touch forwards defer to whatever grab wlroots holds)."
-milestone = "M13"
 
 
 [[waived]]
@@ -2332,12 +2290,6 @@ note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
 
 
-[[waived]]
-symbol    = "wlr_tablet_tool_axes"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
 
 
 [[waived]]
@@ -2354,12 +2306,6 @@ reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
 
-
-[[waived]]
-symbol    = "wlr_tablet_tool_tip_state"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
 
 [[waived]]
 symbol    = "wlr_tablet_tool_type"
@@ -2837,12 +2783,6 @@ note      = "Xwayland, feature-gated."
 milestone = "M12"
 
 [[waived]]
-symbol    = "wlr_xwayland_get_xwm_connection"
-reason    = "not-yet"
-note      = "Xwayland, feature-gated."
-milestone = "M12"
-
-[[waived]]
 symbol    = "wlr_xwayland_icccm_input_model"
 reason    = "not-yet"
 note      = "Xwayland, feature-gated."
@@ -3029,11 +2969,6 @@ note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
 milestone = "M8"
 
 [[waived]]
-symbol    = "wlr_tablet_v2_tablet_tool"
-reason    = "not-yet"
-note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
-milestone = "M8"
-[[waived]]
 symbol    = "wlr_output_cursor_size"
 reason    = "not-yet"
 note      = "size-list element for renderer get_cursor_sizes vtable (M13); cursor extents are read off the live object instead."
@@ -3055,3 +2990,9 @@ note      = "wlroots-owned per-output object lived in the manager list; observed
 symbol    = "wlr_output_head_v1_state"
 reason    = "internal"
 note      = "consumed by reference through wlr_output_head_v1_state_apply inside run_head_state; the type itself is never named."
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool"
+reason    = "not-yet"
+note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
+milestone = "M8"

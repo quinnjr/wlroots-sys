@@ -374,6 +374,11 @@ module = "runtime"
 item   = "Runtime::init_graphics"
 
 [[wrapped]]
+symbol = "wlr_data_source_destroy"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
 symbol = "wlr_dmabuf_attributes"
 module = "render::dmabuf"
 item   = "DmabufAttributes"
@@ -677,6 +682,11 @@ item   = "KeyEvent"
 symbol = "wlr_keyboard_modifier"
 module = "seat"
 item   = "Modifiers"
+
+[[wrapped]]
+symbol = "wlr_keyboard_modifiers"
+module = "backend"
+item   = "Runtime::is_session_locked"
 
 [[wrapped]]
 symbol = "wlr_keyboard_set_keymap"
@@ -1509,9 +1519,34 @@ module = "runtime"
 item   = "Runtime::focus_toplevel_keyboard"
 
 [[wrapped]]
+symbol = "wlr_seat_keyboard_clear_focus"
+module = "runtime"
+item   = "Runtime::clear_keyboard_focus"
+
+[[wrapped]]
 symbol = "wlr_seat_keyboard_notify_clear_focus"
 module = "runtime"
 item   = "Runtime::clear_keyboard_focus"
+
+[[wrapped]]
+symbol = "wlr_seat_keyboard_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_pointer_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_touch_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_keyboard_enter"
+module = "runtime"
+item   = "Runtime::focus_popup_keyboard"
 
 [[wrapped]]
 symbol = "wlr_seat_keyboard_notify_enter"
@@ -2239,6 +2274,11 @@ module = "runtime"
 item   = "Runtime::activate_xwayland_surface"
 
 [[wrapped]]
+symbol = "wlr_xwayland_get_xwm_connection"
+module = "xwm_wake"
+item   = "ToplevelHandler::xwayland_surface_mapped"
+
+[[wrapped]]
 symbol = "wlr_xwayland_net_wm_window_type"
 module = "xwayland"
 item   = "XwaylandSurface::window_type"
@@ -2683,6 +2723,16 @@ item   = "SeatHandler::tablet_pad_event"
 symbol = "wlr_tablet_tool"
 module = "backend"
 item   = "SeatHandler::tablet_tool_event"
+
+[[wrapped]]
+symbol = "wlr_tablet_tool_tip_state"
+module = "backend"
+item   = "Runtime::focus_popup_keyboard"
+
+[[wrapped]]
+symbol = "wlr_tablet_tool_axes"
+module = "backend"
+item   = "Runtime::focus_popup_keyboard"
 
 [[wrapped]]
 symbol = "wlr_tablet_tool_axis_event"

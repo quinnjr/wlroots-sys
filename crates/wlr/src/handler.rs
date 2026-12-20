@@ -816,6 +816,12 @@ pub trait ToplevelHandler {
     ///
     /// **Not** the same as destruction: a popup can be unmapped and mapped
     /// again, keeping its id.
+    ///
+    /// If it had a grab, that is still in force here and ends right after, so
+    /// the `focus_*` methods cannot move the keyboard yet. They can from
+    /// [`popup_destroyed`](ToplevelHandler::popup_destroyed), which a client
+    /// that only hides its popup leaves out; a compositor should then move it
+    /// at the next key or button, before that is delivered.
     fn popup_unmapped(&mut self, id: PopupId) {
         let _ = id;
     }
@@ -1717,6 +1723,18 @@ pub trait SeatHandler {
     ///
     /// Added additively — see the guarantee in [`crate`].
     fn touch_cancelled(&mut self) {}
+
+    /// The seat has no explicit grab any more: a popup's or a drag's is over,
+    /// and [`Runtime::seat_has_explicit_grab`](
+    /// crate::Runtime::seat_has_explicit_grab) is `false`. The other `focus_*`
+    /// methods than that for a popup did nothing until now, so this is the
+    /// place to call one that is still due.
+    ///
+    /// The popups may still be on screen, and the drag's drop is done. This is
+    /// called at the end of the event loop's turn in which the grab ended.
+    ///
+    /// Added additively — see the guarantee in [`crate`].
+    fn grab_ended(&mut self) {}
 
     /// A switch toggled. `on` is the position it toggled to: `true` is on
     /// (lid closed, tablet mode engaged), `false` is off. Notification
