@@ -10131,7 +10131,7 @@ impl Runtime {
     /// and subject to the same lock gate: while the session is locked no normal
     /// surface may take keyboard focus, so this returns `None`. Also `None` for
     /// an unknown id, a surface with no `wlr_surface` yet, or one whose surface
-    /// is not mapped. The paired X11 focus-in/out is sent separately by
+    /// is not mapped, and while a popup or a drag holds the keyboard. The paired X11 focus-in/out is sent separately by
     /// [`activate_xwayland_surface`](Runtime::activate_xwayland_surface).
     #[cfg(wlr_has_xwayland)]
     pub fn focus_xwayland_surface_keyboard(&self, id: XwaylandSurfaceId) -> Option<()> {
@@ -10155,6 +10155,11 @@ impl Runtime {
             }
             if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
                 return Some(());
+            }
+            // A popup or drag grab would drop the enter, so there is no focus
+            // change, and none to relay.
+            if sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) {
+                return None;
             }
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
@@ -10385,7 +10390,7 @@ impl Runtime {
 
     /// End whatever grabs are on the seat. A popup chain holding one is sent
     /// `popup_done`; a drag is cancelled.
-    fn end_explicit_grabs(&self) {
+    pub(crate) fn end_explicit_grabs(&self) {
         let Some(seat) = *self.inner.seat.borrow() else {
             return;
         };
@@ -10413,6 +10418,12 @@ impl Runtime {
         // grab would: it drops the clear below, and the lock surface's enter.
         self.end_explicit_grabs();
         self.clear_keyboard_focus();
+        // Nor the pointer, which a button still held would leave it.
+        self.set_pointer_grab(None);
+        if let Some(seat) = self.seat_ptr() {
+            // SAFETY: as in `end_explicit_grabs`.
+            unsafe { sys::wlr_seat_pointer_notify_clear_focus(seat.as_ptr()) };
+        }
         // Cover every output with an opaque black fill beneath the lock
         // surfaces, so any uncovered region shows black, never normal content.
         self.install_lock_fill();
@@ -12685,7 +12696,8 @@ impl Runtime {
     /// seat's keyboard focus currently is".
     ///
     /// `None` if this runtime has no seat, no live layer surface with that
-    /// id, or the surface is **not currently mapped** — the identical
+    /// id, a popup or a drag holds the keyboard, or the surface is **not
+    /// currently mapped** — the identical
     /// "resolves or it does not" reasoning
     /// [`focus_toplevel_keyboard`](Runtime::focus_toplevel_keyboard)'s own
     /// doc gives for its toplevel counterpart, checked against
@@ -12717,6 +12729,11 @@ impl Runtime {
             }
             if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
                 return Some(());
+            }
+            // A popup or drag grab would drop the enter, so there is no focus
+            // change, and none to relay.
+            if sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) {
+                return None;
             }
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
@@ -12871,7 +12888,10 @@ impl Runtime {
     /// surface sends nothing, so a compositor may call this on every geometry
     /// sync without churning leave/enter pairs at the client.
     ///
-    /// `None` if this runtime has no seat, no live toplevel with that id, or
+    /// `None` while a popup or a drag holds the keyboard, see
+    /// [`focus_popup_keyboard`](Runtime::focus_popup_keyboard).
+    ///
+    /// `None` too if this runtime has no seat, no live toplevel with that id, or
     /// the toplevel is **not currently mapped**. The last case is the ledger
     /// entry this method exists to close: this crate's own model has no
     /// concept of "unmapped" visible to a by-id caller (an id resolves or it
@@ -12914,6 +12934,11 @@ impl Runtime {
             }
             if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
                 return Some(());
+            }
+            // A popup or drag grab would drop the enter, so there is no focus
+            // change, and none to relay.
+            if sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) {
+                return None;
             }
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
@@ -12958,8 +12983,9 @@ impl Runtime {
     /// the same idempotence, and the same modifier and held-key replay.
     ///
     /// `None` if this runtime has no seat, the session is locked, there is no
-    /// live popup with that id, the popup is not currently mapped, or its
-    /// client did not ask for a grab ([`Popup::grab_requested`]).
+    /// live popup with that id, the popup is not currently mapped, its client
+    /// did not ask for a grab ([`Popup::grab_requested`]), or that grab is over,
+    /// as it is from a click outside on, though the popup may live longer.
     pub fn focus_popup_keyboard(&self, id: PopupId) -> Option<()> {
         // Input isolation, as in `focus_toplevel_keyboard`.
         if self.is_session_locked() {
@@ -12976,6 +13002,11 @@ impl Runtime {
         // tolerates by taking no keycodes.
         unsafe {
             if (*raw.as_ptr()).seat != seat.as_ptr() {
+                return None;
+            }
+            // `seat` stays set when the grab ends before the popup does, and a
+            // drag may have taken the grab over.
+            if !sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) || !(*seat.as_ptr()).drag.is_null() {
                 return None;
             }
             let base = (*raw.as_ptr()).base;
@@ -13017,10 +13048,16 @@ impl Runtime {
     /// Take the keyboard focus away from whatever has it.
     ///
     /// Harmless when nothing is focused, which matters: this is what every
-    /// "nothing is focused now" path calls, unconditionally.
+    /// "nothing is focused now" path calls, unconditionally. While a popup or a
+    /// drag holds the keyboard it does nothing.
     pub fn clear_keyboard_focus(&self) {
         let seat = *self.inner.seat.borrow();
         let Some(seat) = seat else { return };
+        // SAFETY: the seat is owned by the display and live for as long as
+        // this runtime can be used; the call only reads it.
+        if unsafe { sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) } {
+            return;
+        }
         // Drive text-input leave/deactivate off the focus loss *before* the
         // seat clears its focus, so the relay still sees the outgoing surface
         // (decision #4). Incoming is null: focus goes to nothing.

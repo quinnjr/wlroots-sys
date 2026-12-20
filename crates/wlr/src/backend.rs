@@ -6669,6 +6669,21 @@ unsafe fn input_method_grab<S: Handlers>(
     }
 }
 
+/// The input-method's keyboard grab if keys go to it now. While the session is
+/// locked they do not: they are the lock screen's, and an input method has no
+/// business reading a password.
+unsafe fn key_receiving_grab<S: Handlers>(
+    session: *const Session<'_, S>,
+) -> Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>> {
+    // SAFETY: as for `input_method_grab`.
+    unsafe {
+        if (*session).runtime.is_session_locked() {
+            return None;
+        }
+        input_method_grab(session)
+    }
+}
+
 /// Re-point a held input-method keyboard grab at `kb` after the seat's
 /// keyboard changes. The grab reads the seat keyboard exactly once, when it
 /// is created — without this, a keyboard attached (or replaced) while a grab
@@ -8316,6 +8331,7 @@ unsafe extern "C" fn on_session_lock_destroy<S: Handlers>(
             // the oracle is snapshotted before and the deactivate notified
             // after, exactly as `on_new_session_lock` does.
             let ime_was_active = runtime.input_method_active();
+            runtime.end_explicit_grabs();
             runtime.clear_keyboard_focus();
             if ime_was_active && !runtime.input_method_active() {
                 let deliver = (*session).deliver;
@@ -11206,7 +11222,7 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
             // is skipped entirely in that branch. The read happens *after*
             // `dispatcher.emit` returns, so it never races the keybinding
             // dispatch above.
-            let grab = input_method_grab(session);
+            let grab = key_receiving_grab(session);
             if let Some(grab) = grab {
                 sys::wlr_input_method_keyboard_grab_v2_send_key(
                     grab.as_ptr(),
@@ -11247,7 +11263,7 @@ unsafe extern "C" fn on_modifiers<S: Handlers>(
         // Mirror `on_key`: while an input-method holds the keyboard grab, the
         // modifier state goes to the grab instead of the seat's keyboard
         // (shared `input_method_grab` resolution, same re-entrancy discipline).
-        let grab = input_method_grab(session);
+        let grab = key_receiving_grab(session);
         if let Some(grab) = grab {
             sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
                 grab.as_ptr(),
