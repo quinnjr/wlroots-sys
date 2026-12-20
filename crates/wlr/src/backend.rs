@@ -1727,15 +1727,11 @@ impl Drop for ToplevelTableGuard<'_> {
 /// identical reason: see `Runtime::clear_popups`'s own doc — the per-popup
 /// destroy listener that would otherwise remove a stale row is itself torn
 /// down with this call's `Session`.
-///
-/// Also has the runtime forget the pointers it has to tablet tools' protocol
-/// objects, for that reason too.
 struct PopupTableGuard<'r>(&'r Runtime);
 
 impl Drop for PopupTableGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_popups();
-        self.0.forget_tablet_tool_objects();
     }
 }
 
@@ -2370,21 +2366,23 @@ impl<'d> Backend<'d> {
                 // EINTR: a signal landed mid-poll; retry with the same
                 // timeout.
             }
-            // Every callback this turn's dispatch could have invoked —
-            // including any `FdHandler::fd_ready` that called
-            // `Runtime::remove_fd` on itself or another source — has
-            // returned by now, so no `BorrowedFd` handed out during this
-            // turn can still be alive. This is the one point per turn
-            // `Runtime::remove_fd`'s deferred-close doc promises a close
-            // will actually happen by.
-            runtime.drain_pending_closes();
-            // Same point, same reason: a foreign-toplevel handle dropped from
-            // inside a handler deferred its wlroots destroy until the request
-            // signal emitting it had finished. See
-            // `RuntimeInner::pending_foreign_toplevel_destroys`.
-            runtime.drain_pending_foreign_toplevel_destroys();
-            // Flushing can end a grab too, by ending a client.
+            // Again as long as a grab ended: its handler may have left something
+            // to do, and flushing can end one too, by ending a client.
             loop {
+                runtime.end_finished_popup_grab();
+                // Every callback this turn's dispatch could have invoked —
+                // including any `FdHandler::fd_ready` that called
+                // `Runtime::remove_fd` on itself or another source — has
+                // returned by now, so no `BorrowedFd` handed out during this
+                // turn can still be alive. This is the one point per turn
+                // `Runtime::remove_fd`'s deferred-close doc promises a close
+                // will actually happen by.
+                runtime.drain_pending_closes();
+                // Same point, same reason: a foreign-toplevel handle dropped from
+                // inside a handler deferred its wlroots destroy until the request
+                // signal emitting it had finished. See
+                // `RuntimeInner::pending_foreign_toplevel_destroys`.
+                runtime.drain_pending_foreign_toplevel_destroys();
                 if let Some(display) = display {
                     display.flush_clients();
                 }
@@ -6076,10 +6074,41 @@ fn emit_tablet_tool_event<S: Handlers>(
             .dispatcher
             .emit(session, Event::TabletToolUpdate(id), deliver);
     }
-    if pressed {
-        // Last, as for a button. SAFETY: the tool outlives its own signal.
-        unsafe { session.runtime.record_tablet_tool_client(id) };
+    // Last, as for a button.
+    let at = session.runtime.inner.tablet_tool_at.get();
+    if let (true, Some((x, y))) = (pressed, at) {
+        let surface = session.runtime.leaf_surface_at(x, y).map(|hit| hit.0);
+        // SAFETY: a surface that was just found in the scene is live.
+        unsafe {
+            session
+                .runtime
+                .record_input_client(surface.unwrap_or(std::ptr::null_mut()));
+        }
     }
+}
+
+/// Note where a tool of `tablet` is, at `x` and `y` from 0 to 1 on it.
+///
+/// # Safety
+///
+/// `tablet` must be null or live.
+unsafe fn note_tablet_tool_at(runtime: &Runtime, tablet: *mut sys::wlr_tablet, x: f64, y: f64) {
+    let Some(cursor) = runtime.cursor_ptr().filter(|_| !tablet.is_null()) else {
+        return;
+    };
+    // SAFETY: the cursor is this runtime's own, and the tablet is live. wlroots
+    // takes NaN for the cursor's own coordinate, so that one is put right.
+    let (lx, ly) = unsafe {
+        let device = &raw mut (*tablet).base;
+        let (mut lx, mut ly) = (0.0, 0.0);
+        sys::wlr_cursor_absolute_to_layout_coords(cursor.as_ptr(), device, x, y, &mut lx, &mut ly);
+        (lx, ly)
+    };
+    let before = runtime.inner.tablet_tool_at.get().unwrap_or((lx, ly));
+    runtime.inner.tablet_tool_at.set(Some((
+        if x.is_nan() { before.0 } else { lx },
+        if y.is_nan() { before.1 } else { ly },
+    )));
 }
 
 /// A tablet tool entered or left proximity. Carries the tool (and tablet)
@@ -6099,6 +6128,7 @@ unsafe extern "C" fn on_tablet_tool_proximity<S: Handlers>(
         if ev.is_null() {
             return;
         }
+        note_tablet_tool_at((*session).runtime, (*ev).tablet, (*ev).x, (*ev).y);
         emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, false);
     }
 }
@@ -6119,6 +6149,14 @@ unsafe extern "C" fn on_tablet_tool_axis<S: Handlers>(
         if ev.is_null() {
             return;
         }
+        // NaN leaves a coordinate as it was: only one may have changed.
+        let axes = (*ev).updated_axes;
+        let changed = |axis: sys::wlr_tablet_tool_axes, at| {
+            if axes & axis.0 != 0 { at } else { f64::NAN }
+        };
+        let x = changed(sys::wlr_tablet_tool_axes::WLR_TABLET_TOOL_AXIS_X, (*ev).x);
+        let y = changed(sys::wlr_tablet_tool_axes::WLR_TABLET_TOOL_AXIS_Y, (*ev).y);
+        note_tablet_tool_at((*session).runtime, (*ev).tablet, x, y);
         emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, false);
     }
 }
@@ -6139,6 +6177,7 @@ unsafe extern "C" fn on_tablet_tool_tip<S: Handlers>(
         if ev.is_null() {
             return;
         }
+        note_tablet_tool_at((*session).runtime, (*ev).tablet, (*ev).x, (*ev).y);
         let pressed = (*ev).state == sys::wlr_tablet_tool_tip_state::WLR_TABLET_TOOL_TIP_DOWN;
         emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, pressed);
     }
@@ -8468,6 +8507,8 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
 
+        // The window that the pointer is on next did not see it begin.
+        crate::runtime::GesturePhase::cancel_all(runtime);
         // One that a client took meanwhile would keep the focus from the
         // window that is to have it.
         runtime.end_explicit_grabs();
@@ -10132,8 +10173,6 @@ unsafe extern "C" fn on_popup_destroy<S: Handlers>(
         // `Runtime::forget_toplevel`'s own comment describes. `forget_popup`
         // drops the pointer and nothing more.
         (*session).runtime.forget_popup(id);
-        // For one that was never on screen, and so did not go off it.
-        (*session).runtime.end_orphaned_popup_grab(None);
         let listeners = (*session).popups.borrow_mut().remove(&id);
         drop(listeners);
 

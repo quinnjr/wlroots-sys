@@ -1092,15 +1092,12 @@ opaque_id! {
 ///
 /// Keyed in the map by the hardware tool's own address (the [`TabletToolId`]
 /// wraps that key directly, so lookup is a membership check, not a search).
-/// The `wlr_tablet_v2_tablet_tool` the crate creates for clients is only to be
-/// read while the hardware tool is known to be live: wlroots owns it and frees
-/// it with that, and no public destroy signal could evict a v2-keyed entry —
-/// while this entry is evicted synchronously by the tablet device's destroy
+/// The `wlr_tablet_v2_tablet_tool` the crate creates for clients is
+/// deliberately *not* stored: wlroots owns it and frees it with the hardware
+/// tool, and no public destroy signal could evict a v2-keyed entry — while
+/// this entry is evicted synchronously by the tablet device's destroy
 /// handler (hardware tools live and die with their device) via
 /// [`Runtime::forget_tablet_tools_for_tablet`].
-///
-/// `v2` is also only good for the run that created the object, as the tool's
-/// destroy listener is.
 ///
 /// `v2_created` remembers whether the v2 object exists, so a later
 /// [`Runtime::ensure_tablet_tool`] — after the manager or the seat finally
@@ -1109,7 +1106,6 @@ opaque_id! {
 pub(crate) struct TabletToolEntry {
     pub(crate) tablet: NonNull<sys::wlr_tablet>,
     pub(crate) v2_created: bool,
-    pub(crate) v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
 }
 
 /// One tracked hardware tablet pad: whether its client-facing
@@ -3005,6 +3001,9 @@ pub(crate) struct RuntimeInner {
     /// since. Only to be compared with; forgotten when the surface goes.
     pub(crate) focus_before_popup: std::cell::Cell<Option<*mut sys::wlr_surface>>,
 
+    /// Where a tablet tool was last, in the layout.
+    pub(crate) tablet_tool_at: std::cell::Cell<Option<(f64, f64)>>,
+
     /// Whether a grab ended that the handler was not told of yet.
     pub(crate) grab_end_due: std::cell::Cell<bool>,
 
@@ -3987,6 +3986,7 @@ impl Runtime {
                 focus_before_popup: std::cell::Cell::new(None),
                 popups_with_grab: RefCell::new(HashSet::new()),
                 grab_end_due: std::cell::Cell::new(false),
+                tablet_tool_at: std::cell::Cell::new(None),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
@@ -9680,15 +9680,11 @@ impl Runtime {
         &self,
         tool: NonNull<sys::wlr_tablet_tool>,
         tablet: NonNull<sys::wlr_tablet>,
-        v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
+        v2_created: bool,
     ) {
         self.inner.tablet_tools.borrow_mut().insert(
             tool.as_ptr() as usize,
-            TabletToolEntry {
-                tablet,
-                v2_created: v2.is_some(),
-                v2,
-            },
+            TabletToolEntry { tablet, v2_created },
         );
     }
 
@@ -9841,8 +9837,9 @@ impl Runtime {
     /// their existing id — creation is idempotent, so every tool-signal
     /// handler can call this unconditionally. A tracked tool whose v2
     /// object was skipped (no manager, no seat, or wlroots refused) gets
-    /// its creation re-attempted here once both exist, while the returned id
-    /// never changes.
+    /// its creation re-attempted here once both exist — the `v2_created`
+    /// flag is what remembers it was skipped — while the returned id never
+    /// changes.
     ///
     /// The hardware tool is always recorded, even when no v2 object could be
     /// created (no manager, no seat, or wlroots refused): notification must
@@ -9873,7 +9870,7 @@ impl Runtime {
             return unsafe { self.try_tablet_tool(tool.as_ptr()) }
                 .expect("tracked tool with a v2 object resolves");
         }
-        let mut v2 = None;
+        let mut v2_created = false;
         if let (Some(manager), Some(seat)) = (self.tablet_manager_ptr(), self.seat_ptr()) {
             // SAFETY: manager and seat are live (display-owned and
             // runtime-owned respectively) and `tool` is the live hardware
@@ -9886,43 +9883,14 @@ impl Runtime {
             let created = unsafe {
                 sys::wlr_tablet_tool_create(manager.as_ptr(), seat.as_ptr(), tool.as_ptr())
             };
-            v2 = NonNull::new(created);
+            v2_created = !created.is_null();
         }
         if let Some(entry) = self.inner.tablet_tools.borrow_mut().get_mut(&key) {
-            entry.v2_created |= v2.is_some();
-            entry.v2 = entry.v2.or(v2);
+            entry.v2_created |= v2_created;
         } else {
-            self.record_tablet_tool(tool, tablet, v2);
+            self.record_tablet_tool(tool, tablet, v2_created);
         }
         TabletToolId(key)
-    }
-
-    /// Drop the pointers to the tools' protocol objects at the end of a run:
-    /// nobody tells of a tool that is destroyed after it.
-    pub(crate) fn forget_tablet_tool_objects(&self) {
-        for entry in self.inner.tablet_tools.borrow_mut().values_mut() {
-            entry.v2 = None;
-        }
-    }
-
-    /// Note the client that a tablet tool is over as the one the user last did
-    /// something in. It is the compositor that tells clients of a tool; without
-    /// that, nothing is noted.
-    ///
-    /// # Safety
-    ///
-    /// The tool that `id` names must be live.
-    pub(crate) unsafe fn record_tablet_tool_client(&self, id: TabletToolId) {
-        let tools = self.inner.tablet_tools.borrow();
-        let v2 = tools.get(&id.0).and_then(|entry| entry.v2);
-        drop(tools);
-        // SAFETY: wlroots frees the object with the tool, and forgets a surface
-        // that goes away.
-        let surface = v2.map(|v2| unsafe { (*v2.as_ptr()).focused_surface });
-        if let Some(surface) = surface.filter(|surface| !surface.is_null()) {
-            // SAFETY: as above.
-            unsafe { self.record_input_client(surface) };
-        }
     }
 
     /// Debug accessor: number of tracked tablet pads.
@@ -10799,28 +10767,38 @@ impl Runtime {
     pub(crate) fn popup_leaves_grab(&self, id: PopupId) {
         if let Some(popup) = self.popup_raw(id) {
             self.inner.popups_with_grab.borrow_mut().remove(&popup);
-            self.end_orphaned_popup_grab(Some(popup));
         }
     }
 
-    /// End the popup grab if only popups that had their time are left on it,
-    /// `leaving` aside: wlroots would wait for those to close as well.
-    pub(crate) fn end_orphaned_popup_grab(&self, leaving: Option<NonNull<sys::wlr_xdg_popup>>) {
+    /// End the popup grab if only popups that had their time are left on it:
+    /// wlroots would wait for those to close as well. Called once in each turn
+    /// of the event loop, as not every popup is announced, and a drag may have
+    /// a part of the grab until then.
+    pub(crate) fn end_finished_popup_grab(&self) {
         let Some((seat, grab)) = self
             .seat_ptr()
             .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
         else {
             return;
         };
-        // SAFETY: the seat and the grab are live. Ending the keyboard's grab
-        // ends the pointer's and touch's as well.
+        // SAFETY: the seat and the grab are live, also after the end of the
+        // latter, which only goes when its popups do. Each call does nothing
+        // if the one before has ended that one too.
         unsafe {
-            let mut popups = self.popups_on_grab(grab);
-            popups.retain(|popup| Some(popup.raw) != leaving);
-            let in_force =
-                (*seat.as_ptr()).keyboard_state.grab == &raw mut (*grab.as_ptr()).keyboard_grab;
-            if in_force && !popups.is_empty() && popups.iter().all(|popup| popup.over) {
-                sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
+            let popups = self.popups_on_grab(grab);
+            let finished = !popups.is_empty() && popups.iter().all(|popup| popup.over);
+            if !finished || !(*seat.as_ptr()).drag.is_null() {
+                return;
+            }
+            let (seat, grab) = (seat.as_ptr(), grab.as_ptr());
+            if (*seat).keyboard_state.grab == &raw mut (*grab).keyboard_grab {
+                sys::wlr_seat_keyboard_end_grab(seat);
+            }
+            if (*seat).pointer_state.grab == &raw mut (*grab).pointer_grab {
+                sys::wlr_seat_pointer_end_grab(seat);
+            }
+            if (*seat).touch_state.grab == &raw mut (*grab).touch_grab {
+                sys::wlr_seat_touch_end_grab(seat);
             }
         }
     }

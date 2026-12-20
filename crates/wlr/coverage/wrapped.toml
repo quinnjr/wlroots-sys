@@ -2725,8 +2725,8 @@ module = "backend"
 item   = "Runtime::focus_popup_keyboard"
 
 [[wrapped]]
-symbol = "wlr_tablet_v2_tablet_tool"
-module = "runtime"
+symbol = "wlr_tablet_tool_axes"
+module = "backend"
 item   = "Runtime::focus_popup_keyboard"
 
 [[wrapped]]

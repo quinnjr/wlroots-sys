@@ -2290,12 +2290,6 @@ note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
 
 
-[[waived]]
-symbol    = "wlr_tablet_tool_axes"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
 
 
 [[waived]]
@@ -3002,3 +2996,9 @@ note      = "wlroots-owned per-output object lived in the manager list; observed
 symbol    = "wlr_output_head_v1_state"
 reason    = "internal"
 note      = "consumed by reference through wlr_output_head_v1_state_apply inside run_head_state; the type itself is never named."
+
+[[waived]]
+symbol    = "wlr_tablet_v2_tablet_tool"
+reason    = "not-yet"
+note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
+milestone = "M8"
