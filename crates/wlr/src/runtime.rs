@@ -10590,6 +10590,44 @@ impl Runtime {
             .collect()
     }
 
+    /// Judge the grab that a popup just asked for, if `touch` is a popup's:
+    /// it is in force at once, also if the popup is never shown.
+    pub(crate) fn popup_grab_began(&self, touch: *mut sys::wlr_seat_touch_grab) {
+        let Some(seat) = self.seat_ptr() else {
+            return;
+        };
+        for (id, popup, _) in self.popups_on_grab(seat) {
+            // SAFETY: the popup is live, on the grab of a live seat. The last
+            // to ask is the first on its list.
+            unsafe {
+                let base = (*popup.as_ptr()).base;
+                let Some(grab) = Self::popup_grab_of(base, seat) else {
+                    return;
+                };
+                if &raw mut (*grab.as_ptr()).touch_grab != touch {
+                    return;
+                }
+                if (*grab.as_ptr()).popups.next != &raw mut (*popup.as_ptr()).grab_link {
+                    continue;
+                }
+                let client = Self::surface_client((*base).surface);
+                if self.is_session_locked() || !self.client_may_grab(seat, client) {
+                    self.deny_popup_grab(id, seat, grab);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Whether `client` has the keyboard, or is the one the user last did
+    /// something in.
+    fn client_may_grab(&self, seat: NonNull<sys::wlr_seat>, client: *mut sys::wl_client) -> bool {
+        // SAFETY: the seat is live, and so is the surface it has in focus.
+        let focused =
+            unsafe { Self::surface_client((*seat.as_ptr()).keyboard_state.focused_surface) };
+        focused == client || self.is_last_input_client(client)
+    }
+
     /// Note that the grab on the keyboard ended: none of the popups it was for
     /// gets the keyboard again. wlroots keeps them on it until they go off
     /// screen, and so for the next grab.
@@ -10600,9 +10638,16 @@ impl Runtime {
         let mut popups = self.popups_on_grab(seat);
         popups.retain(|(_, _, over)| !over);
         // SAFETY: the seat is this runtime's own and the popups are live. A
-        // seat's `drag` is set for as long as the drag has a grab.
+        // seat's `drag` is set for as long as the drag has a grab, and it has
+        // the live surface that it is over for its `focus` then.
         unsafe {
-            let drag = !(*seat.as_ptr()).drag.is_null();
+            let drag = (*seat.as_ptr()).drag;
+            if !drag.is_null() && (*drag).dropped {
+                // Where the user let go, and not where they pressed: that
+                // client may ask what to do in a menu.
+                self.record_input_client((*drag).focus);
+            }
+            let drag = !drag.is_null();
             let first = popups.first().filter(|_| drag);
             let grab = first.and_then(|(_, popup, _)| {
                 Self::popup_grab_of((*popup.as_ptr()).base, seat).map(NonNull::as_ptr)
@@ -10679,6 +10724,9 @@ impl Runtime {
                 .any(|(_, popup, _)| (*(*popup.as_ptr()).base).surface == focused);
             if has_it {
                 (*grab.as_ptr()).client = Self::surface_client(focused);
+                if let Some(entry) = self.inner.popups.borrow().get(&id) {
+                    crate::popup::send_popup_done(entry.raw);
+                }
             } else {
                 sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
             }
@@ -11988,6 +12036,17 @@ impl Runtime {
     /// **not** do.
     pub fn popup_is_grabbing(&self, id: PopupId) -> bool {
         self.popup(id).is_some_and(|p| p.grab_requested())
+    }
+
+    /// Whether the grab that popup `id` asked for with `xdg_popup.grab` was let
+    /// have, and is not over. `false` for an unknown id.
+    ///
+    /// Unlike [`popup_is_grabbing`](Runtime::popup_is_grabbing), which tells
+    /// whether it asked.
+    pub fn popup_has_grab(&self, id: PopupId) -> bool {
+        let popups = self.seat_ptr().map(|seat| self.popups_on_grab(seat));
+        let mut popups = popups.into_iter().flatten();
+        popups.any(|(on_grab, _, over)| on_grab == id && !over)
     }
 
     /// Whether *some* explicit seat grab is in force right now —
@@ -13379,15 +13438,16 @@ impl Runtime {
     /// Otherwise as [`focus_toplevel_keyboard`](Runtime::focus_toplevel_keyboard):
     /// the same idempotence, and the same modifier and held-key replay.
     ///
-    /// wlroots does not check the serial a grab is asked for with, so this
-    /// does not give the keyboard to a client the user did nothing in: it must
-    /// have the keyboard already, or the last click, touch or key press. A
+    /// wlroots does not check the serial a grab is asked for with, so a client
+    /// the user did nothing in is denied it: it must have the keyboard already,
+    /// or the last click, touch, key press or drop. A
     /// panel that is clicked on qualifies, though it takes no keyboard itself,
     /// and so does the next menu it opens. Focusing a surface that is not a
     /// popup ends that, unless it gives back what a popup had.
-    /// Otherwise the grab is denied: it ends, or goes back to the popup that has
-    /// the keyboard. Close the popup then, with
-    /// [`dismiss_popup`](Runtime::dismiss_popup), as xdg-shell asks for.
+    /// The denied grab ends as it is asked for, or goes back to the popup that
+    /// has the keyboard, and the client is told. Close the popup when it is
+    /// shown all the same, with [`dismiss_popup`](Runtime::dismiss_popup):
+    /// [`popup_has_grab`](Runtime::popup_has_grab) tells.
     ///
     /// `None` if this runtime has no seat, the session is locked, there is no
     /// live popup with that id, the popup is not currently mapped, its client
@@ -13438,7 +13498,7 @@ impl Runtime {
                 (*grab.as_ptr()).client = client;
                 return Some(());
             }
-            if Self::surface_client(focused) != client && !self.is_last_input_client(client) {
+            if !self.client_may_grab(seat, client) {
                 self.deny_popup_grab(id, seat, grab);
                 return None;
             }

@@ -2625,6 +2625,14 @@ impl<'d> Backend<'d> {
             });
             regs.push(unsafe {
                 Registration::link_bare(
+                    &raw mut (*seat.as_ptr()).events.touch_grab_begin,
+                    on_touch_grab_begin::<S>,
+                    (session as *const Session<'_, S>).cast::<()>(),
+                    std::ptr::null(),
+                )
+            });
+            regs.push(unsafe {
+                Registration::link_bare(
                     &raw mut (*seat.as_ptr()).events.start_drag,
                     on_start_drag::<S>,
                     (session as *const Session<'_, S>).cast::<()>(),
@@ -5101,6 +5109,22 @@ unsafe extern "C" fn on_request_set_primary_selection<S: Handlers>(
         if let Some(seat) = (*session).runtime.seat_ptr() {
             sys::wlr_seat_set_primary_selection(seat.as_ptr(), (*event).source, (*event).serial);
         }
+    }
+}
+
+/// A grab on touch began: a popup's, which has begun the other two already, or
+/// a drag's.
+unsafe extern "C" fn on_touch_grab_begin<S: Handlers>(
+    l: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked into this runtime's own seat's `events.touch_grab_begin`,
+    // whose `session` is the `*const Session<'_, S>` paired with this
+    // instantiation, and whose data is the grab.
+    unsafe {
+        let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
+        let runtime = (*session).runtime;
+        runtime.popup_grab_began(data.cast::<sys::wlr_seat_touch_grab>());
     }
 }
 
