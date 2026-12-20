@@ -6439,6 +6439,19 @@ impl Runtime {
         Some(out)
     }
 
+    /// Whether layer surface `id` asks for the keyboard whatever else has it,
+    /// as a launcher does, and not only
+    /// [on demand](crate::LayerSurface::keyboard_interactive). `false` for an
+    /// unknown id, and before its first commit.
+    pub fn layer_surface_wants_keyboard_now(&self, id: LayerSurfaceId) -> bool {
+        use sys::zwlr_layer_surface_v1_keyboard_interactivity as Mode;
+        self.layer_surface_ptr(id).is_some_and(|raw| {
+            // SAFETY: a present entry names a live layer surface.
+            let mode = unsafe { (*raw.as_ptr()).current.keyboard_interactive };
+            mode == Mode::ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+        })
+    }
+
     /// The topmost node at layout coordinates `(x, y)`, with the coordinates
     /// relative to that node.
     ///
@@ -13948,6 +13961,20 @@ impl Runtime {
             }
         });
         hit.map(|(id, _)| *id)
+    }
+
+    /// The X11 window that a click at `(x, y)` goes to, if it goes to one.
+    /// `None` while the session is locked. A window that lets clicks through is
+    /// not one.
+    #[cfg(wlr_has_xwayland)]
+    pub fn xwayland_surface_at(&self, x: f64, y: f64) -> Option<XwaylandSurfaceId> {
+        let surface = self.root_surface_at(x, y)?;
+        let windows = self.inner.xwayland_surfaces.borrow();
+        // SAFETY: a present entry names a live X11 window.
+        let mut hit = windows
+            .iter()
+            .filter(|(_, entry)| unsafe { (*entry.raw.as_ptr()).surface } == surface);
+        hit.next().map(|(id, _)| *id)
     }
 
     /// The layer surface that a click at `(x, y)` goes to, if it goes to one,
