@@ -4075,6 +4075,14 @@ unsafe extern "C" fn on_xwayland_surface_associate<S: Handlers>(
         if !(*surface).mapped && sys::wlr_surface_has_buffer(surface) {
             sys::wlr_surface_map(surface);
         }
+
+        // wlroots read the window's properties just before this signal, with
+        // blocking replies outside its X11 handler; whatever X sent meanwhile
+        // may now sit in libxcb's queue with nothing to look at it. See
+        // `xwm_wake`.
+        if let Some(xwayland) = runtime.xwayland_ptr() {
+            crate::xwm_wake::wake_xwm(xwayland);
+        }
     }
 }
 

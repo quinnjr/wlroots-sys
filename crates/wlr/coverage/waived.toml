@@ -2783,12 +2783,6 @@ note      = "Xwayland, feature-gated."
 milestone = "M12"
 
 [[waived]]
-symbol    = "wlr_xwayland_get_xwm_connection"
-reason    = "not-yet"
-note      = "Xwayland, feature-gated."
-milestone = "M12"
-
-[[waived]]
 symbol    = "wlr_xwayland_icccm_input_model"
 reason    = "not-yet"
 note      = "Xwayland, feature-gated."

@@ -2274,6 +2274,11 @@ module = "runtime"
 item   = "Runtime::activate_xwayland_surface"
 
 [[wrapped]]
+symbol = "wlr_xwayland_get_xwm_connection"
+module = "xwm_wake"
+item   = "ToplevelHandler::xwayland_surface_mapped"
+
+[[wrapped]]
 symbol = "wlr_xwayland_net_wm_window_type"
 module = "xwayland"
 item   = "XwaylandSurface::window_type"
