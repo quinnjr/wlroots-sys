@@ -1727,11 +1727,15 @@ impl Drop for ToplevelTableGuard<'_> {
 /// identical reason: see `Runtime::clear_popups`'s own doc — the per-popup
 /// destroy listener that would otherwise remove a stale row is itself torn
 /// down with this call's `Session`.
+///
+/// Also has the runtime forget the pointers it has to tablet tools' protocol
+/// objects, for that reason too.
 struct PopupTableGuard<'r>(&'r Runtime);
 
 impl Drop for PopupTableGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_popups();
+        self.0.forget_tablet_tool_objects();
     }
 }
 
@@ -2619,6 +2623,14 @@ impl<'d> Backend<'d> {
                 Registration::link_bare(
                     &raw mut (*seat.as_ptr()).events.keyboard_grab_end,
                     on_keyboard_grab_end::<S>,
+                    (session as *const Session<'_, S>).cast::<()>(),
+                    std::ptr::null(),
+                )
+            });
+            regs.push(unsafe {
+                Registration::link_bare(
+                    &raw mut (*seat.as_ptr()).events.pointer_grab_end,
+                    on_pointer_grab_end::<S>,
                     (session as *const Session<'_, S>).cast::<()>(),
                     std::ptr::null(),
                 )
@@ -3583,6 +3595,7 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
         Event::TouchDown(id) => state.touch_down(id),
         Event::TouchUp(id) => state.touch_up(id),
         Event::TouchCancelled => state.touch_cancelled(),
+        Event::GrabEnded => state.grab_ended(),
         Event::SwitchToggled(id, on) => state.switch_toggled(id, on),
         Event::SessionLockChanged(locked) => state.session_lock_changed(locked),
         Event::RequestSetShape(device, serial, shape) => {
@@ -5140,6 +5153,29 @@ unsafe extern "C" fn on_keyboard_grab_end<S: Handlers>(
     unsafe {
         let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
         (*session).runtime.popup_grab_ended();
+        announce_grab_end(&*session);
+    }
+}
+
+/// A grab on the pointer is over: a popup chain's, or a drag's.
+unsafe extern "C" fn on_pointer_grab_end<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as in `on_keyboard_grab_end`, for `events.pointer_grab_end`.
+    unsafe {
+        let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
+        announce_grab_end(&*session);
+    }
+}
+
+/// Tell the handler that a grab is over, at the last of the two that end one
+/// after the other.
+fn announce_grab_end<S: Handlers>(session: &Session<'_, S>) {
+    if !session.runtime.seat_has_explicit_grab() {
+        let deliver = session.deliver;
+        // SAFETY: as in `emit_tablet_tool_event`.
+        unsafe { session.dispatcher.emit(session, Event::GrabEnded, deliver) };
     }
 }
 
@@ -13118,6 +13154,7 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         | Event::TouchDown(..)
         | Event::TouchUp(..)
         | Event::TouchCancelled
+        | Event::GrabEnded
         | Event::SwitchToggled(..)
         // Unreachable: `run` never registers a session-lock manager either
         // (`Backend::register_toplevel_and_input` is `run_all`'s hook; `run`

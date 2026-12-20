@@ -1724,6 +1724,17 @@ pub trait SeatHandler {
     /// Added additively — see the guarantee in [`crate`].
     fn touch_cancelled(&mut self) {}
 
+    /// The seat has no explicit grab any more: a popup's or a drag's is over,
+    /// and [`Runtime::seat_has_explicit_grab`](
+    /// crate::Runtime::seat_has_explicit_grab) is `false`. The other `focus_*`
+    /// methods than that for a popup did nothing until now, so this is the
+    /// place to call one that is still due.
+    ///
+    /// The popups may still be on screen, and the drag's drop is done.
+    ///
+    /// Added additively — see the guarantee in [`crate`].
+    fn grab_ended(&mut self) {}
+
     /// A switch toggled. `on` is the position it toggled to: `true` is on
     /// (lid closed, tablet mode engaged), `false` is off. Notification
     /// only: there is no client forward for switches — no protocol carries

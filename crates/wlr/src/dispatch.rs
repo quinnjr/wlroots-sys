@@ -326,6 +326,9 @@ pub(crate) enum Event {
     /// terms as `InputMethodCommitted`.
     TouchCancelled,
 
+    /// The last explicit grab on the seat's pointer and keyboard is over.
+    GrabEnded,
+
     /// A switch toggled — a lid closed or opened, tablet mode engaged or
     /// left. Carries the crate's own [`SwitchId`] handle for the device and
     /// the position it toggled to (`true` is on), both read at emission

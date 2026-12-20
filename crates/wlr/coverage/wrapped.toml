@@ -2720,6 +2720,16 @@ module = "backend"
 item   = "SeatHandler::tablet_tool_event"
 
 [[wrapped]]
+symbol = "wlr_tablet_tool_tip_state"
+module = "backend"
+item   = "Runtime::focus_popup_keyboard"
+
+[[wrapped]]
+symbol = "wlr_tablet_v2_tablet_tool"
+module = "runtime"
+item   = "Runtime::focus_popup_keyboard"
+
+[[wrapped]]
 symbol = "wlr_tablet_tool_axis_event"
 module = "backend"
 item   = "SeatHandler::tablet_tool_event"

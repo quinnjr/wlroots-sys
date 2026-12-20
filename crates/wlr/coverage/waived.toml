@@ -2314,12 +2314,6 @@ milestone = "M8"
 
 
 [[waived]]
-symbol    = "wlr_tablet_tool_tip_state"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
 symbol    = "wlr_tablet_tool_type"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
@@ -2986,11 +2980,6 @@ reason    = "not-yet"
 note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
 milestone = "M8"
 
-[[waived]]
-symbol    = "wlr_tablet_v2_tablet_tool"
-reason    = "not-yet"
-note      = "Tablet v2 protocol objects: creation is wrapped, sends land later."
-milestone = "M8"
 [[waived]]
 symbol    = "wlr_output_cursor_size"
 reason    = "not-yet"

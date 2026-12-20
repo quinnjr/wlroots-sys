@@ -1099,12 +1099,16 @@ opaque_id! {
 /// handler (hardware tools live and die with their device) via
 /// [`Runtime::forget_tablet_tools_for_tablet`].
 ///
-/// `v2` is `None` until the v2 object exists, so that a later
+/// `v2` is also only good for the run that created the object, as the tool's
+/// destroy listener is.
+///
+/// `v2_created` remembers whether the v2 object exists, so a later
 /// [`Runtime::ensure_tablet_tool`] — after the manager or the seat finally
 /// exists — re-attempts the creation an earlier call had to skip instead
 /// of early-returning on the tracked id forever.
 pub(crate) struct TabletToolEntry {
     pub(crate) tablet: NonNull<sys::wlr_tablet>,
+    pub(crate) v2_created: bool,
     pub(crate) v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
 }
 
@@ -1116,7 +1120,7 @@ pub(crate) struct TabletToolEntry {
 /// (which [`TabletPadId`] wraps directly), and this payload exists only so
 /// a later [`Runtime::ensure_tablet_pad`] can re-attempt a creation an
 /// earlier call had to skip, the same retry [`TabletToolEntry`]'s
-/// `v2` gives tools.
+/// `v2_created` gives tools.
 pub(crate) struct TabletPadEntry {
     pub(crate) v2_created: bool,
 }
@@ -9674,10 +9678,14 @@ impl Runtime {
         tablet: NonNull<sys::wlr_tablet>,
         v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
     ) {
-        self.inner
-            .tablet_tools
-            .borrow_mut()
-            .insert(tool.as_ptr() as usize, TabletToolEntry { tablet, v2 });
+        self.inner.tablet_tools.borrow_mut().insert(
+            tool.as_ptr() as usize,
+            TabletToolEntry {
+                tablet,
+                v2_created: v2.is_some(),
+                v2,
+            },
+        );
     }
 
     /// The [`TabletToolId`] for a hardware tool this runtime tracks, or
@@ -9853,7 +9861,7 @@ impl Runtime {
             .tablet_tools
             .borrow()
             .get(&key)
-            .is_some_and(|entry| entry.v2.is_some())
+            .is_some_and(|entry| entry.v2_created)
         {
             // SAFETY: `tool` is live per the caller's signal emission (the
             // address is compared, never dereferenced), so the `try_`
@@ -9877,11 +9885,20 @@ impl Runtime {
             v2 = NonNull::new(created);
         }
         if let Some(entry) = self.inner.tablet_tools.borrow_mut().get_mut(&key) {
+            entry.v2_created |= v2.is_some();
             entry.v2 = entry.v2.or(v2);
         } else {
             self.record_tablet_tool(tool, tablet, v2);
         }
         TabletToolId(key)
+    }
+
+    /// Drop the pointers to the tools' protocol objects at the end of a run:
+    /// nobody tells of a tool that is destroyed after it.
+    pub(crate) fn forget_tablet_tool_objects(&self) {
+        for entry in self.inner.tablet_tools.borrow_mut().values_mut() {
+            entry.v2 = None;
+        }
     }
 
     /// Note the client that a tablet tool is over as the one the user last did
