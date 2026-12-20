@@ -2234,7 +2234,6 @@ impl TouchFrame {
         // per the caller's contract. The table borrow ended inside
         // `seat_ptr`, so no borrow crosses this emit.
         unsafe {
-            self.runtime.record_input_client(surface);
             sys::wlr_seat_touch_notify_down(seat.as_ptr(), surface, time_msec, touch_id, sx, sy)
         }
     }
@@ -3472,9 +3471,6 @@ pub(crate) struct PopupEntry {
     /// `(*popup).parent` is NULL then, so this is the only place the answer
     /// exists — see [`PopupParent`]'s own doc.
     pub(crate) parent: PopupParent,
-    /// Whether the grab it asked for is over. `wlr_xdg_popup.seat` stays set
-    /// then, until the popup is off screen.
-    pub(crate) grab_over: std::cell::Cell<bool>,
     /// Whether [`Runtime::configure_popup`] has ever sent a configure for this
     /// popup. Read by nothing in P1's own logic; it is the flag a compositor's
     /// reactive-reposition pass needs to tell "never placed" from "placed and
@@ -10526,7 +10522,8 @@ impl Runtime {
             .is_some_and(|last| last.alive.get() && last.client == client)
     }
 
-    /// The popup grab that is on the seat, if there is one.
+    /// The popup grab of `seat`, whether or not it is in force, if there is
+    /// one: wlroots keeps it for as long as a popup belongs to it.
     ///
     /// # Safety
     ///
@@ -10546,7 +10543,7 @@ impl Runtime {
                 let grab = link
                     .byte_sub(std::mem::offset_of!(sys::wlr_xdg_popup_grab, link))
                     .cast::<sys::wlr_xdg_popup_grab>();
-                if &raw mut (*grab).keyboard_grab == (*seat.as_ptr()).keyboard_state.grab {
+                if (*grab).seat == seat.as_ptr() {
                     return NonNull::new(grab);
                 }
                 link = (*link).next;
@@ -10555,17 +10552,48 @@ impl Runtime {
         None
     }
 
-    /// Note that the popups' grab is over, which wlroots does not on the popups.
-    /// One that is not on screen can ask for the next.
+    /// Take the popups off the grab that just ended.
+    ///
+    /// wlroots does so only as each goes off screen. Until then one whose
+    /// client is slow to close it would count for the next grab, and keep that
+    /// in force when the popups that asked for it are gone.
     pub(crate) fn end_popup_grabs(&self) {
-        for entry in self.inner.popups.borrow().values() {
-            // SAFETY: a present entry names a live popup, whose `base` and
-            // surface are live once checked for null.
-            let mapped = unsafe {
-                let base = (*entry.raw.as_ptr()).base;
-                !base.is_null() && !(*base).surface.is_null() && (*(*base).surface).mapped
-            };
-            entry.grab_over.set(mapped);
+        let Some(seat) = self.seat_ptr() else {
+            return;
+        };
+        let popups: Vec<_> = {
+            let popups = self.inner.popups.borrow();
+            popups.values().map(|entry| entry.raw.as_ptr()).collect()
+        };
+        for popup in popups {
+            // SAFETY: the registry names live popups, and nothing here frees
+            // one. A popup with a `seat` is linked into that seat's grab by its
+            // `grab_link`, except while it goes off screen, and then it is not
+            // mapped. The ends are no-ops for a grab not in force, and wlroots
+            // is not walking the list when it says that the grab ended.
+            unsafe {
+                let base = (*popup).base;
+                if (*popup).seat != seat.as_ptr()
+                    || base.is_null()
+                    || (*base).surface.is_null()
+                    || !(*(*base).surface).mapped
+                {
+                    continue;
+                }
+                if let Some(grab) = Self::popup_grab_of(base, seat) {
+                    // Still there if it was a drag's that ended, which takes
+                    // over the pointer's or touch's and not both.
+                    let grab = grab.as_ptr();
+                    if (*seat.as_ptr()).pointer_state.grab == &raw mut (*grab).pointer_grab {
+                        sys::wlr_seat_pointer_end_grab(seat.as_ptr());
+                    }
+                    if (*seat.as_ptr()).touch_state.grab == &raw mut (*grab).touch_grab {
+                        sys::wlr_seat_touch_end_grab(seat.as_ptr());
+                    }
+                }
+                crate::backend::remove_list_link(&raw mut (*popup).grab_link);
+                (*popup).seat = std::ptr::null_mut();
+            }
         }
     }
 
@@ -10577,6 +10605,14 @@ impl Runtime {
     /// the corner of its buffer, not of its window geometry, which leaves out
     /// the shadow a client draws around itself.
     pub fn keyboard_focus_position(&self) -> Option<(i32, i32)> {
+        let seat = self.seat_ptr()?;
+        // SAFETY: the seat is this runtime's own, live here.
+        self.surface_position(unsafe { (*seat.as_ptr()).keyboard_state.focused_surface })
+    }
+
+    /// Where `surface` is in the scene, or `None` if it is not on screen. It is
+    /// only compared with.
+    pub(crate) fn surface_position(&self, surface: *mut sys::wlr_surface) -> Option<(i32, i32)> {
         struct Search {
             surface: *mut sys::wlr_surface,
             found: Option<(i32, i32)>,
@@ -10603,26 +10639,24 @@ impl Runtime {
                 }
             }
         }
-        let seat = self.seat_ptr()?;
+        if surface.is_null() {
+            return None;
+        }
         let scene = self.scene_ptr()?;
-        // SAFETY: the seat and the scene are this runtime's own, and `visit`
-        // changes nothing in either.
+        let mut search = Search {
+            surface,
+            found: None,
+        };
+        // SAFETY: the scene is this runtime's own, and `visit` changes nothing
+        // in it.
         unsafe {
-            let surface = (*seat.as_ptr()).keyboard_state.focused_surface;
-            if surface.is_null() {
-                return None;
-            }
-            let mut search = Search {
-                surface,
-                found: None,
-            };
             sys::wlr_scene_node_for_each_buffer(
                 &raw mut (*scene.as_ptr()).tree.node,
                 Some(visit),
                 (&raw mut search).cast(),
             );
-            search.found
         }
+        search.found
     }
 
     /// Where the window geometry of toplevel `id` is in its surface: past the
@@ -11606,7 +11640,6 @@ impl Runtime {
                 raw,
                 tree,
                 parent,
-                grab_over: std::cell::Cell::new(false),
                 configured: std::cell::Cell::new(false),
             },
         );
@@ -13271,14 +13304,7 @@ impl Runtime {
         }
         let seat = *self.inner.seat.borrow();
         let seat = seat?;
-        let (raw, grab_over) = {
-            let popups = self.inner.popups.borrow();
-            let entry = popups.get(&id)?;
-            (entry.raw, entry.grab_over.get())
-        };
-        if grab_over {
-            return None;
-        }
+        let raw = self.inner.popups.borrow().get(&id)?.raw;
 
         // SAFETY: a present entry names a live popup (its destroy callback
         // removes the entry before wlroots frees it), so `base->surface` is a
@@ -13293,8 +13319,11 @@ impl Runtime {
             if base.is_null() {
                 return None;
             }
-            // None if a drag took the keyboard over.
             let grab = Self::popup_grab_of(base, seat)?;
+            // A drag may have taken the keyboard over.
+            if (*seat.as_ptr()).keyboard_state.grab != &raw mut (*grab.as_ptr()).keyboard_grab {
+                return None;
+            }
             let surface = (*base).surface;
             if surface.is_null() || !(*surface).mapped {
                 return None;

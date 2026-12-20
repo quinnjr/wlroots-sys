@@ -619,7 +619,8 @@ impl Popup<'_> {
     /// **wlroots owns the grab's lifetime**; this crate only observes it. See
     /// this module's own doc for what that rules out. A `true` here means
     /// wlroots has installed pointer, keyboard and touch grabs for this popup's
-    /// chain and will dismiss the chain itself on a press outside it.
+    /// chain and will dismiss the chain itself on a press outside it. It is
+    /// `false` again once that grab is over, though the popup may live longer.
     #[must_use]
     pub fn grab_requested(&self) -> bool {
         // SAFETY: the handle's lifetime guarantees the popup is live; the field

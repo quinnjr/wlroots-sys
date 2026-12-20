@@ -4488,6 +4488,16 @@ unsafe extern "C" fn on_xwayland_surface_set_override_redirect<S: Handlers>(
 /// `listener` must be a listener currently linked into a signal's list, and the
 /// list's other members must still be live.
 pub(crate) unsafe fn remove_listener(listener: *mut sys::wl_listener) {
+    // SAFETY: forwarded verbatim.
+    unsafe { remove_list_link(&raw mut (*listener).link) }
+}
+
+/// Take a `wl_list` element off its list.
+///
+/// # Safety
+///
+/// `link` must be on a list, with its neighbours live.
+pub(crate) unsafe fn remove_list_link(link: *mut sys::wl_list) {
     use sys::wayland_sys::ffi_dispatch;
     // `wl_list_remove` is not re-exported by wlr-sys; it lives in wayland-sys
     // and must go through `ffi_dispatch!` so this works whether or not
@@ -4500,12 +4510,12 @@ pub(crate) unsafe fn remove_listener(listener: *mut sys::wl_listener) {
     #[allow(unused_imports)]
     use sys::wayland_sys::server::*;
 
-    // SAFETY: caller guarantees the listener is linked and its neighbours live.
+    // SAFETY: caller guarantees `link` is linked and its neighbours live.
     unsafe {
         ffi_dispatch!(
             sys::wayland_sys::server::wayland_server_handle(),
             wl_list_remove,
-            &raw mut (*listener).link
+            link
         );
     }
 }
@@ -6785,6 +6795,9 @@ unsafe fn release_input_method_keys<S: Handlers>(session: *const Session<'_, S>)
 /// is held leaves the grab on the old keyboard, or on none at all (a grab
 /// created before any keyboard exists skips `set_keyboard` at creation):
 /// keymap-less, while `on_key`/`on_modifiers` keep routing keys to it.
+///
+/// Not while the session is locked: this tells the grab which modifiers are
+/// down. [`on_session_unlock`] catches up.
 unsafe fn resync_input_method_grab_keyboard<S: Handlers>(
     session: *const Session<'_, S>,
     kb: *mut sys::wlr_keyboard,
@@ -6793,7 +6806,7 @@ unsafe fn resync_input_method_grab_keyboard<S: Handlers>(
     // on the seat; the table borrow is taken inside `input_method_grab` and
     // released before return.
     unsafe {
-        if let Some(grab) = input_method_grab(session) {
+        if let Some(grab) = key_receiving_grab(session) {
             sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
         }
     }
@@ -6840,7 +6853,12 @@ unsafe extern "C" fn on_input_method_grab_keyboard<S: Handlers>(
         // not calling it. That skip heals itself: the keyboard-attach paths
         // re-issue `set_keyboard` through `resync_input_method_grab_keyboard`
         // when a keyboard arrives while a grab is held.
-        if let Some(seat) = runtime.seat_ptr() {
+        //
+        // Nor while the session is locked, where `set_keyboard` would tell of
+        // the modifiers in a password; `on_session_unlock` calls it then.
+        if let Some(seat) = runtime.seat_ptr()
+            && !runtime.is_session_locked()
+        {
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             if !kb.is_null() {
                 sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
@@ -8378,10 +8396,12 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         // Apply the unlock synchronously: session_locked -> false, unlock
         // requested recorded, surfaces dropped.
         runtime.unlock_session();
-        // Its modifiers were zeroed for the lock.
+        // Its modifiers were zeroed for the lock, and its keyboard may have
+        // changed since.
         if let (Some(grab), Some(seat)) = (input_method_grab(session), runtime.seat_ptr()) {
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             if !kb.is_null() {
+                sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
                 sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
                     grab.as_ptr(),
                     &raw mut (*kb).modifiers,
@@ -9963,11 +9983,6 @@ unsafe extern "C" fn on_popup_unmap<S: Handlers>(
         let BoundKind::Popup(id) = (*bound).kind else {
             return;
         };
-        // It can ask for another grab now.
-        let runtime = (*session).runtime;
-        if let Some(entry) = runtime.inner.popups.borrow().get(&id) {
-            entry.grab_over.set(false);
-        }
         let deliver = (*session).deliver;
         (*session)
             .dispatcher
@@ -11458,9 +11473,12 @@ unsafe fn update_pointer_constraint_activation<S: Handlers>(
                 == sys::wlr_pointer_constraint_v1_type::WLR_POINTER_CONSTRAINT_V1_LOCKED
                 && (*active.as_ptr()).current.cursor_hint.enabled
             {
+                // The hint is in the surface's own coordinates.
                 let hx = (*active.as_ptr()).current.cursor_hint.x;
                 let hy = (*active.as_ptr()).current.cursor_hint.y;
-                runtime.warp_cursor(hx, hy);
+                if let Some((x, y)) = runtime.surface_position((*active.as_ptr()).surface) {
+                    runtime.warp_cursor(f64::from(x) + hx, f64::from(y) + hy);
+                }
             }
             sys::wlr_pointer_constraint_v1_send_deactivated(active.as_ptr());
             runtime.inner.active_constraint.set(None);
@@ -12589,6 +12607,15 @@ unsafe extern "C" fn on_touch_down<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::TouchDown(TouchId(touch_id)), deliver);
+
+        // Last, as for a button: a focus the handler moved ends what the user
+        // did before. The handler may also have closed the surface.
+        if let Some(seat) = runtime.seat_ptr() {
+            let point = sys::wlr_seat_touch_get_point(seat.as_ptr(), touch_id);
+            if !point.is_null() {
+                runtime.record_input_client((*point).surface);
+            }
+        }
     }
 }
 
