@@ -431,12 +431,6 @@ note      = "Selection, drag-and-drop and the small standalone protocols."
 milestone = "M11"
 
 [[waived]]
-symbol    = "wlr_data_source_destroy"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
 symbol    = "wlr_data_source_dnd_action"
 reason    = "not-yet"
 note      = "Selection, drag-and-drop and the small standalone protocols."
@@ -1040,12 +1034,6 @@ milestone = "M8"
 
 [[waived]]
 symbol    = "wlr_keyboard_led_update"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
-symbol    = "wlr_keyboard_modifiers"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"

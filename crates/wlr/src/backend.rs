@@ -5118,6 +5118,10 @@ unsafe extern "C" fn on_request_start_drag<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let event = data.cast::<sys::wlr_seat_request_start_drag_event>();
+        // A drag would keep the keys and the pointer from the lock screen.
+        if (*session).runtime.is_session_locked() {
+            return;
+        }
         let Some(seat) = (*session).runtime.seat_ptr() else {
             return;
         };
@@ -6684,6 +6688,40 @@ unsafe fn key_receiving_grab<S: Handlers>(
     }
 }
 
+/// Let go of every key and modifier for the input method's keyboard grab, which
+/// will not see them released: [`key_receiving_grab`] is about to end.
+unsafe fn release_input_method_keys<S: Handlers>(session: *const Session<'_, S>) {
+    // SAFETY: as for `input_method_grab`; the seat's keyboard is live or null,
+    // and its `keycodes` are initialised, the first `num_keycodes` with those
+    // that are down.
+    unsafe {
+        let runtime = (*session).runtime;
+        let (Some(grab), Some(seat)) = (key_receiving_grab(session), runtime.seat_ptr()) else {
+            return;
+        };
+        let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
+        if kb.is_null() {
+            return;
+        }
+        let held = (*kb).keycodes;
+        for keycode in held.iter().take((*kb).num_keycodes) {
+            sys::wlr_input_method_keyboard_grab_v2_send_key(
+                grab.as_ptr(),
+                0,
+                *keycode,
+                sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_RELEASED.0,
+            );
+        }
+        let mut modifiers = sys::wlr_keyboard_modifiers {
+            depressed: 0,
+            latched: 0,
+            locked: (*kb).modifiers.locked,
+            group: (*kb).modifiers.group,
+        };
+        sys::wlr_input_method_keyboard_grab_v2_send_modifiers(grab.as_ptr(), &raw mut modifiers);
+    }
+}
+
 /// Re-point a held input-method keyboard grab at `kb` after the seat's
 /// keyboard changes. The grab reads the seat keyboard exactly once, when it
 /// is created — without this, a keyboard attached (or replaced) while a grab
@@ -8030,7 +8068,19 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
         // `clear_keyboard_focus` API stays silent — there is no delivery path
         // outside a run, and the caller already knows focus moved.
         let ime_was_active = runtime.input_method_active();
+        release_input_method_keys(session);
         runtime.begin_session_lock(lock);
+        let had_touch = runtime.cancel_all_touch();
+        if let Some(seat) = runtime.seat_ptr() {
+            // The pointer left its surface, and a constraint goes with it.
+            update_pointer_constraint_activation(session, std::ptr::null_mut(), seat.as_ptr());
+        }
+        if had_touch {
+            let deliver = (*session).deliver;
+            (*session)
+                .dispatcher
+                .emit(&*session, Event::TouchCancelled, deliver);
+        }
         if ime_was_active && !runtime.input_method_active() {
             let deliver = (*session).deliver;
             (*session)
@@ -8262,6 +8312,16 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         // Apply the unlock synchronously: session_locked -> false, unlock
         // requested recorded, surfaces dropped.
         runtime.unlock_session();
+        // Its modifiers were zeroed for the lock.
+        if let (Some(grab), Some(seat)) = (input_method_grab(session), runtime.seat_ptr()) {
+            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
+            if !kb.is_null() {
+                sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
+                    grab.as_ptr(),
+                    &raw mut (*kb).modifiers,
+                );
+            }
+        }
 
         let deliver = (*session).deliver;
         (*session)
@@ -11222,6 +11282,10 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
             // is skipped entirely in that branch. The read happens *after*
             // `dispatcher.emit` returns, so it never races the keybinding
             // dispatch above.
+            if (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED {
+                let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+                (*session).runtime.record_input_client(focused);
+            }
             let grab = key_receiving_grab(session);
             if let Some(grab) = grab {
                 sys::wlr_input_method_keyboard_grab_v2_send_key(

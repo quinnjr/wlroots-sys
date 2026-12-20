@@ -374,6 +374,11 @@ module = "runtime"
 item   = "Runtime::init_graphics"
 
 [[wrapped]]
+symbol = "wlr_data_source_destroy"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
 symbol = "wlr_dmabuf_attributes"
 module = "render::dmabuf"
 item   = "DmabufAttributes"
@@ -677,6 +682,11 @@ item   = "KeyEvent"
 symbol = "wlr_keyboard_modifier"
 module = "seat"
 item   = "Modifiers"
+
+[[wrapped]]
+symbol = "wlr_keyboard_modifiers"
+module = "backend"
+item   = "Runtime::is_session_locked"
 
 [[wrapped]]
 symbol = "wlr_keyboard_set_keymap"

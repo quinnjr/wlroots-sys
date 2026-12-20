@@ -1502,8 +1502,12 @@ impl PointerFrame {
         let Some(seat) = self.runtime.seat_ptr() else {
             return;
         };
-        // SAFETY: as for `send_motion`.
+        // SAFETY: as for `send_motion`; a focused surface is a live one.
         unsafe {
+            if state == sys::wl_pointer_button_state::WL_POINTER_BUTTON_STATE_PRESSED {
+                let focused = (*seat.as_ptr()).pointer_state.focused_surface;
+                self.runtime.record_input_client(focused);
+            }
             let _ = sys::wlr_seat_pointer_notify_button(seat.as_ptr(), time_msec, button, state);
         }
     }
@@ -2173,6 +2177,7 @@ impl TouchFrame {
         // per the caller's contract. The table borrow ended inside
         // `seat_ptr`, so no borrow crosses this emit.
         unsafe {
+            self.runtime.record_input_client(surface);
             sys::wlr_seat_touch_notify_down(seat.as_ptr(), surface, time_msec, touch_id, sx, sy)
         }
     }
@@ -2932,6 +2937,9 @@ pub(crate) struct RuntimeInner {
     /// reads to tell a genuine unlock (complete the teardown) from a locker
     /// dying (**stay locked** — the security invariant). Init `false`.
     pub(crate) session_unlock_requested: std::cell::Cell<bool>,
+    /// The client the last click, touch or key press went to, until the
+    /// keyboard focus changes. Only to be compared with: it may be gone.
+    pub(crate) last_input_client: std::cell::Cell<*mut sys::wl_client>,
 
     /// Whether `wlr_session_lock_v1_send_locked` has already been sent for the
     /// active lock. The protocol's `locked` event is sent exactly once per
@@ -3882,6 +3890,7 @@ impl Runtime {
                 session_locked: std::cell::Cell::new(false),
                 session_lock: RefCell::new(None),
                 session_unlock_requested: std::cell::Cell::new(false),
+                last_input_client: std::cell::Cell::new(std::ptr::null_mut()),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
                 session_lock_fill: std::cell::Cell::new(None),
@@ -9393,7 +9402,13 @@ impl Runtime {
     /// seat — a consumer that never calls
     /// [`create_idle_notifier`](Runtime::create_idle_notifier) pays nothing
     /// for it.
+    ///
+    /// While the session is locked, it ends any popup or drag grab as well: a
+    /// client can start one at any time, and the input is the lock screen's.
     pub(crate) fn notify_seat_activity(&self) {
+        if self.is_session_locked() {
+            self.end_explicit_grabs();
+        }
         let (Some(notifier), Some(seat)) = (self.idle_notifier(), self.seat_ptr()) else {
             return;
         };
@@ -10388,6 +10403,19 @@ impl Runtime {
         *self.inner.session_lock.borrow()
     }
 
+    /// Note which client the user last did something in.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be null or a live `wlr_surface`.
+    pub(crate) unsafe fn record_input_client(&self, surface: *mut sys::wlr_surface) {
+        if !surface.is_null() {
+            // SAFETY: a live surface carries a live resource.
+            let client = unsafe { Self::surface_client(surface) };
+            self.inner.last_input_client.set(client);
+        }
+    }
+
     /// End whatever grabs are on the seat. A popup chain holding one is sent
     /// `popup_done`; a drag is cancelled.
     pub(crate) fn end_explicit_grabs(&self) {
@@ -10398,10 +10426,29 @@ impl Runtime {
         // this runtime can be used. Each call is a no-op without a grab, which
         // is what makes it safe for one grab's `cancel` to end the others.
         unsafe {
+            // Ends the drag, and unlike the grab's end tells its source so.
+            let drag = (*seat.as_ptr()).drag;
+            if !drag.is_null() {
+                sys::wlr_data_source_destroy((*drag).source);
+            }
             sys::wlr_seat_pointer_end_grab(seat.as_ptr());
             sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
             sys::wlr_seat_touch_end_grab(seat.as_ptr());
         }
+    }
+
+    /// Take every touch point from its client, and forget it: what follows of
+    /// it is not delivered. Returns whether there was any.
+    pub(crate) fn cancel_all_touch(&self) -> bool {
+        let Some(seat) = self.seat_ptr() else {
+            return false;
+        };
+        let points = TouchState::from_seat(seat).points;
+        for point in &points {
+            // Takes the client's other points along, which then are unknown.
+            let _ = TouchFrame::of(self).send_cancel(point.id);
+        }
+        !points.is_empty()
     }
 
     /// Enter the locked state for a freshly-taken lock: mark the session
@@ -10420,10 +10467,7 @@ impl Runtime {
         self.clear_keyboard_focus();
         // Nor the pointer, which a button still held would leave it.
         self.set_pointer_grab(None);
-        if let Some(seat) = self.seat_ptr() {
-            // SAFETY: as in `end_explicit_grabs`.
-            unsafe { sys::wlr_seat_pointer_notify_clear_focus(seat.as_ptr()) };
-        }
+        PointerFrame::of(self).clear_focus();
         // Cover every output with an opaque black fill beneath the lock
         // surfaces, so any uncovered region shows black, never normal content.
         self.install_lock_fill();
@@ -12982,10 +13026,17 @@ impl Runtime {
     /// Otherwise as [`focus_toplevel_keyboard`](Runtime::focus_toplevel_keyboard):
     /// the same idempotence, and the same modifier and held-key replay.
     ///
+    /// wlroots does not check the serial a grab is asked for with, so this
+    /// does not take the keyboard from a client for one the user did nothing
+    /// in: the popup's client must have the keyboard already, or the last
+    /// click, touch or key press since the focus last changed. A panel that is
+    /// clicked on qualifies, though it takes no keyboard itself.
+    ///
     /// `None` if this runtime has no seat, the session is locked, there is no
     /// live popup with that id, the popup is not currently mapped, its client
-    /// did not ask for a grab ([`Popup::grab_requested`]), or that grab is over,
-    /// as it is from a click outside on, though the popup may live longer.
+    /// did not ask for a grab ([`Popup::grab_requested`]), that grab is over,
+    /// as it is from a click outside on, though the popup may live longer, or
+    /// the client is not one the user last did something in.
     pub fn focus_popup_keyboard(&self, id: PopupId) -> Option<()> {
         // Input isolation, as in `focus_toplevel_keyboard`.
         if self.is_session_locked() {
@@ -13019,6 +13070,14 @@ impl Runtime {
             }
             if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
                 return Some(());
+            }
+            let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+            let client = Self::surface_client(surface);
+            if !focused.is_null()
+                && Self::surface_client(focused) != client
+                && self.inner.last_input_client.get() != client
+            {
+                return None;
             }
             self.relay_keyboard_focus(surface);
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
@@ -13139,6 +13198,8 @@ impl Runtime {
         // any, so the emit loop replays the old leave→deactivate→done→leave
         // order exactly.
         let mut leaving: Vec<usize> = Vec::new();
+        // The user's attention goes with the focus.
+        self.inner.last_input_client.set(std::ptr::null_mut());
         let mut driving: Option<usize> = None;
         if !old_surface.is_null() {
             // SAFETY: a live focused surface carries a live resource.

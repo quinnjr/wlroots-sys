@@ -816,6 +816,12 @@ pub trait ToplevelHandler {
     ///
     /// **Not** the same as destruction: a popup can be unmapped and mapped
     /// again, keeping its id.
+    ///
+    /// If it had a grab, that is still in force here and ends right after, so
+    /// the `focus_*` methods cannot move the keyboard yet. They can from
+    /// [`popup_destroyed`](ToplevelHandler::popup_destroyed), which a client
+    /// that only hides its popup leaves out; a compositor should then move it
+    /// at the next key or button, before that is delivered.
     fn popup_unmapped(&mut self, id: PopupId) {
         let _ = id;
     }
