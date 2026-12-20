@@ -10618,6 +10618,44 @@ impl Runtime {
         }
     }
 
+    /// Put right what a second `xdg_popup.grab` of a popup does to the list of
+    /// its grab, `head`: wlroots links it once more without unlinking it, and the list
+    /// then goes round in a circle. Returns whether that was so.
+    ///
+    /// # Safety
+    ///
+    /// `head` must be of a live list, and at most one popup linked twice, as the last.
+    unsafe fn mend_popup_list(head: *mut sys::wl_list) -> bool {
+        // SAFETY: all that is linked is live. What comes after the twice linked
+        // one is only found from the end, as that one's `next` is overwritten.
+        unsafe {
+            let mut links = Vec::new();
+            let mut link = (*head).next;
+            while link != head && !links.contains(&link) {
+                links.push(link);
+                link = (*link).next;
+            }
+            if link == head {
+                return false;
+            }
+            let front = links.len();
+            let mut link = (*head).prev;
+            while link != head && !links.contains(&link) {
+                links.insert(front, link);
+                link = (*link).prev;
+            }
+            let mut last = head;
+            for link in links {
+                (*last).next = link;
+                (*link).prev = last;
+                last = link;
+            }
+            (*last).next = head;
+            (*head).prev = last;
+        }
+        true
+    }
+
     /// Judge the grab that a popup just asked for, if `touch` is a popup's:
     /// it is in force at once, also if the popup is never shown.
     pub(crate) fn popup_grab_began(&self, touch: *mut sys::wlr_seat_touch_grab) {
@@ -10632,26 +10670,52 @@ impl Runtime {
             if &raw mut (*grab.as_ptr()).touch_grab != touch {
                 return;
             }
+            let twice = Self::mend_popup_list(&raw mut (*grab.as_ptr()).popups);
             let popups = self.popups_on_grab(grab);
             let Some(popup) = popups.first() else {
                 return;
             };
+            if twice {
+                // Ends the client, and the grab with its popups.
+                crate::popup::post_invalid_grab(popup.raw);
+                return;
+            }
             // It may have had one before, if it was on screen before.
             self.set_popup_grab_over(popup.id, false);
-            let may = !self.is_session_locked() && self.client_may_grab(seat, popup.client());
-            if !may {
+            if !self.popup_may_grab(popup.raw, seat, grab) {
                 self.deny_popup_grab(popup.raw, seat, grab);
             }
         }
     }
 
-    /// Whether `client` has the keyboard, or is the one the user last did
-    /// something in.
-    fn client_may_grab(&self, seat: NonNull<sys::wlr_seat>, client: *mut sys::wl_client) -> bool {
-        // SAFETY: the seat is live, and so is the surface it has in focus.
-        let focused =
-            unsafe { Self::surface_client((*seat.as_ptr()).keyboard_state.focused_surface) };
-        focused == client || self.is_last_input_client(client)
+    /// Whether `popup` may have the grab that it asked for: its client has the
+    /// keyboard, or is the one the user last did something in, or has another
+    /// popup on screen with that grab. None may while the session is locked.
+    ///
+    /// # Safety
+    ///
+    /// `popup` must be on `grab`, and that be `seat`'s.
+    unsafe fn popup_may_grab(
+        &self,
+        popup: NonNull<sys::wlr_xdg_popup>,
+        seat: NonNull<sys::wlr_seat>,
+        grab: NonNull<sys::wlr_xdg_popup_grab>,
+    ) -> bool {
+        // SAFETY: the caller guarantees the grab, and so the popups on it, and
+        // the seat, with the surface that it has in focus.
+        unsafe {
+            let client = Self::surface_client((*(*popup.as_ptr()).base).surface);
+            let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+            let has_menu = |other: &PopupOnGrab| {
+                let surface = (*(*other.raw.as_ptr()).base).surface;
+                let shown = !other.over && (*surface).mapped;
+                shown && other.raw != popup && other.client() == client
+            };
+            !self.is_session_locked()
+                && (Self::surface_client(focused) == client
+                    || self.is_last_input_client(client)
+                    || self.popups_on_grab(grab).iter().any(has_menu))
+        }
     }
 
     /// Note that the grab on the keyboard ended: none of the popups it was for
@@ -11798,13 +11862,26 @@ impl Runtime {
         tree: NonNull<sys::wlr_scene_tree>,
         parent: PopupParent,
     ) {
+        // A layer surface's may have asked for a grab before it was its popup,
+        // and have been denied it.
+        let seat = self.seat_ptr();
+        // SAFETY: a popup with a `seat` is on that one's grab, which is live.
+        let grab_over = unsafe {
+            seat.filter(|seat| (*raw.as_ptr()).seat == seat.as_ptr())
+                .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
+                .is_some_and(|(seat, grab)| {
+                    let keyboard = (*seat.as_ptr()).keyboard_state.grab;
+                    keyboard != &raw mut (*grab.as_ptr()).keyboard_grab
+                        || !self.popup_may_grab(raw, seat, grab)
+                })
+        };
         self.inner.popups.borrow_mut().insert(
             id,
             PopupEntry {
                 raw,
                 tree,
                 parent,
-                grab_over: std::cell::Cell::new(false),
+                grab_over: std::cell::Cell::new(grab_over),
                 configured: std::cell::Cell::new(false),
             },
         );
@@ -13468,7 +13545,7 @@ impl Runtime {
     ///
     /// wlroots does not check the serial a grab is asked for with, so a client
     /// the user did nothing in is denied it: it must have the keyboard already,
-    /// or the last click, touch, key press or drop. A
+    /// or the last click, touch, key press or drop, or an open menu. A
     /// panel that is clicked on qualifies, though it takes no keyboard itself,
     /// and so does the next menu it opens. Focusing a surface that is not a
     /// popup ends that, unless it gives back what a popup had.
@@ -13526,7 +13603,7 @@ impl Runtime {
                 (*grab.as_ptr()).client = client;
                 return Some(());
             }
-            if !self.client_may_grab(seat, client) {
+            if !self.popup_may_grab(raw, seat, grab) {
                 self.deny_popup_grab(raw, seat, grab);
                 return None;
             }
@@ -17957,6 +18034,64 @@ mod tests {
         assert!(rt.popup(a).is_none());
         assert_eq!(rt.popups_of(window), vec![b]);
         assert_eq!(rt.popup_parent(b), Some(window));
+    }
+
+    /// A popup that asks for its grab twice is linked twice by wlroots, at which
+    /// every later walk of the list would go on for ever.
+    #[test]
+    fn a_popup_linked_twice_on_a_grab_is_put_right() {
+        // As `wl_list_insert` does it, at the front.
+        unsafe fn insert(head: *mut sys::wl_list, link: *mut sys::wl_list) {
+            // SAFETY: only called with the live links below.
+            unsafe {
+                (*link).prev = head;
+                (*link).next = (*head).next;
+                (*head).next = link;
+                (*(*link).next).prev = link;
+            }
+        }
+        for twice in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let unlinked = || sys::wl_list {
+                prev: std::ptr::null_mut(),
+                next: std::ptr::null_mut(),
+            };
+            let mut head = unlinked();
+            let head = &raw mut head;
+            let mut links = [unlinked(), unlinked(), unlinked(), unlinked()];
+            let links = links.as_mut_ptr();
+            // SAFETY: the links and the head outlive the list.
+            unsafe {
+                (*head).next = head;
+                (*head).prev = head;
+                for i in 0..4 {
+                    insert(head, links.add(i));
+                }
+                if let Some(i) = twice {
+                    insert(head, links.add(i));
+                }
+                let mended = Runtime::mend_popup_list(head);
+                assert_eq!(mended, twice.is_some());
+
+                let mut expected = vec![3, 2, 1, 0];
+                if let Some(i) = twice {
+                    expected.retain(|&other| other != i);
+                    expected.insert(0, i);
+                }
+                let (mut forth, mut back) = (Vec::new(), Vec::new());
+                let mut link = (*head).next;
+                while link != head && forth.len() < 9 {
+                    forth.push(link.offset_from(links) as usize);
+                    link = (*link).next;
+                }
+                let mut link = (*head).prev;
+                while link != head && back.len() < 9 {
+                    back.insert(0, link.offset_from(links) as usize);
+                    link = (*link).prev;
+                }
+                assert_eq!(forth, expected, "with {twice:?} linked twice");
+                assert_eq!(back, expected, "with {twice:?} linked twice");
+            }
+        }
     }
 
     /// `clear_popups` is the run-granularity purge `run_inner` calls when

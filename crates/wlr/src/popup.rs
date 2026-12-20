@@ -847,6 +847,32 @@ pub(crate) unsafe fn send_popup_done(popup: NonNull<sys::wlr_xdg_popup>) {
     }
 }
 
+/// Disconnect the client of `popup`, which asked for its grab twice.
+///
+/// # Safety
+/// `popup` must be live, with its resource.
+pub(crate) unsafe fn post_invalid_grab(popup: NonNull<sys::wlr_xdg_popup>) {
+    use sys::wayland_sys::ffi_dispatch;
+    // As in `send_popup_done`.
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+    /// `xdg_popup.error.invalid_grab`.
+    const INVALID_GRAB: u32 = 0;
+    // SAFETY: the caller guarantees the resource, and the message has nothing
+    // to be formatted. The client is only destroyed after its request.
+    unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_resource_post_error,
+            (*popup.as_ptr())
+                .resource
+                .cast::<sys::wayland_sys::server::wl_resource>(),
+            INVALID_GRAB,
+            c"the popup has asked for a grab already".as_ptr()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
