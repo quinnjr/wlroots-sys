@@ -2383,8 +2383,14 @@ impl<'d> Backend<'d> {
             // signal emitting it had finished. See
             // `RuntimeInner::pending_foreign_toplevel_destroys`.
             runtime.drain_pending_foreign_toplevel_destroys();
-            if let Some(display) = display {
-                display.flush_clients();
+            // Flushing can end a grab too, by ending a client.
+            loop {
+                if let Some(display) = display {
+                    display.flush_clients();
+                }
+                if !deliver_grab_end(&session) {
+                    break;
+                }
             }
             // Checked every turn rather than only on entry: a backend that dies
             // mid-loop leaves nothing useful to dispatch, and reporting it is
@@ -5153,7 +5159,8 @@ unsafe extern "C" fn on_keyboard_grab_end<S: Handlers>(
     unsafe {
         let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
         (*session).runtime.popup_grab_ended();
-        announce_grab_end(&*session);
+        let runtime = (*session).runtime;
+        runtime.inner.grab_end_due.set(true);
     }
 }
 
@@ -5165,18 +5172,25 @@ unsafe extern "C" fn on_pointer_grab_end<S: Handlers>(
     // SAFETY: as in `on_keyboard_grab_end`, for `events.pointer_grab_end`.
     unsafe {
         let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
-        announce_grab_end(&*session);
+        let runtime = (*session).runtime;
+        runtime.inner.grab_end_due.set(true);
     }
 }
 
-/// Tell the handler that a grab is over, at the last of the two that end one
-/// after the other.
-fn announce_grab_end<S: Handlers>(session: &Session<'_, S>) {
-    if !session.runtime.seat_has_explicit_grab() {
-        let deliver = session.deliver;
-        // SAFETY: as in `emit_tablet_tool_event`.
-        unsafe { session.dispatcher.emit(session, Event::GrabEnded, deliver) };
+/// Tell the handler that a grab ended in this turn of the loop, if one did and
+/// there is no other now. Returns whether it was told.
+///
+/// Not from the signals: wlroots goes on with the grab and its popups after
+/// those, and a handler that closes the last popup frees the grab.
+fn deliver_grab_end<S>(session: &Session<'_, S>) -> bool {
+    let runtime = session.runtime;
+    if !runtime.inner.grab_end_due.take() || runtime.seat_has_explicit_grab() {
+        return false;
     }
+    let deliver = session.deliver;
+    // SAFETY: `session` outlives the call, and no handler is running.
+    unsafe { session.dispatcher.emit(session, Event::GrabEnded, deliver) };
+    true
 }
 
 /// Honors a client's request to start a drag-and-drop operation. wlroots

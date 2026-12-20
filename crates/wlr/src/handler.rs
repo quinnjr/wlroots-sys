@@ -1730,7 +1730,8 @@ pub trait SeatHandler {
     /// methods than that for a popup did nothing until now, so this is the
     /// place to call one that is still due.
     ///
-    /// The popups may still be on screen, and the drag's drop is done.
+    /// The popups may still be on screen, and the drag's drop is done. This is
+    /// called at the end of the event loop's turn in which the grab ended.
     ///
     /// Added additively — see the guarantee in [`crate`].
     fn grab_ended(&mut self) {}

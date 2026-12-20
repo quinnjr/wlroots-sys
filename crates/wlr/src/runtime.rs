@@ -3005,6 +3005,9 @@ pub(crate) struct RuntimeInner {
     /// since. Only to be compared with; forgotten when the surface goes.
     pub(crate) focus_before_popup: std::cell::Cell<Option<*mut sys::wlr_surface>>,
 
+    /// Whether a grab ended that the handler was not told of yet.
+    pub(crate) grab_end_due: std::cell::Cell<bool>,
+
     /// The popups that were let have the grab that they asked for, which is not
     /// over. One that is gone may be left: only look up those on a grab, which
     /// are put in or taken out as they ask for it.
@@ -3983,6 +3986,7 @@ impl Runtime {
                 last_input_client: RefCell::new(None),
                 focus_before_popup: std::cell::Cell::new(None),
                 popups_with_grab: RefCell::new(HashSet::new()),
+                grab_end_due: std::cell::Cell::new(false),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
