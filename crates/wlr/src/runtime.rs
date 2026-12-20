@@ -28,7 +28,7 @@
 //! which the thread-scoped dispatch guard in `dispatch.rs` depends on.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -3001,6 +3001,11 @@ pub(crate) struct RuntimeInner {
     /// since. Only to be compared with; forgotten when the surface goes.
     pub(crate) focus_before_popup: std::cell::Cell<Option<*mut sys::wlr_surface>>,
 
+    /// The popups that were let have the grab that they asked for, which is not
+    /// over. One that is gone may be left: only look up those on a grab, which
+    /// are put in or taken out as they ask for it.
+    pub(crate) popups_with_grab: RefCell<HashSet<NonNull<sys::wlr_xdg_popup>>>,
+
     /// When each gesture in progress was last heard of, by the indices in
     /// [`GesturePhase`].
     pub(crate) gestures: std::cell::Cell<[Option<u32>; 3]>,
@@ -3447,10 +3452,8 @@ pub(crate) struct LockSurfaceRender {
 
 /// One of the popups on a seat's popup grab.
 struct PopupOnGrab {
-    /// `None` if it was not announced.
-    id: Option<PopupId>,
     raw: NonNull<sys::wlr_xdg_popup>,
-    /// Whether the grab that it asked for is over, or it was not announced.
+    /// Whether the grab that it asked for was denied, or is over.
     over: bool,
 }
 
@@ -3490,9 +3493,6 @@ pub(crate) struct PopupEntry {
     /// `(*popup).parent` is NULL then, so this is the only place the answer
     /// exists — see [`PopupParent`]'s own doc.
     pub(crate) parent: PopupParent,
-    /// Whether the grab it asked for is over. `wlr_xdg_popup.seat` stays set
-    /// then, until the popup is off screen.
-    pub(crate) grab_over: std::cell::Cell<bool>,
     /// Whether [`Runtime::configure_popup`] has ever sent a configure for this
     /// popup. Read by nothing in P1's own logic; it is the flag a compositor's
     /// reactive-reposition pass needs to tell "never placed" from "placed and
@@ -3978,6 +3978,7 @@ impl Runtime {
                 session_unlock_requested: std::cell::Cell::new(false),
                 last_input_client: RefCell::new(None),
                 focus_before_popup: std::cell::Cell::new(None),
+                popups_with_grab: RefCell::new(HashSet::new()),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
@@ -10525,6 +10526,8 @@ impl Runtime {
         if !client.is_null() && self.is_last_input_client(client) {
             return;
         }
+        // The popups' turn is over with that.
+        self.inner.focus_before_popup.set(None);
         let seat_client = match self.seat_ptr() {
             // SAFETY: the seat and the client are live; the call only looks
             // the client up.
@@ -10580,14 +10583,14 @@ impl Runtime {
     }
 
     /// The popups that are on `grab`, the last that asked for it first. Also
-    /// one that is not announced, as it has no parent. A layer surface's gets
-    /// one later; until then nothing is kept waiting for it.
+    /// one that is not announced, as it has no parent yet: a layer surface's
+    /// gets that later.
     ///
     /// # Safety
     ///
     /// `grab` must be live.
     unsafe fn popups_on_grab(&self, grab: NonNull<sys::wlr_xdg_popup_grab>) -> Vec<PopupOnGrab> {
-        let known = self.inner.popups.borrow();
+        let with_grab = self.inner.popups_with_grab.borrow();
         let mut popups = Vec::new();
         // SAFETY: the list of a live grab holds live popups, by their
         // `grab_link`, and nothing here changes it.
@@ -10595,27 +10598,16 @@ impl Runtime {
             let head = &raw mut (*grab.as_ptr()).popups;
             let mut link = (*head).next;
             while link != head {
-                let popup = link
-                    .byte_sub(std::mem::offset_of!(sys::wlr_xdg_popup, grab_link))
-                    .cast::<sys::wlr_xdg_popup>();
-                let entry = known.iter().find(|(_, entry)| entry.raw.as_ptr() == popup);
-                popups.push(PopupOnGrab {
-                    id: entry.map(|(id, _)| *id),
-                    raw: NonNull::new_unchecked(popup),
-                    over: entry.is_none_or(|(_, entry)| entry.grab_over.get()),
-                });
+                let raw = NonNull::new_unchecked(
+                    link.byte_sub(std::mem::offset_of!(sys::wlr_xdg_popup, grab_link))
+                        .cast::<sys::wlr_xdg_popup>(),
+                );
+                let over = !with_grab.contains(&raw);
+                popups.push(PopupOnGrab { raw, over });
                 link = (*link).next;
             }
         }
         popups
-    }
-
-    /// Note whether the grab that popup `id` asked for is over.
-    fn set_popup_grab_over(&self, id: Option<PopupId>, over: bool) {
-        let popups = self.inner.popups.borrow();
-        if let Some(entry) = id.and_then(|id| popups.get(&id)) {
-            entry.grab_over.set(over);
-        }
     }
 
     /// Put right what a second `xdg_popup.grab` of a popup does to the list of
@@ -10680,9 +10672,9 @@ impl Runtime {
                 crate::popup::post_invalid_grab(popup.raw);
                 return;
             }
-            // It may have had one before, if it was on screen before.
-            self.set_popup_grab_over(popup.id, false);
-            if !self.popup_may_grab(popup.raw, seat, grab) {
+            if self.popup_may_grab(popup.raw, seat, grab) {
+                self.inner.popups_with_grab.borrow_mut().insert(popup.raw);
+            } else {
                 self.deny_popup_grab(popup.raw, seat, grab);
             }
         }
@@ -10690,7 +10682,7 @@ impl Runtime {
 
     /// Whether `popup` may have the grab that it asked for: its client has the
     /// keyboard, or is the one the user last did something in, or has another
-    /// popup on screen with that grab. None may while the session is locked.
+    /// popup with that grab. None may while the session is locked.
     ///
     /// # Safety
     ///
@@ -10706,11 +10698,8 @@ impl Runtime {
         unsafe {
             let client = Self::surface_client((*(*popup.as_ptr()).base).surface);
             let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
-            let has_menu = |other: &PopupOnGrab| {
-                let surface = (*(*other.raw.as_ptr()).base).surface;
-                let shown = !other.over && (*surface).mapped;
-                shown && other.raw != popup && other.client() == client
-            };
+            let has_menu =
+                |other: &PopupOnGrab| !other.over && other.raw != popup && other.client() == client;
             !self.is_session_locked()
                 && (Self::surface_client(focused) == client
                     || self.is_last_input_client(client)
@@ -10757,21 +10746,24 @@ impl Runtime {
                     }
                 }
             }
+            let mut with_grab = self.inner.popups_with_grab.borrow_mut();
             for popup in popups {
-                self.set_popup_grab_over(popup.id, true);
+                with_grab.remove(&popup.raw);
             }
         }
     }
 
     /// Note that popup `id` goes off screen, and its grab with that.
     pub(crate) fn popup_leaves_grab(&self, id: PopupId) {
-        self.set_popup_grab_over(Some(id), true);
-        self.end_orphaned_popup_grab(Some(id));
+        if let Some(popup) = self.popup_raw(id) {
+            self.inner.popups_with_grab.borrow_mut().remove(&popup);
+            self.end_orphaned_popup_grab(Some(popup));
+        }
     }
 
     /// End the popup grab if only popups that had their time are left on it,
     /// `leaving` aside: wlroots would wait for those to close as well.
-    pub(crate) fn end_orphaned_popup_grab(&self, leaving: Option<PopupId>) {
+    pub(crate) fn end_orphaned_popup_grab(&self, leaving: Option<NonNull<sys::wlr_xdg_popup>>) {
         let Some((seat, grab)) = self
             .seat_ptr()
             .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
@@ -10782,7 +10774,7 @@ impl Runtime {
         // ends the pointer's and touch's as well.
         unsafe {
             let mut popups = self.popups_on_grab(grab);
-            popups.retain(|popup| popup.id.is_none() || popup.id != leaving);
+            popups.retain(|popup| Some(popup.raw) != leaving);
             let in_force =
                 (*seat.as_ptr()).keyboard_state.grab == &raw mut (*grab.as_ptr()).keyboard_grab;
             if in_force && !popups.is_empty() && popups.iter().all(|popup| popup.over) {
@@ -10806,8 +10798,7 @@ impl Runtime {
         // SAFETY: the caller guarantees the grab, and so the popups on it.
         unsafe {
             let mut popups = self.popups_on_grab(grab);
-            let denied = popups.iter().find(|other| other.raw == popup);
-            self.set_popup_grab_over(denied.and_then(|denied| denied.id), true);
+            self.inner.popups_with_grab.borrow_mut().remove(&popup);
             popups.retain(|other| !other.over && other.raw != popup);
             // wlroots gave the pointer to the one that asked. The topmost has
             // it, as it has the keyboard.
@@ -11862,26 +11853,12 @@ impl Runtime {
         tree: NonNull<sys::wlr_scene_tree>,
         parent: PopupParent,
     ) {
-        // A layer surface's may have asked for a grab before it was its popup,
-        // and have been denied it.
-        let seat = self.seat_ptr();
-        // SAFETY: a popup with a `seat` is on that one's grab, which is live.
-        let grab_over = unsafe {
-            seat.filter(|seat| (*raw.as_ptr()).seat == seat.as_ptr())
-                .and_then(|seat| Some((seat, self.popup_grab(seat)?)))
-                .is_some_and(|(seat, grab)| {
-                    let keyboard = (*seat.as_ptr()).keyboard_state.grab;
-                    keyboard != &raw mut (*grab.as_ptr()).keyboard_grab
-                        || !self.popup_may_grab(raw, seat, grab)
-                })
-        };
         self.inner.popups.borrow_mut().insert(
             id,
             PopupEntry {
                 raw,
                 tree,
                 parent,
-                grab_over: std::cell::Cell::new(grab_over),
                 configured: std::cell::Cell::new(false),
             },
         );
@@ -11900,7 +11877,11 @@ impl Runtime {
     /// removes itself through this same path; sweeping them here would race
     /// that and drop rows a still-pending emission is about to use.
     pub(crate) fn forget_popup(&self, id: PopupId) {
-        self.inner.popups.borrow_mut().remove(&id);
+        let gone = self.inner.popups.borrow_mut().remove(&id);
+        if let Some(entry) = gone {
+            let mut with_grab = self.inner.popups_with_grab.borrow_mut();
+            with_grab.remove(&entry.raw);
+        }
     }
 
     /// This id's recorded raw popup, with the borrow released before returning
@@ -12144,14 +12125,13 @@ impl Runtime {
     /// Unlike [`popup_is_grabbing`](Runtime::popup_is_grabbing), which tells
     /// whether it asked.
     pub fn popup_has_grab(&self, id: PopupId) -> bool {
-        let Some(grab) = self.seat_ptr().and_then(|seat| self.popup_grab(seat)) else {
+        let grab = self.seat_ptr().and_then(|seat| self.popup_grab(seat));
+        let (Some(grab), Some(raw)) = (grab, self.popup_raw(id)) else {
             return false;
         };
         // SAFETY: the grab was just found on the live shell.
         let popups = unsafe { self.popups_on_grab(grab) };
-        popups
-            .iter()
-            .any(|popup| popup.id == Some(id) && !popup.over)
+        popups.iter().any(|popup| popup.raw == raw && !popup.over)
     }
 
     /// Whether *some* explicit seat grab is in force right now —
@@ -13549,16 +13529,18 @@ impl Runtime {
     /// panel that is clicked on qualifies, though it takes no keyboard itself,
     /// and so does the next menu it opens. Focusing a surface that is not a
     /// popup ends that, unless it gives back what a popup had.
-    /// The denied grab ends as it is asked for, or goes back to the popup that
-    /// has the keyboard, and the client is told. Close the popup when it is
-    /// shown all the same, with [`dismiss_popup`](Runtime::dismiss_popup):
+    ///
+    /// That is judged once, as the popup asks, and not again here. A denied
+    /// grab ends as it is asked for, or goes back to the popup that has the
+    /// keyboard, and the client is told. Close the popup when it is shown all
+    /// the same, with [`dismiss_popup`](Runtime::dismiss_popup):
     /// [`popup_has_grab`](Runtime::popup_has_grab) tells.
     ///
     /// `None` if this runtime has no seat, the session is locked, there is no
     /// live popup with that id, the popup is not currently mapped, its client
     /// did not ask for a grab ([`Popup::grab_requested`]), that grab is over,
     /// as it is from a click outside on, though the popup may live longer, or
-    /// the client is not one the user last did something in.
+    /// was denied.
     pub fn focus_popup_keyboard(&self, id: PopupId) -> Option<()> {
         // Input isolation, as in `focus_toplevel_keyboard`.
         if self.is_session_locked() {
@@ -13566,12 +13548,8 @@ impl Runtime {
         }
         let seat = *self.inner.seat.borrow();
         let seat = seat?;
-        let (raw, grab_over) = {
-            let popups = self.inner.popups.borrow();
-            let entry = popups.get(&id)?;
-            (entry.raw, entry.grab_over.get())
-        };
-        if grab_over {
+        let raw = self.popup_raw(id)?;
+        if !self.popup_has_grab(id) {
             return None;
         }
 
@@ -13602,10 +13580,6 @@ impl Runtime {
             if focused == surface {
                 (*grab.as_ptr()).client = client;
                 return Some(());
-            }
-            if !self.popup_may_grab(raw, seat, grab) {
-                self.deny_popup_grab(raw, seat, grab);
-                return None;
             }
             // wlroots hands the pointer to the last client that asked for a
             // grab, whether or not it got the keyboard.
@@ -13666,6 +13640,8 @@ impl Runtime {
         // seat clears its focus, so the relay still sees the outgoing surface
         // (decision #4). Incoming is null: focus goes to nothing.
         self.relay_keyboard_focus(std::ptr::null_mut());
+        // What gets it next does not get it back from a popup.
+        self.inner.focus_before_popup.set(None);
         // SAFETY: the seat is owned by the display and live for as long as
         // this runtime can be used; the call is a no-op when nothing has
         // focus.
