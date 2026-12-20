@@ -5143,6 +5143,7 @@ unsafe extern "C" fn on_request_start_drag<S: Handlers>(
         let event = data.cast::<sys::wlr_seat_request_start_drag_event>();
         // A drag would keep the keys and the pointer from the lock screen.
         if (*session).runtime.is_session_locked() {
+            sys::wlr_data_source_destroy((*(*event).drag).source);
             return;
         }
         let Some(seat) = (*session).runtime.seat_ptr() else {
@@ -5163,10 +5164,12 @@ unsafe extern "C" fn on_request_start_drag<S: Handlers>(
             &raw mut point,
         ) {
             sys::wlr_seat_start_touch_drag(seat, (*event).drag, (*event).serial, point);
+            return;
         }
         // Neither grab validated: the serial is invalid, so the drag never
-        // starts. This is not an error — wlroots expects compositors to
-        // silently ignore an unentitled request.
+        // starts. This is not an error, but the client waits for its end:
+        // destroying the source says so, and frees the drag.
+        sys::wlr_data_source_destroy((*(*event).drag).source);
     }
 }
 
@@ -8382,6 +8385,10 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
+
+        // One that a client took meanwhile would keep the focus from the
+        // window that is to have it.
+        runtime.end_explicit_grabs();
 
         // Apply the unlock synchronously: session_locked -> false, unlock
         // requested recorded, surfaces dropped.
@@ -12579,6 +12586,7 @@ unsafe extern "C" fn on_touch_down<S: Handlers>(
         // Normalised 0..1 to layout plus the hit test, shared with
         // `on_touch_motion` — either miss is a deliberate no-op.
         let Some((surface, sx, sy)) = touch_layout_hit(runtime, touch, (*ev).x, (*ev).y) else {
+            runtime.record_input_client(std::ptr::null_mut());
             return;
         };
 
@@ -12590,10 +12598,12 @@ unsafe extern "C" fn on_touch_down<S: Handlers>(
         // cites nothing in this crate (the drag path cites down serials
         // from its own test helper, not from here), so it is discarded —
         // the same reason `PointerFrame::send_button` discards its own.
-        // A `0` serial means the forward went nowhere (no seat): skip the
-        // announce too, so the compositor never tracks a point no client
-        // has.
+        // A `0` serial means the forward went nowhere (no seat, or a tap
+        // outside an open menu): skip the announce too, so the compositor
+        // never tracks a point no client has.
         if frame.send_down(surface, time_msec, touch_id, sx, sy) == 0 {
+            // As for a click outside a menu, which is nobody's.
+            runtime.record_input_client(std::ptr::null_mut());
             return;
         }
 
