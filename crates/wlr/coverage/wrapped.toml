@@ -1519,6 +1519,11 @@ module = "runtime"
 item   = "Runtime::focus_toplevel_keyboard"
 
 [[wrapped]]
+symbol = "wlr_seat_keyboard_clear_focus"
+module = "runtime"
+item   = "Runtime::clear_keyboard_focus"
+
+[[wrapped]]
 symbol = "wlr_seat_keyboard_notify_clear_focus"
 module = "runtime"
 item   = "Runtime::clear_keyboard_focus"

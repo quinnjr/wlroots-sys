@@ -1651,12 +1651,6 @@ milestone = "M10"
 
 
 [[waived]]
-symbol    = "wlr_seat_keyboard_clear_focus"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
 symbol    = "wlr_seat_keyboard_focus_change_event"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."

@@ -236,6 +236,16 @@ pub(crate) struct TextInputEntry {
     pub(crate) _listeners: [crate::backend::Registration; 4],
 }
 
+/// The client the user last did something in, for as long as it has the seat.
+/// Comparing pointers alone would take a new client at the address of an old
+/// one for it.
+pub(crate) struct InputClient {
+    /// Clears `alive`, so it goes first.
+    _destroy: crate::backend::Registration,
+    client: *mut sys::wl_client,
+    alive: Rc<std::cell::Cell<bool>>,
+}
+
 /// The single tracked `zwp_input_method_v2` object (decision #3: at most one
 /// per seat). Held as [`RuntimeInner::input_method`]'s `Some` while an
 /// input-method is bound.
@@ -269,6 +279,9 @@ pub(crate) struct InputMethodEntry {
     /// destroy) sound too: the grab is still alive then, so the listener is
     /// unlinked while its owner stands.
     pub(crate) keyboard_grab_destroy: Option<crate::backend::Registration>,
+    /// The keys `keyboard_grab` was sent the press of, and no release yet.
+    /// Only those are released for it; the others are the seat's.
+    pub(crate) grab_keys: Vec<u32>,
     pub(crate) _listeners: Vec<crate::backend::Registration>,
 }
 
@@ -1612,6 +1625,30 @@ impl std::fmt::Debug for GesturePhase {
 }
 
 impl GesturePhase {
+    /// Where [`RuntimeInner::gestures`] keeps each kind of gesture.
+    const SWIPE: usize = 0;
+    const PINCH: usize = 1;
+    const HOLD: usize = 2;
+
+    /// Cancel the gestures in progress for the client that has them. What
+    /// follows of them is not forwarded: it would reach another client, which
+    /// never saw them begin.
+    pub(crate) fn cancel_all(runtime: &Runtime) {
+        let Some(phase) = Self::of(runtime) else {
+            return;
+        };
+        let [swipe, pinch, hold] = runtime.inner.gestures.get();
+        if let Some(time_msec) = swipe {
+            phase.clone().send_swipe_end(time_msec, true);
+        }
+        if let Some(time_msec) = pinch {
+            phase.clone().send_pinch_end(time_msec, true);
+        }
+        if let Some(time_msec) = hold {
+            phase.send_hold_end(time_msec, true);
+        }
+    }
+
     /// The live forwarding session, or `None` when there is no gestures
     /// manager or no seat to forward on (stale — every caller no-ops, while
     /// the handler event is still delivered so shell-side gesture mapping
@@ -1647,6 +1684,7 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        self.runtime.note_gesture(Self::SWIPE, Some(time_msec));
         // SAFETY: both ends are live per `ends()`; the table borrows ended
         // inside that call, so no borrow crosses this emit.
         unsafe {
@@ -1665,6 +1703,10 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        if self.runtime.inner.gestures.get()[Self::SWIPE].is_none() {
+            return;
+        }
+        self.runtime.note_gesture(Self::SWIPE, Some(time_msec));
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_swipe_update(
@@ -1684,6 +1726,9 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        if self.runtime.note_gesture(Self::SWIPE, None).is_none() {
+            return;
+        }
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_swipe_end(
@@ -1700,6 +1745,7 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        self.runtime.note_gesture(Self::PINCH, Some(time_msec));
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_pinch_begin(
@@ -1730,6 +1776,10 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        if self.runtime.inner.gestures.get()[Self::PINCH].is_none() {
+            return;
+        }
+        self.runtime.note_gesture(Self::PINCH, Some(time_msec));
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_pinch_update(
@@ -1751,6 +1801,9 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        if self.runtime.note_gesture(Self::PINCH, None).is_none() {
+            return;
+        }
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_pinch_end(
@@ -1768,6 +1821,7 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        self.runtime.note_gesture(Self::HOLD, Some(time_msec));
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_hold_begin(
@@ -1786,6 +1840,9 @@ impl GesturePhase {
         let Some((gestures, seat)) = self.ends() else {
             return;
         };
+        if self.runtime.note_gesture(Self::HOLD, None).is_none() {
+            return;
+        }
         // SAFETY: as for `send_swipe_begin`.
         unsafe {
             sys::wlr_pointer_gestures_v1_send_hold_end(
@@ -2937,9 +2994,17 @@ pub(crate) struct RuntimeInner {
     /// reads to tell a genuine unlock (complete the teardown) from a locker
     /// dying (**stay locked** — the security invariant). Init `false`.
     pub(crate) session_unlock_requested: std::cell::Cell<bool>,
-    /// The client the last click, touch or key press went to, until the
-    /// keyboard focus changes. Only to be compared with: it may be gone.
-    pub(crate) last_input_client: std::cell::Cell<*mut sys::wl_client>,
+    /// The client the user last did something in. See
+    /// [`Runtime::focus_popup_keyboard`].
+    pub(crate) last_input_client: RefCell<Option<InputClient>>,
+
+    /// Whether the last keyboard focus was a popup's, so that the next change
+    /// gives the keyboard back.
+    pub(crate) popup_had_keyboard: std::cell::Cell<bool>,
+
+    /// When each gesture in progress was last heard of, by the indices in
+    /// [`GesturePhase`].
+    pub(crate) gestures: std::cell::Cell<[Option<u32>; 3]>,
 
     /// Whether `wlr_session_lock_v1_send_locked` has already been sent for the
     /// active lock. The protocol's `locked` event is sent exactly once per
@@ -3407,6 +3472,9 @@ pub(crate) struct PopupEntry {
     /// `(*popup).parent` is NULL then, so this is the only place the answer
     /// exists — see [`PopupParent`]'s own doc.
     pub(crate) parent: PopupParent,
+    /// Whether the grab it asked for is over. `wlr_xdg_popup.seat` stays set
+    /// then, until the popup is off screen.
+    pub(crate) grab_over: std::cell::Cell<bool>,
     /// Whether [`Runtime::configure_popup`] has ever sent a configure for this
     /// popup. Read by nothing in P1's own logic; it is the flag a compositor's
     /// reactive-reposition pass needs to tell "never placed" from "placed and
@@ -3890,7 +3958,9 @@ impl Runtime {
                 session_locked: std::cell::Cell::new(false),
                 session_lock: RefCell::new(None),
                 session_unlock_requested: std::cell::Cell::new(false),
-                last_input_client: std::cell::Cell::new(std::ptr::null_mut()),
+                last_input_client: RefCell::new(None),
+                popup_had_keyboard: std::cell::Cell::new(false),
+                gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
                 session_lock_fill: std::cell::Cell::new(None),
@@ -10403,16 +10473,170 @@ impl Runtime {
         *self.inner.session_lock.borrow()
     }
 
-    /// Note which client the user last did something in.
+    /// Set when the gesture of `kind` was last heard of, `None` for its end,
+    /// and return what it was before.
+    fn note_gesture(&self, kind: usize, time_msec: Option<u32>) -> Option<u32> {
+        let mut gestures = self.inner.gestures.get();
+        let before = std::mem::replace(&mut gestures[kind], time_msec);
+        self.inner.gestures.set(gestures);
+        before
+    }
+
+    /// Note which client the user last did something in; none for a null
+    /// `surface`.
     ///
     /// # Safety
     ///
     /// `surface` must be null or a live `wlr_surface`.
     pub(crate) unsafe fn record_input_client(&self, surface: *mut sys::wlr_surface) {
-        if !surface.is_null() {
-            // SAFETY: a live surface carries a live resource.
-            let client = unsafe { Self::surface_client(surface) };
-            self.inner.last_input_client.set(client);
+        // SAFETY: a live surface carries a live resource.
+        let client = unsafe { Self::surface_client(surface) };
+        if !client.is_null() && self.is_last_input_client(client) {
+            return;
+        }
+        let seat_client = match self.seat_ptr() {
+            // SAFETY: the seat and the client are live; the call only looks
+            // the client up.
+            Some(seat) if !client.is_null() => unsafe {
+                sys::wlr_seat_client_for_wl_client(seat.as_ptr(), client)
+            },
+            _ => std::ptr::null_mut(),
+        };
+        // SAFETY: a client found on the seat is live, and so is its signal.
+        let record = NonNull::new(seat_client).map(|found| unsafe {
+            let alive = Rc::new(std::cell::Cell::new(true));
+            InputClient {
+                _destroy: crate::backend::Registration::link_owner_destroy(
+                    &raw mut (*found.as_ptr()).events.destroy,
+                    Rc::as_ptr(&alive),
+                ),
+                client,
+                alive,
+            }
+        });
+        *self.inner.last_input_client.borrow_mut() = record;
+    }
+
+    /// Whether `client` is the one the user last did something in.
+    fn is_last_input_client(&self, client: *mut sys::wl_client) -> bool {
+        self.inner
+            .last_input_client
+            .borrow()
+            .as_ref()
+            .is_some_and(|last| last.alive.get() && last.client == client)
+    }
+
+    /// The popup grab that is on the seat, if there is one.
+    ///
+    /// # Safety
+    ///
+    /// `base` must be a live `wlr_xdg_surface`, `seat` this runtime's own.
+    unsafe fn popup_grab_of(
+        base: *mut sys::wlr_xdg_surface,
+        seat: NonNull<sys::wlr_seat>,
+    ) -> Option<NonNull<sys::wlr_xdg_popup_grab>> {
+        // SAFETY: a live xdg surface has a live client and shell. The shell's
+        // list holds `wlr_xdg_popup_grab`s by their `link`, and nothing here
+        // changes it.
+        unsafe {
+            let shell = (*(*base).client).shell;
+            let head = &raw mut (*shell).popup_grabs;
+            let mut link = (*head).next;
+            while link != head {
+                let grab = link
+                    .byte_sub(std::mem::offset_of!(sys::wlr_xdg_popup_grab, link))
+                    .cast::<sys::wlr_xdg_popup_grab>();
+                if &raw mut (*grab).keyboard_grab == (*seat.as_ptr()).keyboard_state.grab {
+                    return NonNull::new(grab);
+                }
+                link = (*link).next;
+            }
+        }
+        None
+    }
+
+    /// Note that the popups' grab is over, which wlroots does not on the popups.
+    /// One that is not on screen can ask for the next.
+    pub(crate) fn end_popup_grabs(&self) {
+        for entry in self.inner.popups.borrow().values() {
+            // SAFETY: a present entry names a live popup, whose `base` and
+            // surface are live once checked for null.
+            let mapped = unsafe {
+                let base = (*entry.raw.as_ptr()).base;
+                !base.is_null() && !(*base).surface.is_null() && (*(*base).surface).mapped
+            };
+            entry.grab_over.set(mapped);
+        }
+    }
+
+    /// Where the surface with the keyboard focus is in the scene, or `None` if
+    /// there is none on screen.
+    ///
+    /// That is the origin of its surface-local coordinates, such as those of
+    /// [`focused_text_input_cursor_rectangle`](Runtime::focused_text_input_cursor_rectangle):
+    /// the corner of its buffer, not of its window geometry, which leaves out
+    /// the shadow a client draws around itself.
+    pub fn keyboard_focus_position(&self) -> Option<(i32, i32)> {
+        struct Search {
+            surface: *mut sys::wlr_surface,
+            found: Option<(i32, i32)>,
+        }
+        unsafe extern "C" fn visit(
+            buffer: *mut sys::wlr_scene_buffer,
+            _sx: std::ffi::c_int,
+            _sy: std::ffi::c_int,
+            data: *mut std::ffi::c_void,
+        ) {
+            // SAFETY: `data` is the `Search` below, and `buffer` a live node of
+            // the scene, whose parent is the tree of the surface it shows. The
+            // buffer may itself be offset in there, by a clip.
+            unsafe {
+                let search = data.cast::<Search>();
+                let shown = sys::wlr_scene_surface_try_from_buffer(buffer);
+                if shown.is_null() || (*shown).surface != (*search).surface {
+                    return;
+                }
+                let (mut x, mut y) = (0, 0);
+                let tree = (*buffer).node.parent;
+                if sys::wlr_scene_node_coords(&raw mut (*tree).node, &raw mut x, &raw mut y) {
+                    (*search).found = Some((x, y));
+                }
+            }
+        }
+        let seat = self.seat_ptr()?;
+        let scene = self.scene_ptr()?;
+        // SAFETY: the seat and the scene are this runtime's own, and `visit`
+        // changes nothing in either.
+        unsafe {
+            let surface = (*seat.as_ptr()).keyboard_state.focused_surface;
+            if surface.is_null() {
+                return None;
+            }
+            let mut search = Search {
+                surface,
+                found: None,
+            };
+            sys::wlr_scene_node_for_each_buffer(
+                &raw mut (*scene.as_ptr()).tree.node,
+                Some(visit),
+                (&raw mut search).cast(),
+            );
+            search.found
+        }
+    }
+
+    /// Where the window geometry of toplevel `id` is in its surface: past the
+    /// shadow, if its client draws one. The scene places a toplevel by its
+    /// window geometry, while xdg-shell counts a popup's place, and wlroots the
+    /// box of [`configure_popup`](Runtime::configure_popup), from the surface.
+    ///
+    /// `None` for an unknown id.
+    pub fn toplevel_geometry_offset(&self, id: ToplevelId) -> Option<(i32, i32)> {
+        let raw = self.inner.toplevels.borrow().get(&id)?.raw;
+        // SAFETY: a recorded toplevel is live, and so is its `base`.
+        unsafe {
+            let geometry = (*(*raw.as_ptr()).base).geometry;
+            Some((geometry.x, geometry.y))
         }
     }
 
@@ -10467,6 +10691,7 @@ impl Runtime {
         self.clear_keyboard_focus();
         // Nor the pointer, which a button still held would leave it.
         self.set_pointer_grab(None);
+        GesturePhase::cancel_all(self);
         PointerFrame::of(self).clear_focus();
         // Cover every output with an opaque black fill beneath the lock
         // surfaces, so any uncovered region shows black, never normal content.
@@ -11381,6 +11606,7 @@ impl Runtime {
                 raw,
                 tree,
                 parent,
+                grab_over: std::cell::Cell::new(false),
                 configured: std::cell::Cell::new(false),
             },
         );
@@ -13027,10 +13253,11 @@ impl Runtime {
     /// the same idempotence, and the same modifier and held-key replay.
     ///
     /// wlroots does not check the serial a grab is asked for with, so this
-    /// does not take the keyboard from a client for one the user did nothing
-    /// in: the popup's client must have the keyboard already, or the last
-    /// click, touch or key press since the focus last changed. A panel that is
-    /// clicked on qualifies, though it takes no keyboard itself.
+    /// does not give the keyboard to a client the user did nothing in: it must
+    /// have the keyboard already, or the last click, touch or key press. A
+    /// panel that is clicked on qualifies, though it takes no keyboard itself,
+    /// and so does the next menu it opens. Focusing a surface that is not a
+    /// popup ends that, unless it gives back what a popup had.
     ///
     /// `None` if this runtime has no seat, the session is locked, there is no
     /// live popup with that id, the popup is not currently mapped, its client
@@ -13044,7 +13271,14 @@ impl Runtime {
         }
         let seat = *self.inner.seat.borrow();
         let seat = seat?;
-        let raw = self.inner.popups.borrow().get(&id)?.raw;
+        let (raw, grab_over) = {
+            let popups = self.inner.popups.borrow();
+            let entry = popups.get(&id)?;
+            (entry.raw, entry.grab_over.get())
+        };
+        if grab_over {
+            return None;
+        }
 
         // SAFETY: a present entry names a live popup (its destroy callback
         // removes the entry before wlroots frees it), so `base->surface` is a
@@ -13055,31 +13289,33 @@ impl Runtime {
             if (*raw.as_ptr()).seat != seat.as_ptr() {
                 return None;
             }
-            // `seat` stays set when the grab ends before the popup does, and a
-            // drag may have taken the grab over.
-            if !sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) || !(*seat.as_ptr()).drag.is_null() {
-                return None;
-            }
             let base = (*raw.as_ptr()).base;
             if base.is_null() {
                 return None;
             }
+            // None if a drag took the keyboard over.
+            let grab = Self::popup_grab_of(base, seat)?;
             let surface = (*base).surface;
             if surface.is_null() || !(*surface).mapped {
                 return None;
             }
-            if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
-                return Some(());
-            }
             let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
             let client = Self::surface_client(surface);
-            if !focused.is_null()
-                && Self::surface_client(focused) != client
-                && self.inner.last_input_client.get() != client
-            {
+            if focused == surface {
+                (*grab.as_ptr()).client = client;
+                return Some(());
+            }
+            if Self::surface_client(focused) != client && !self.is_last_input_client(client) {
                 return None;
             }
+            // wlroots hands the pointer to the last client that asked for a
+            // grab, whether or not it got the keyboard.
+            (*grab.as_ptr()).client = client;
             self.relay_keyboard_focus(surface);
+            // For the rest of the chain, when this popup goes and leaves the
+            // keyboard with nobody.
+            self.record_input_client(surface);
+            self.inner.popup_had_keyboard.set(true);
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             // Not `wlr_seat_keyboard_notify_enter`: the popup's own grab
             // swallows that one.
@@ -13108,14 +13344,23 @@ impl Runtime {
     ///
     /// Harmless when nothing is focused, which matters: this is what every
     /// "nothing is focused now" path calls, unconditionally. While a popup or a
-    /// drag holds the keyboard it does nothing.
+    /// drag holds the keyboard, it only takes it from a surface that is no
+    /// longer mapped.
     pub fn clear_keyboard_focus(&self) {
         let seat = *self.inner.seat.borrow();
         let Some(seat) = seat else { return };
         // SAFETY: the seat is owned by the display and live for as long as
-        // this runtime can be used; the call only reads it.
-        if unsafe { sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) } {
-            return;
+        // this runtime can be used, and a focused surface is a live one.
+        unsafe {
+            if sys::wlr_seat_keyboard_has_grab(seat.as_ptr()) {
+                let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+                if !focused.is_null() && !(*focused).mapped {
+                    self.relay_keyboard_focus(std::ptr::null_mut());
+                    // Not `notify`, which the grab swallows.
+                    sys::wlr_seat_keyboard_clear_focus(seat.as_ptr());
+                }
+                return;
+            }
         }
         // Drive text-input leave/deactivate off the focus loss *before* the
         // seat clears its focus, so the relay still sees the outgoing surface
@@ -13198,8 +13443,11 @@ impl Runtime {
         // any, so the emit loop replays the old leave→deactivate→done→leave
         // order exactly.
         let mut leaving: Vec<usize> = Vec::new();
-        // The user's attention goes with the focus.
-        self.inner.last_input_client.set(std::ptr::null_mut());
+        // The user's attention goes with the focus, unless it comes back from
+        // a popup. `focus_popup_keyboard` sets both again for one it focuses.
+        if !new_surface.is_null() && !self.inner.popup_had_keyboard.replace(false) {
+            *self.inner.last_input_client.borrow_mut() = None;
+        }
         let mut driving: Option<usize> = None;
         if !old_surface.is_null() {
             // SAFETY: a live focused surface carries a live resource.
