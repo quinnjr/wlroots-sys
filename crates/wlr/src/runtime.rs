@@ -1092,20 +1092,20 @@ opaque_id! {
 ///
 /// Keyed in the map by the hardware tool's own address (the [`TabletToolId`]
 /// wraps that key directly, so lookup is a membership check, not a search).
-/// The `wlr_tablet_v2_tablet_tool` the crate creates for clients is
-/// deliberately *not* stored: wlroots owns it and frees it with the hardware
-/// tool, and no public destroy signal could evict a v2-keyed entry — while
-/// this entry is evicted synchronously by the tablet device's destroy
+/// The `wlr_tablet_v2_tablet_tool` the crate creates for clients is only to be
+/// read while the hardware tool is known to be live: wlroots owns it and frees
+/// it with that, and no public destroy signal could evict a v2-keyed entry —
+/// while this entry is evicted synchronously by the tablet device's destroy
 /// handler (hardware tools live and die with their device) via
 /// [`Runtime::forget_tablet_tools_for_tablet`].
 ///
-/// `v2_created` remembers whether the v2 object exists, so a later
+/// `v2` is `None` until the v2 object exists, so that a later
 /// [`Runtime::ensure_tablet_tool`] — after the manager or the seat finally
 /// exists — re-attempts the creation an earlier call had to skip instead
 /// of early-returning on the tracked id forever.
 pub(crate) struct TabletToolEntry {
     pub(crate) tablet: NonNull<sys::wlr_tablet>,
-    pub(crate) v2_created: bool,
+    pub(crate) v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
 }
 
 /// One tracked hardware tablet pad: whether its client-facing
@@ -1116,7 +1116,7 @@ pub(crate) struct TabletToolEntry {
 /// (which [`TabletPadId`] wraps directly), and this payload exists only so
 /// a later [`Runtime::ensure_tablet_pad`] can re-attempt a creation an
 /// earlier call had to skip, the same retry [`TabletToolEntry`]'s
-/// `v2_created` gives tools.
+/// `v2` gives tools.
 pub(crate) struct TabletPadEntry {
     pub(crate) v2_created: bool,
 }
@@ -9672,12 +9672,12 @@ impl Runtime {
         &self,
         tool: NonNull<sys::wlr_tablet_tool>,
         tablet: NonNull<sys::wlr_tablet>,
-        v2_created: bool,
+        v2: Option<NonNull<sys::wlr_tablet_v2_tablet_tool>>,
     ) {
-        self.inner.tablet_tools.borrow_mut().insert(
-            tool.as_ptr() as usize,
-            TabletToolEntry { tablet, v2_created },
-        );
+        self.inner
+            .tablet_tools
+            .borrow_mut()
+            .insert(tool.as_ptr() as usize, TabletToolEntry { tablet, v2 });
     }
 
     /// The [`TabletToolId`] for a hardware tool this runtime tracks, or
@@ -9829,9 +9829,8 @@ impl Runtime {
     /// their existing id — creation is idempotent, so every tool-signal
     /// handler can call this unconditionally. A tracked tool whose v2
     /// object was skipped (no manager, no seat, or wlroots refused) gets
-    /// its creation re-attempted here once both exist — the `v2_created`
-    /// flag is what remembers it was skipped — while the returned id never
-    /// changes.
+    /// its creation re-attempted here once both exist, while the returned id
+    /// never changes.
     ///
     /// The hardware tool is always recorded, even when no v2 object could be
     /// created (no manager, no seat, or wlroots refused): notification must
@@ -9854,7 +9853,7 @@ impl Runtime {
             .tablet_tools
             .borrow()
             .get(&key)
-            .is_some_and(|entry| entry.v2_created)
+            .is_some_and(|entry| entry.v2.is_some())
         {
             // SAFETY: `tool` is live per the caller's signal emission (the
             // address is compared, never dereferenced), so the `try_`
@@ -9862,7 +9861,7 @@ impl Runtime {
             return unsafe { self.try_tablet_tool(tool.as_ptr()) }
                 .expect("tracked tool with a v2 object resolves");
         }
-        let mut v2_created = false;
+        let mut v2 = None;
         if let (Some(manager), Some(seat)) = (self.tablet_manager_ptr(), self.seat_ptr()) {
             // SAFETY: manager and seat are live (display-owned and
             // runtime-owned respectively) and `tool` is the live hardware
@@ -9875,14 +9874,34 @@ impl Runtime {
             let created = unsafe {
                 sys::wlr_tablet_tool_create(manager.as_ptr(), seat.as_ptr(), tool.as_ptr())
             };
-            v2_created = !created.is_null();
+            v2 = NonNull::new(created);
         }
         if let Some(entry) = self.inner.tablet_tools.borrow_mut().get_mut(&key) {
-            entry.v2_created |= v2_created;
+            entry.v2 = entry.v2.or(v2);
         } else {
-            self.record_tablet_tool(tool, tablet, v2_created);
+            self.record_tablet_tool(tool, tablet, v2);
         }
         TabletToolId(key)
+    }
+
+    /// Note the client that a tablet tool is over as the one the user last did
+    /// something in. It is the compositor that tells clients of a tool; without
+    /// that, nothing is noted.
+    ///
+    /// # Safety
+    ///
+    /// The tool that `id` names must be live.
+    pub(crate) unsafe fn record_tablet_tool_client(&self, id: TabletToolId) {
+        let tools = self.inner.tablet_tools.borrow();
+        let v2 = tools.get(&id.0).and_then(|entry| entry.v2);
+        drop(tools);
+        // SAFETY: wlroots frees the object with the tool, and forgets a surface
+        // that goes away.
+        let surface = v2.map(|v2| unsafe { (*v2.as_ptr()).focused_surface });
+        if let Some(surface) = surface.filter(|surface| !surface.is_null()) {
+            // SAFETY: as above.
+            unsafe { self.record_input_client(surface) };
+        }
     }
 
     /// Debug accessor: number of tracked tablet pads.
@@ -10668,7 +10687,9 @@ impl Runtime {
                 return;
             };
             if twice {
-                // Ends the client, and the grab with its popups.
+                // Also gives the others on the grab the pointer back.
+                self.deny_popup_grab(popup.raw, seat, grab);
+                // Ends the client.
                 crate::popup::post_invalid_grab(popup.raw);
                 return;
             }

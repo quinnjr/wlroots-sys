@@ -5990,7 +5990,8 @@ unsafe extern "C" fn on_tablet_tool_destroy<S: Handlers>(
     }
 }
 
-/// Announce one tablet-tool signal as an id-only `TabletToolUpdate`.///
+/// Announce one tablet-tool signal as an id-only `TabletToolUpdate`.
+///
 /// Notification only, deliberately: wlroots forwards nothing itself — a
 /// `wlr_tablet.events.*` emission reaches no client until the compositor
 /// drives the tool's `wlr_tablet_v2_tablet_tool` with the matching
@@ -6004,6 +6005,7 @@ fn emit_tablet_tool_event<S: Handlers>(
     session: &Session<'_, S>,
     tablet: *mut sys::wlr_tablet,
     tool: *mut sys::wlr_tablet_tool,
+    pressed: bool,
 ) {
     debug_assert!(
         !tablet.is_null() && !tool.is_null(),
@@ -6024,6 +6026,10 @@ fn emit_tablet_tool_event<S: Handlers>(
             .dispatcher
             .emit(session, Event::TabletToolUpdate(id), deliver);
     }
+    if pressed {
+        // Last, as for a button. SAFETY: the tool outlives its own signal.
+        unsafe { session.runtime.record_tablet_tool_client(id) };
+    }
 }
 
 /// A tablet tool entered or left proximity. Carries the tool (and tablet)
@@ -6043,7 +6049,7 @@ unsafe extern "C" fn on_tablet_tool_proximity<S: Handlers>(
         if ev.is_null() {
             return;
         }
-        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool);
+        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, false);
     }
 }
 
@@ -6063,7 +6069,7 @@ unsafe extern "C" fn on_tablet_tool_axis<S: Handlers>(
         if ev.is_null() {
             return;
         }
-        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool);
+        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, false);
     }
 }
 
@@ -6083,7 +6089,8 @@ unsafe extern "C" fn on_tablet_tool_tip<S: Handlers>(
         if ev.is_null() {
             return;
         }
-        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool);
+        let pressed = (*ev).state == sys::wlr_tablet_tool_tip_state::WLR_TABLET_TOOL_TIP_DOWN;
+        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, pressed);
     }
 }
 
@@ -6103,7 +6110,8 @@ unsafe extern "C" fn on_tablet_tool_button<S: Handlers>(
         if ev.is_null() {
             return;
         }
-        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool);
+        let pressed = (*ev).state == sys::wlr_button_state::WLR_BUTTON_PRESSED;
+        emit_tablet_tool_event(&*session, (*ev).tablet, (*ev).tool, pressed);
     }
 }
 
