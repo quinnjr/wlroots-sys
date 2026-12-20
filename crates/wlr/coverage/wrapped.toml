@@ -1514,6 +1514,26 @@ module = "runtime"
 item   = "Runtime::clear_keyboard_focus"
 
 [[wrapped]]
+symbol = "wlr_seat_keyboard_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_pointer_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_touch_end_grab"
+module = "runtime"
+item   = "Runtime::is_session_locked"
+
+[[wrapped]]
+symbol = "wlr_seat_keyboard_enter"
+module = "runtime"
+item   = "Runtime::focus_popup_keyboard"
+
+[[wrapped]]
 symbol = "wlr_seat_keyboard_notify_enter"
 module = "runtime"
 item   = "Runtime::focus_toplevel_keyboard"

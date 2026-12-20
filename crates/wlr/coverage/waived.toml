@@ -1669,18 +1669,6 @@ note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
 
 [[waived]]
-symbol    = "wlr_seat_keyboard_end_grab"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
-symbol    = "wlr_seat_keyboard_enter"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
-[[waived]]
 symbol    = "wlr_seat_keyboard_focus_change_event"
 reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
@@ -1725,12 +1713,6 @@ note      = "Per-button press counts are never read; the implicit press-grab is 
 symbol    = "wlr_seat_pointer_clear_focus"
 reason    = "superseded-by"
 note      = "Grab-bypassing direct clear; focus clears through wlr_seat_pointer_notify_clear_focus (PointerFrame::clear_focus)."
-
-[[waived]]
-symbol    = "wlr_seat_pointer_end_grab"
-reason    = "interface-impl-only"
-note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (the implicit press-grab is automatic, modeled crate-side as PointerGrab)."
-milestone = "M13"
 
 [[waived]]
 symbol    = "wlr_seat_pointer_enter"
@@ -1807,12 +1789,6 @@ symbol    = "wlr_seat_start_drag"
 reason    = "not-yet"
 note      = "Selection and drag entry points on the seat."
 milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_seat_touch_end_grab"
-reason    = "interface-impl-only"
-note      = "Only a grab owner calls these; nothing in wlr takes a wlroots seat grab (touch forwards defer to whatever grab wlroots holds)."
-milestone = "M13"
 
 
 [[waived]]

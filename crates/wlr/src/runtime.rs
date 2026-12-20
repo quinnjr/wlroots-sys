@@ -10383,6 +10383,22 @@ impl Runtime {
         *self.inner.session_lock.borrow()
     }
 
+    /// End whatever grabs are on the seat. A popup chain holding one is sent
+    /// `popup_done`; a drag is cancelled.
+    fn end_explicit_grabs(&self) {
+        let Some(seat) = *self.inner.seat.borrow() else {
+            return;
+        };
+        // SAFETY: the seat is owned by the display and live for as long as
+        // this runtime can be used. Each call is a no-op without a grab, which
+        // is what makes it safe for one grab's `cancel` to end the others.
+        unsafe {
+            sys::wlr_seat_pointer_end_grab(seat.as_ptr());
+            sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
+            sys::wlr_seat_touch_end_grab(seat.as_ptr());
+        }
+    }
+
     /// Enter the locked state for a freshly-taken lock: mark the session
     /// locked, reset the per-lock flags, record the lock, and take keyboard
     /// focus away from whatever normal client had it. Called synchronously
@@ -10393,7 +10409,9 @@ impl Runtime {
         self.inner.session_unlock_requested.set(false);
         self.inner.session_locked_sent.set(false);
         *self.inner.session_lock.borrow_mut() = Some(lock);
-        // No normal client keeps keyboard focus across a lock.
+        // No normal client keeps keyboard focus across a lock. A popup or drag
+        // grab would: it drops the clear below, and the lock surface's enter.
+        self.end_explicit_grabs();
         self.clear_keyboard_focus();
         // Cover every output with an opaque black fill beneath the lock
         // surfaces, so any uncovered region shows black, never normal content.
@@ -10635,6 +10653,8 @@ impl Runtime {
             if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
                 return;
             }
+            // A client can still start a grab while the session is locked.
+            self.end_explicit_grabs();
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             if kb.is_null() {
                 sys::wlr_seat_keyboard_notify_enter(
@@ -11567,10 +11587,10 @@ impl Runtime {
     ///
     /// An xdg-popup grab is one; a drag-and-drop grab is another. This is the
     /// single fact a compositor's focus synchronisation needs: while it is
-    /// `true`, wlroots is routing pointer, keyboard and touch itself, will
-    /// dismiss the popup chain on a press outside it, and will restore the
-    /// pre-grab keyboard focus when the grab ends — so a compositor that also
-    /// moves focus is fighting it. P2's `sync_seat_focus` returns early on this.
+    /// `true`, wlroots is routing pointer, keyboard and touch itself and will
+    /// dismiss the popup chain on a press outside it, and the keyboard focus
+    /// stays where it is whatever the `focus_*` methods ask for —
+    /// [`focus_popup_keyboard`](Runtime::focus_popup_keyboard) excepted.
     ///
     /// `false` with no seat: this is called from focus paths that run before
     /// [`create_seat`](Runtime::create_seat) has, and answering "no grab" there
@@ -12909,6 +12929,80 @@ impl Runtime {
                 );
             } else {
                 sys::wlr_seat_keyboard_notify_enter(
+                    seat.as_ptr(),
+                    surface,
+                    (*kb).keycodes.as_ptr(),
+                    (*kb).num_keycodes,
+                    &raw mut (*kb).modifiers,
+                );
+            }
+        }
+        Some(())
+    }
+
+    /// Give the keyboard focus to the popup `id`, whose client must have asked
+    /// for it with `xdg_popup.grab`.
+    ///
+    /// xdg-shell promises that "the top most grabbing popup will always have
+    /// keyboard focus", and wlroots leaves keeping that promise to the
+    /// compositor: its popup grab holds the focus wherever it already is —
+    /// normally on the surface the popup hangs off — and drops every enter
+    /// sent through the seat's `notify` API, the other `focus_*` methods'
+    /// included, until it ends. This method goes past the grab. The usual
+    /// place to call it is [`ToplevelHandler::popup_mapped`](
+    /// crate::ToplevelHandler::popup_mapped), and again for the popup beneath
+    /// when the topmost one closes. Once the last is gone so is the grab, and
+    /// the other `focus_*` methods work again.
+    ///
+    /// Otherwise as [`focus_toplevel_keyboard`](Runtime::focus_toplevel_keyboard):
+    /// the same idempotence, and the same modifier and held-key replay.
+    ///
+    /// `None` if this runtime has no seat, the session is locked, there is no
+    /// live popup with that id, the popup is not currently mapped, or its
+    /// client did not ask for a grab ([`Popup::grab_requested`]).
+    pub fn focus_popup_keyboard(&self, id: PopupId) -> Option<()> {
+        // Input isolation, as in `focus_toplevel_keyboard`.
+        if self.is_session_locked() {
+            return None;
+        }
+        let seat = *self.inner.seat.borrow();
+        let seat = seat?;
+        let raw = self.inner.popups.borrow().get(&id)?.raw;
+
+        // SAFETY: a present entry names a live popup (its destroy callback
+        // removes the entry before wlroots frees it), so `base->surface` is a
+        // live surface once the null checks pass. `wlr_seat_get_keyboard`
+        // returns null when no keyboard is attached, which the enter call
+        // tolerates by taking no keycodes.
+        unsafe {
+            if (*raw.as_ptr()).seat != seat.as_ptr() {
+                return None;
+            }
+            let base = (*raw.as_ptr()).base;
+            if base.is_null() {
+                return None;
+            }
+            let surface = (*base).surface;
+            if surface.is_null() || !(*surface).mapped {
+                return None;
+            }
+            if (*seat.as_ptr()).keyboard_state.focused_surface == surface {
+                return Some(());
+            }
+            self.relay_keyboard_focus(surface);
+            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
+            // Not `wlr_seat_keyboard_notify_enter`: the popup's own grab
+            // swallows that one.
+            if kb.is_null() {
+                sys::wlr_seat_keyboard_enter(
+                    seat.as_ptr(),
+                    surface,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                );
+            } else {
+                sys::wlr_seat_keyboard_enter(
                     seat.as_ptr(),
                     surface,
                     (*kb).keycodes.as_ptr(),

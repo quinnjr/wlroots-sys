@@ -16,8 +16,10 @@
 //! It does not create, inspect, end or imitate a `wlr_xdg_popup_grab`. wlroots
 //! builds one itself when a client sends `xdg_popup.grab`, installs three seat
 //! grabs (pointer, keyboard, touch), routes delivery to the popup chain,
-//! dismisses the chain on a press outside it, and restores the pre-grab
-//! keyboard focus when the grab ends. There is no C API to touch any of that —
+//! and dismisses the chain on a press outside it. It does **not** move the
+//! keyboard focus, neither to the popup nor back: see
+//! [`Runtime::focus_popup_keyboard`](crate::Runtime::focus_popup_keyboard).
+//! There is no C API to touch any of that —
 //! the export table has no `wlr_xdg_popup_grab_*` symbol at all — and a second
 //! `wlr_seat_pointer_start_grab` would displace wlroots' own and break chain
 //! dismissal. What this crate offers instead is observation:
