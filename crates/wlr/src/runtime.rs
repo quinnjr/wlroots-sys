@@ -2997,9 +2997,9 @@ pub(crate) struct RuntimeInner {
     /// [`Runtime::focus_popup_keyboard`].
     pub(crate) last_input_client: RefCell<Option<InputClient>>,
 
-    /// Whether the last keyboard focus was a popup's, so that the next change
-    /// gives the keyboard back.
-    pub(crate) popup_had_keyboard: std::cell::Cell<bool>,
+    /// What had the keyboard, null for nothing, before the popups that took it
+    /// since. Only to be compared with; forgotten when the surface goes.
+    pub(crate) focus_before_popup: std::cell::Cell<Option<*mut sys::wlr_surface>>,
 
     /// When each gesture in progress was last heard of, by the indices in
     /// [`GesturePhase`].
@@ -3471,6 +3471,9 @@ pub(crate) struct PopupEntry {
     /// `(*popup).parent` is NULL then, so this is the only place the answer
     /// exists — see [`PopupParent`]'s own doc.
     pub(crate) parent: PopupParent,
+    /// Whether the grab it asked for is over. `wlr_xdg_popup.seat` stays set
+    /// then, until the popup is off screen.
+    pub(crate) grab_over: std::cell::Cell<bool>,
     /// Whether [`Runtime::configure_popup`] has ever sent a configure for this
     /// popup. Read by nothing in P1's own logic; it is the flag a compositor's
     /// reactive-reposition pass needs to tell "never placed" from "placed and
@@ -3955,7 +3958,7 @@ impl Runtime {
                 session_lock: RefCell::new(None),
                 session_unlock_requested: std::cell::Cell::new(false),
                 last_input_client: RefCell::new(None),
-                popup_had_keyboard: std::cell::Cell::new(false),
+                focus_before_popup: std::cell::Cell::new(None),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
                 lock_surface_trees: RefCell::new(HashMap::new()),
@@ -10552,47 +10555,119 @@ impl Runtime {
         None
     }
 
-    /// Take the popups off the grab that just ended.
-    ///
-    /// wlroots does so only as each goes off screen. Until then one whose
-    /// client is slow to close it would count for the next grab, and keep that
-    /// in force when the popups that asked for it are gone.
-    pub(crate) fn end_popup_grabs(&self) {
+    /// The popups that are on `seat`'s popup grab, in force or not, and whether
+    /// each has had its time: the grab it asked for is over.
+    fn popups_on_grab(
+        &self,
+        seat: NonNull<sys::wlr_seat>,
+    ) -> Vec<(PopupId, NonNull<sys::wlr_xdg_popup>, bool)> {
+        let popups = self.inner.popups.borrow();
+        let on_grab = popups.iter().filter(|(_, entry)| {
+            // SAFETY: a present entry names a live popup. One going off screen
+            // is off the list already, and its link nulled, when `seat` is not.
+            unsafe {
+                let popup = entry.raw.as_ptr();
+                (*popup).seat == seat.as_ptr()
+                    && !(*popup).grab_link.next.is_null()
+                    && !(*popup).base.is_null()
+            }
+        });
+        on_grab
+            .map(|(id, entry)| (*id, entry.raw, entry.grab_over.get()))
+            .collect()
+    }
+
+    /// Note that the grab on the keyboard ended: none of the popups it was for
+    /// gets the keyboard again. wlroots keeps them on it until they go off
+    /// screen, and so for the next grab.
+    pub(crate) fn popup_grab_ended(&self) {
         let Some(seat) = self.seat_ptr() else {
             return;
         };
-        let popups: Vec<_> = {
-            let popups = self.inner.popups.borrow();
-            popups.values().map(|entry| entry.raw.as_ptr()).collect()
-        };
-        for popup in popups {
-            // SAFETY: the registry names live popups, and nothing here frees
-            // one. A popup with a `seat` is linked into that seat's grab by its
-            // `grab_link`, except while it goes off screen, and then it is not
-            // mapped. The ends are no-ops for a grab not in force, and wlroots
-            // is not walking the list when it says that the grab ended.
-            unsafe {
-                let base = (*popup).base;
-                if (*popup).seat != seat.as_ptr()
-                    || base.is_null()
-                    || (*base).surface.is_null()
-                    || !(*(*base).surface).mapped
-                {
-                    continue;
-                }
-                if let Some(grab) = Self::popup_grab_of(base, seat) {
-                    // Still there if it was a drag's that ended, which takes
-                    // over the pointer's or touch's and not both.
-                    let grab = grab.as_ptr();
-                    if (*seat.as_ptr()).pointer_state.grab == &raw mut (*grab).pointer_grab {
-                        sys::wlr_seat_pointer_end_grab(seat.as_ptr());
+        let mut popups = self.popups_on_grab(seat);
+        popups.retain(|(_, _, over)| !over);
+        // SAFETY: the seat is this runtime's own and the popups are live. A
+        // seat's `drag` is set for as long as the drag has a grab.
+        unsafe {
+            let drag = !(*seat.as_ptr()).drag.is_null();
+            let first = popups.first().filter(|_| drag);
+            let grab = first.and_then(|(_, popup, _)| {
+                Self::popup_grab_of((*popup.as_ptr()).base, seat).map(NonNull::as_ptr)
+            });
+            // It was a drag's, which had taken the keyboard from the popups,
+            // and the pointer or touch but not both.
+            if let Some(grab) = grab {
+                if (*seat.as_ptr()).pointer_state.grab == &raw mut (*grab).pointer_grab {
+                    sys::wlr_seat_pointer_end_grab(seat.as_ptr());
+                } else {
+                    // Only the end of the pointer's tells the clients.
+                    for (_, popup, _) in &popups {
+                        crate::popup::send_popup_done(*popup);
                     }
                     if (*seat.as_ptr()).touch_state.grab == &raw mut (*grab).touch_grab {
                         sys::wlr_seat_touch_end_grab(seat.as_ptr());
                     }
                 }
-                crate::backend::remove_list_link(&raw mut (*popup).grab_link);
-                (*popup).seat = std::ptr::null_mut();
+            }
+        }
+        let entries = self.inner.popups.borrow();
+        for (id, _, _) in popups {
+            if let Some(entry) = entries.get(&id) {
+                entry.grab_over.set(true);
+            }
+        }
+    }
+
+    /// End the popup grab if only popups that had their time are left on it,
+    /// `leaving` aside: wlroots would wait for those to close as well.
+    pub(crate) fn end_orphaned_popup_grab(&self, leaving: Option<PopupId>) {
+        let Some(seat) = self.seat_ptr() else {
+            return;
+        };
+        let mut popups = self.popups_on_grab(seat);
+        popups.retain(|(id, _, _)| Some(*id) != leaving);
+        if popups.iter().any(|(_, _, over)| !over) {
+            return;
+        }
+        let Some((_, popup, _)) = popups.first() else {
+            return;
+        };
+        // SAFETY: the popup is live and the seat this runtime's own. Ending the
+        // keyboard's grab ends the pointer's and touch's as well.
+        unsafe {
+            let grab = Self::popup_grab_of((*popup.as_ptr()).base, seat);
+            let in_force = grab.is_some_and(|grab| {
+                (*seat.as_ptr()).keyboard_state.grab == &raw mut (*grab.as_ptr()).keyboard_grab
+            });
+            if in_force {
+                sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
+            }
+        }
+    }
+
+    /// Deny popup `id` the grab it asked for. It stays with the popup that has
+    /// the keyboard, or if none does, ends.
+    fn deny_popup_grab(
+        &self,
+        id: PopupId,
+        seat: NonNull<sys::wlr_seat>,
+        grab: NonNull<sys::wlr_xdg_popup_grab>,
+    ) {
+        if let Some(entry) = self.inner.popups.borrow().get(&id) {
+            entry.grab_over.set(true);
+        }
+        let mut popups = self.popups_on_grab(seat);
+        popups.retain(|(_, _, over)| !over);
+        // SAFETY: the popups are live, and so are the seat and its grab.
+        unsafe {
+            let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+            let has_it = popups
+                .iter()
+                .any(|(_, popup, _)| (*(*popup.as_ptr()).base).surface == focused);
+            if has_it {
+                (*grab.as_ptr()).client = Self::surface_client(focused);
+            } else {
+                sys::wlr_seat_keyboard_end_grab(seat.as_ptr());
             }
         }
     }
@@ -11550,7 +11625,12 @@ impl Runtime {
     /// wlroots frees the surface, mirroring
     /// [`forget_toplevel`](Runtime::forget_toplevel).
     pub(crate) fn forget_surface(&self, id: SurfaceId) {
-        self.inner.surfaces.borrow_mut().remove(&id);
+        let gone = self.inner.surfaces.borrow_mut().remove(&id);
+        let before = &self.inner.focus_before_popup;
+        // Another surface may get its address.
+        if gone.is_some_and(|entry| before.get() == Some(entry.raw.as_ptr())) {
+            before.set(Some(std::ptr::null_mut()));
+        }
     }
 
     /// This id's recorded raw surface, with the borrow released before
@@ -11640,6 +11720,7 @@ impl Runtime {
                 raw,
                 tree,
                 parent,
+                grab_over: std::cell::Cell::new(false),
                 configured: std::cell::Cell::new(false),
             },
         );
@@ -13291,6 +13372,9 @@ impl Runtime {
     /// panel that is clicked on qualifies, though it takes no keyboard itself,
     /// and so does the next menu it opens. Focusing a surface that is not a
     /// popup ends that, unless it gives back what a popup had.
+    /// Otherwise the grab is denied: it ends, or goes back to the popup that has
+    /// the keyboard. Close the popup then, with
+    /// [`dismiss_popup`](Runtime::dismiss_popup), as xdg-shell asks for.
     ///
     /// `None` if this runtime has no seat, the session is locked, there is no
     /// live popup with that id, the popup is not currently mapped, its client
@@ -13304,7 +13388,14 @@ impl Runtime {
         }
         let seat = *self.inner.seat.borrow();
         let seat = seat?;
-        let raw = self.inner.popups.borrow().get(&id)?.raw;
+        let (raw, grab_over) = {
+            let popups = self.inner.popups.borrow();
+            let entry = popups.get(&id)?;
+            (entry.raw, entry.grab_over.get())
+        };
+        if grab_over {
+            return None;
+        }
 
         // SAFETY: a present entry names a live popup (its destroy callback
         // removes the entry before wlroots frees it), so `base->surface` is a
@@ -13335,16 +13426,18 @@ impl Runtime {
                 return Some(());
             }
             if Self::surface_client(focused) != client && !self.is_last_input_client(client) {
+                self.deny_popup_grab(id, seat, grab);
                 return None;
             }
             // wlroots hands the pointer to the last client that asked for a
             // grab, whether or not it got the keyboard.
             (*grab.as_ptr()).client = client;
+            let before = self.inner.focus_before_popup.get().unwrap_or(focused);
             self.relay_keyboard_focus(surface);
             // For the rest of the chain, when this popup goes and leaves the
             // keyboard with nobody.
             self.record_input_client(surface);
-            self.inner.popup_had_keyboard.set(true);
+            self.inner.focus_before_popup.set(Some(before));
             let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             // Not `wlr_seat_keyboard_notify_enter`: the popup's own grab
             // swallows that one.
@@ -13474,7 +13567,7 @@ impl Runtime {
         let mut leaving: Vec<usize> = Vec::new();
         // The user's attention goes with the focus, unless it comes back from
         // a popup. `focus_popup_keyboard` sets both again for one it focuses.
-        if !new_surface.is_null() && !self.inner.popup_had_keyboard.replace(false) {
+        if !new_surface.is_null() && self.inner.focus_before_popup.take() != Some(new_surface) {
             *self.inner.last_input_client.borrow_mut() = None;
         }
         let mut driving: Option<usize> = None;
@@ -13830,6 +13923,43 @@ impl Runtime {
             }
             Some((surface, nx, ny))
         }
+    }
+
+    /// The surface under `(x, y)`, or the one that it is a subsurface of.
+    fn root_surface_at(&self, x: f64, y: f64) -> Option<*mut sys::wlr_surface> {
+        let (surface, _, _) = self.leaf_surface_at(x, y)?;
+        // SAFETY: the hit test only returns live surfaces.
+        Some(unsafe { sys::wlr_surface_get_root_surface(surface) })
+    }
+
+    /// The popup that a click at `(x, y)` goes to, if it goes to one rather
+    /// than to its window, or to anything else. `None` while the session is
+    /// locked.
+    ///
+    /// [`toplevel_at`](Runtime::toplevel_at) answers with the popup's window.
+    pub fn popup_at(&self, x: f64, y: f64) -> Option<PopupId> {
+        let surface = self.root_surface_at(x, y)?;
+        let popups = self.inner.popups.borrow();
+        let hit = popups.iter().find(|(_, entry)| {
+            // SAFETY: a present entry names a live popup.
+            unsafe {
+                let base = (*entry.raw.as_ptr()).base;
+                !base.is_null() && (*base).surface == surface
+            }
+        });
+        hit.map(|(id, _)| *id)
+    }
+
+    /// The layer surface that a click at `(x, y)` goes to, if it goes to one,
+    /// and not to a popup of it. `None` while the session is locked.
+    pub fn layer_surface_at(&self, x: f64, y: f64) -> Option<LayerSurfaceId> {
+        let surface = self.root_surface_at(x, y)?;
+        let layers = self.inner.layer_surfaces.borrow();
+        // SAFETY: a present entry names a live layer surface.
+        let mut hit = layers
+            .iter()
+            .filter(|(_, entry)| unsafe { (*entry.raw.as_ptr()).surface } == surface);
+        hit.next().map(|(id, _)| *id)
     }
 
     /// Test-only: synthesize a touch-down at `(x, y)` so a headless test can

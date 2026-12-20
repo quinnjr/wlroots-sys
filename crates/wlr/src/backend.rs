@@ -4488,16 +4488,6 @@ unsafe extern "C" fn on_xwayland_surface_set_override_redirect<S: Handlers>(
 /// `listener` must be a listener currently linked into a signal's list, and the
 /// list's other members must still be live.
 pub(crate) unsafe fn remove_listener(listener: *mut sys::wl_listener) {
-    // SAFETY: forwarded verbatim.
-    unsafe { remove_list_link(&raw mut (*listener).link) }
-}
-
-/// Take a `wl_list` element off its list.
-///
-/// # Safety
-///
-/// `link` must be on a list, with its neighbours live.
-pub(crate) unsafe fn remove_list_link(link: *mut sys::wl_list) {
     use sys::wayland_sys::ffi_dispatch;
     // `wl_list_remove` is not re-exported by wlr-sys; it lives in wayland-sys
     // and must go through `ffi_dispatch!` so this works whether or not
@@ -4510,12 +4500,12 @@ pub(crate) unsafe fn remove_list_link(link: *mut sys::wl_list) {
     #[allow(unused_imports)]
     use sys::wayland_sys::server::*;
 
-    // SAFETY: caller guarantees `link` is linked and its neighbours live.
+    // SAFETY: caller guarantees the listener is linked and its neighbours live.
     unsafe {
         ffi_dispatch!(
             sys::wayland_sys::server::wayland_server_handle(),
             wl_list_remove,
-            link
+            &raw mut (*listener).link
         );
     }
 }
@@ -5125,7 +5115,7 @@ unsafe extern "C" fn on_keyboard_grab_end<S: Handlers>(
     // instantiation.
     unsafe {
         let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
-        (*session).runtime.end_popup_grabs();
+        (*session).runtime.popup_grab_ended();
     }
 }
 
@@ -9983,6 +9973,12 @@ unsafe extern "C" fn on_popup_unmap<S: Handlers>(
         let BoundKind::Popup(id) = (*bound).kind else {
             return;
         };
+        let runtime = (*session).runtime;
+        runtime.end_orphaned_popup_grab(Some(id));
+        // It can ask for another grab now.
+        if let Some(entry) = runtime.inner.popups.borrow().get(&id) {
+            entry.grab_over.set(false);
+        }
         let deliver = (*session).deliver;
         (*session)
             .dispatcher
@@ -10052,6 +10048,8 @@ unsafe extern "C" fn on_popup_destroy<S: Handlers>(
         // `Runtime::forget_toplevel`'s own comment describes. `forget_popup`
         // drops the pointer and nothing more.
         (*session).runtime.forget_popup(id);
+        // For one that was never on screen, and so did not go off it.
+        (*session).runtime.end_orphaned_popup_grab(None);
         let listeners = (*session).popups.borrow_mut().remove(&id);
         drop(listeners);
 

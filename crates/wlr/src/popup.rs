@@ -619,8 +619,9 @@ impl Popup<'_> {
     /// **wlroots owns the grab's lifetime**; this crate only observes it. See
     /// this module's own doc for what that rules out. A `true` here means
     /// wlroots has installed pointer, keyboard and touch grabs for this popup's
-    /// chain and will dismiss the chain itself on a press outside it. It is
-    /// `false` again once that grab is over, though the popup may live longer.
+    /// chain and will dismiss the chain itself on a press outside it.
+    ///
+    /// It stays `true` when that grab is over, until the popup is off screen.
     #[must_use]
     pub fn grab_requested(&self) -> bool {
         // SAFETY: the handle's lifetime guarantees the popup is live; the field
@@ -816,6 +817,33 @@ impl Popup<'_> {
         // before wlroots frees anything — the same ordering `on_toplevel_destroy`
         // relies on.
         unsafe { sys::wlr_xdg_popup_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// Tell the client of `popup` that its grab is over, which wlroots only does as
+/// it ends the pointer's.
+///
+/// # Safety
+/// `popup` must be live, with its resource.
+pub(crate) unsafe fn send_popup_done(popup: NonNull<sys::wlr_xdg_popup>) {
+    use sys::wayland_sys::ffi_dispatch;
+    // Unused under the `dlopen` expansion of `ffi_dispatch!`, as in
+    // `remove_listener`.
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+    /// The second event of `xdg_popup`.
+    const POPUP_DONE: u32 = 1;
+    // SAFETY: the caller guarantees the resource, and the event has no
+    // arguments.
+    unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_resource_post_event,
+            (*popup.as_ptr())
+                .resource
+                .cast::<sys::wayland_sys::server::wl_resource>(),
+            POPUP_DONE
+        );
     }
 }
 
