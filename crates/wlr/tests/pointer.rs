@@ -851,7 +851,7 @@ struct TouchApp {
     inject_up: bool,
     /// The client thread, owned here so [`wlr::LoopHandler::should_stop`]
     /// can end the single run once the client observed what it waits for.
-    client: Option<std::thread::JoinHandle<common::client::TouchClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::TouchClientEvents>>,
 }
 
 impl wlr::OutputHandler for TouchApp {

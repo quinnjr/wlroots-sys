@@ -18,8 +18,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wlr::{Backend, Display, Runtime, SubsurfaceParentState, SurfaceId, Until};
 
 /// One `new_subsurface` observation: the announced pair plus everything read
@@ -71,7 +69,7 @@ struct App {
     parent_destroyed: bool,
     /// The client thread, owned here so [`LoopHandler::should_stop`] can end the
     /// single `Until::Stop` run once the client is done.
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl App {

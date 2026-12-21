@@ -432,6 +432,14 @@ pub trait LoopHandler {
     /// a run that ends whatever the event traffic does, use
     /// [`Until::Turns`](crate::Until::Turns), whose count is enforced by
     /// `run_all` itself.
+    ///
+    /// The same goes for a condition another thread makes true: it does not
+    /// wake the loop, so the thread must do that itself, *after* changing the
+    /// state this reads. In particular, a Wayland client thread disconnecting
+    /// is a wakeup, but it comes before
+    /// [`JoinHandle::is_finished`](std::thread::JoinHandle::is_finished) turns
+    /// true, so stopping on that alone can block forever. Set a flag and then
+    /// write to a pipe registered with [`Runtime::add_fd`](crate::Runtime::add_fd).
     fn should_stop(&mut self) -> bool {
         false
     }

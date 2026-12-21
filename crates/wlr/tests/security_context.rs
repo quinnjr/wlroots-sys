@@ -11,8 +11,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wlr::{
     Backend, Display, Error, OutputId, Runtime, SecurityContext, SurfaceId, ToplevelHandler, Until,
 };
@@ -21,7 +19,7 @@ use wlr::{
 /// and stops the run once the driving client thread ends.
 #[derive(Default)]
 struct App {
-    client: Option<JoinHandle<()>>,
+    client: Option<common::client::ClientThread<()>>,
     runtime: Option<Runtime>,
     contexts: Vec<SecurityContext>,
     /// Whether the delivered context carried a committing client.
@@ -189,7 +187,7 @@ fn a_client_commits_a_security_context() {
     // surface is `new` / `add_socket_auto` / `flush_clients` / `event_loop` /
     // `dispatch` — and the raw display pointer it would take is `pub(crate)`,
     // so a test cannot install one either. `spawn_security_context` returns
-    // only `JoinHandle<()>` and the server never exposes the sandbox
+    // only `ClientThread<()>` and the server never exposes the sandbox
     // connection's `wl_client` anywhere else, and `lookup_security_context`'s
     // contract requires a null-or-live pointer (a disconnected/dangling
     // pointer would be dereferenced by wlroots, so it cannot be passed
@@ -259,7 +257,7 @@ struct LockObservation {
 #[derive(Default)]
 struct LockApp {
     runtime: Option<Runtime>,
-    client: Option<JoinHandle<common::client::SessionLockEvents>>,
+    client: Option<common::client::ClientThread<common::client::SessionLockEvents>>,
     output: Option<OutputId>,
     output_ready: Option<bool>,
     observations: Vec<LockObservation>,
@@ -311,9 +309,9 @@ impl wlr::LoopHandler for LockApp {
     fn should_stop(&mut self) -> bool {
         // The client's closing round-trip is flushed through the server, so a
         // finished client means every lock request — and its commits — has
-        // been dispatched. Observations are required too: without them the
-        // test would pass vacuously on a run that never saw the surface.
-        self.client.as_ref().is_some_and(|h| h.is_finished()) && !self.observations.is_empty()
+        // been dispatched. The test itself asserts there were observations:
+        // waiting for them here would hang a run that never saw the surface.
+        self.client.as_ref().is_some_and(|h| h.is_finished())
     }
 }
 
@@ -409,7 +407,7 @@ fn a_locker_covers_the_headless_output() {
 #[derive(Default)]
 struct PlainApp {
     runtime: Option<Runtime>,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     saw_surface: bool,
     lock_miss: Option<bool>,
 }
@@ -432,7 +430,7 @@ impl ToplevelHandler for PlainApp {
 
 impl wlr::LoopHandler for PlainApp {
     fn should_stop(&mut self) -> bool {
-        self.client.as_ref().is_some_and(|h| h.is_finished()) && self.saw_surface
+        self.client.as_ref().is_some_and(|h| h.is_finished())
     }
 }
 
@@ -464,6 +462,7 @@ fn lock_surface_lookup_misses_on_a_live_plain_surface() {
         .join()
         .expect("client thread");
 
+    assert!(app.saw_surface, "the plain surface committed");
     assert_eq!(
         app.lock_miss,
         Some(true),

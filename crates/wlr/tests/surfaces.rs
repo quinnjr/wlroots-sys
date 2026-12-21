@@ -18,7 +18,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use wlr::{Backend, Box2D, Display, FBox, OutputId, Runtime, SurfaceId, Transform, Until};
@@ -89,7 +88,7 @@ struct App {
     /// `Until::Turns` loop would tear the announcing session down between the
     /// client's requests, and a `SurfaceId` is only good for the run that
     /// announced it.
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     runtime: Runtime,
     output: Option<OutputId>,
 }
