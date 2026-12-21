@@ -514,6 +514,21 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## 0.20.39 — window geometry, pending configures, layer margins
+
+Additive: three read-only accessors and one new type.
+
+### Added
+
+- **`Toplevel::window_geometry`** — the client's `xdg_surface` window
+  geometry, so a compositor can frame the window the client drew rather than
+  the size it was configured to (a terminal snaps to its cell grid).
+- **`Toplevel::configure_pending`** — whether a configure is scheduled, or
+  sent and not yet acked. A compositor that adopts a committed size waits for
+  this to clear, so a stale commit cannot undo a resize or a maximize.
+- **`LayerSurface::margin`** and **`LayerMargin`** — the client's
+  `set_margin` values, which had no accessor.
+
 ## 0.20.38 — popup keyboard focus, and an Xwayland map stall
 
 Additive: every new handler method is defaulted, so an existing implementor
@@ -545,6 +560,7 @@ compiles unchanged.
   each association the crate sends the window manager a no-op `ClientMessage`
   so wlroots drains the queue. `wlr` now links `xcb` when xwayland is bound.
 
+## 0.20.37 — M7 review pass: input-relay correctness
 
 A correctness pass over 0.20.35's input relays and 0.20.36's shell handles,
 from a multi-domain review loop. No trait was added and no public signature
