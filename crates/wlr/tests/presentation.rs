@@ -82,7 +82,7 @@ struct App {
     presented_refresh: Option<u32>,
     presented_seq: Option<u64>,
     presented_flags: Option<PresentFlags>,
-    client: Option<std::thread::JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl wlr::OutputHandler for App {

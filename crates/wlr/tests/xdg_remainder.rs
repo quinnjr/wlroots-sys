@@ -8,8 +8,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -74,7 +72,7 @@ struct App {
     /// sub-surface child's commits land here, proving the downcast says no
     /// on a real non-toplevel surface.
     from_surface_misses: Vec<SurfaceRole>,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl App {
@@ -314,17 +312,17 @@ fn run_client_round_trip() -> (App, common::client::ClientEvents) {
 /// returns: every app holds it in a `client` slot for `should_stop` to poll
 /// while the run is live, and hands it back once the run has stopped.
 trait HasClient {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents>;
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents>;
 }
 
 impl HasClient for App {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
         self.client.take().expect("client handle")
     }
 }
 
 impl HasClient for GateApp {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
         self.client.take().expect("client handle")
     }
 }
@@ -339,8 +337,8 @@ impl HasClient for GateApp {
 fn run_with<A>(
     version: u32,
     seat: Option<&str>,
-    spawn: impl FnOnce(&str) -> JoinHandle<common::client::ClientEvents>,
-    make_app: impl FnOnce(Runtime, JoinHandle<common::client::ClientEvents>) -> A,
+    spawn: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
+    make_app: impl FnOnce(Runtime, common::client::ClientThread<common::client::ClientEvents>) -> A,
 ) -> (A, common::client::ClientEvents)
 where
     A: wlr::Handlers + HasClient,
@@ -372,7 +370,7 @@ where
 /// so legs that need a different client (mapped buffers, state requests)
 /// share the same server-side observation.
 fn run_client_round_trip_with(
-    spawn_client: impl FnOnce(&str) -> JoinHandle<common::client::ClientEvents>,
+    spawn_client: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
 ) -> (App, common::client::ClientEvents) {
     run_with(7, None, spawn_client, |runtime, client| App {
         client: Some(client),
@@ -459,7 +457,7 @@ fn requested_true_paths_read_back_client_requests() {
 fn staged_configure_state_reads_back_after_map() {
     struct ConfigureApp {
         runtime: Runtime,
-        client: Option<JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
         staged: Vec<Option<()>>,
         mapped_state: Option<ToplevelState>,
     }
@@ -504,7 +502,7 @@ fn staged_configure_state_reads_back_after_map() {
     }
 
     impl HasClient for ConfigureApp {
-        fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+        fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
             self.client.take().expect("client handle")
         }
     }
@@ -685,7 +683,7 @@ struct GateApp {
     /// `set_toplevel_parent(live_id, Some(dangling))`: `None` for the unknown
     /// parent miss.
     parent_dangling: Option<Option<bool>>,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl GateApp {
@@ -892,7 +890,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for PopupState {
 /// bufferless toplevel commit, map the parent with a 64x64 shm buffer, then
 /// create the popup off the parent's `xdg_surface` with a 32x32 buffer and
 /// commit it. Each phase is round-tripped so the server has observed it.
-fn spawn_popup_client(socket: &str) -> JoinHandle<common::client::ClientEvents> {
+fn spawn_popup_client(socket: &str) -> common::client::ClientThread<common::client::ClientEvents> {
     use std::os::fd::AsFd as _;
     let path = common::isolated_runtime_dir().join(socket);
     let shm_path = common::isolated_runtime_dir().join(format!(
@@ -900,14 +898,14 @@ fn spawn_popup_client(socket: &str) -> JoinHandle<common::client::ClientEvents> 
         std::process::id(),
         socket
     ));
-    let stream = std::os::unix::net::UnixStream::connect(&path).expect("connect to wayland socket");
+    let stream = common::connect_socket(&path);
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set read timeout on wayland socket");
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set write timeout on wayland socket");
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<PopupState>(&conn).expect("registry queue init");

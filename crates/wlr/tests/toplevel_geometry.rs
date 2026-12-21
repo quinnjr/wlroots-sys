@@ -7,8 +7,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wlr::{Backend, Box2D, Display, Runtime, Until};
 
 #[derive(Default)]
@@ -21,7 +19,7 @@ struct Probe {
 
 struct App {
     probe: Probe,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     runtime: Runtime,
     resized: bool,
 }
