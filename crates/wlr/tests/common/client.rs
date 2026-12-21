@@ -943,6 +943,73 @@ pub fn spawn_mapped(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
     })
 }
 
+/// A toplevel that maps with a window geometry inset into its buffer, then
+/// commits once more after acking whatever the server configured meanwhile.
+///
+/// Phase 1 is [`spawn_mapped`]'s bufferless commit and acked configure.
+/// Phase 2 attaches a 64x64 buffer and declares `set_window_geometry(4, 6,
+/// 50, 40)` in the same commit, so the server reads a geometry that is not
+/// the buffer's extent. Phase 3 round-trips (so a configure the server sends
+/// in reply to phase 2 arrives and the `Dispatch<xdg_surface>` impl acks it)
+/// and commits again, so the server sees a commit after that ack.
+// Shared harness: see `spawn_mapped`.
+#[allow(dead_code)]
+pub fn spawn_window_geometry(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+    let path = crate::common::isolated_runtime_dir().join(socket);
+    let shm_path = crate::common::shm_path_for(&format!("{socket}-geometry"));
+    let stream = crate::common::connect_socket(&path);
+    std::thread::spawn(move || {
+        let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
+        let qh = queue.handle();
+
+        let compositor: wl_compositor::WlCompositor =
+            globals.bind(&qh, 1..=6, ()).expect("bind wl_compositor");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            globals.bind(&qh, 1..=6, ()).expect("bind xdg_wm_base");
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).expect("bind wl_shm");
+        state.compositor = Some(compositor.clone());
+        state.wm_base = Some(wm_base.clone());
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the initial configure is dispatched and acked");
+
+        const W: i32 = 64;
+        const H: i32 = 64;
+        const STRIDE: i32 = W * 4;
+        let size = STRIDE * H;
+        let file = crate::common::create_shm_backing(&shm_path, size as u64);
+        let pool = shm.create_pool(file.as_fd(), size, &qh, ());
+        let buffer = pool.create_buffer(0, W, H, STRIDE, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, W, H);
+        xdg_surface.set_window_geometry(4, 6, 50, 40);
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the server sees the buffered commit");
+
+        // The server's reply configure is sent from an idle source; a second
+        // round trip makes sure it has arrived and been acked before the
+        // commit that answers it.
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the server's configure arrives and is acked");
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the server sees the commit after the ack");
+
+        drop((surface, xdg_surface, toplevel, buffer, pool, shm, file));
+        let _ = std::fs::remove_file(&shm_path);
+        state.events
+    })
+}
+
 /// Like [`spawn_mapped`], but the client also binds `wl_seat`, takes a
 /// `wl_touch` object, and parks until it observes a touch down.
 ///
@@ -1276,6 +1343,8 @@ pub fn spawn_layer_surface_with_zone(
         layer_surface.set_size(64, 48);
         layer_surface.set_anchor(zwlr_layer_surface_v1::Anchor::Top);
         layer_surface.set_exclusive_zone(exclusive_zone);
+        // Four distinct values, so a reader that swaps two edges is caught.
+        layer_surface.set_margin(1, 2, 3, 4);
         layer_surface
             .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
         surface.commit();

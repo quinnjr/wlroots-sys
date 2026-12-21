@@ -121,6 +121,7 @@ struct LayerProbe {
     anchor: Option<wlr::Anchor>,
     exclusive_zone: Option<i32>,
     desired_size: Option<(u32, u32)>,
+    margin: Option<wlr::LayerMargin>,
     keyboard_interactive: Option<bool>,
     exclusive_edge_called: bool,
     exclusive_edge: Option<wlr::Edges>,
@@ -182,6 +183,7 @@ impl wlr::ToplevelHandler for LayerApp {
         self.probe.anchor = Some(surface.anchor());
         self.probe.exclusive_zone = Some(surface.exclusive_zone());
         self.probe.desired_size = Some(surface.desired_size());
+        self.probe.margin = Some(surface.margin());
         self.probe.keyboard_interactive = Some(surface.keyboard_interactive());
         self.probe.exclusive_edge_called = true;
         self.probe.exclusive_edge = surface.exclusive_edge();
@@ -307,6 +309,16 @@ fn a_real_layer_surface_answers_its_operations_and_destroys() {
         probe.desired_size,
         Some((64, 48)),
         "the committed desired size is read back"
+    );
+    assert_eq!(
+        probe.margin,
+        Some(wlr::LayerMargin {
+            top: 1,
+            right: 2,
+            bottom: 3,
+            left: 4,
+        }),
+        "the committed margins are read back, each on its own edge"
     );
     assert_eq!(
         probe.keyboard_interactive,
