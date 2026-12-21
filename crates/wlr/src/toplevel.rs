@@ -16,7 +16,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use crate::id::find_id;
-use crate::{Surface, sys};
+use crate::{Box2D, Surface, sys};
 
 /// Identifies a toplevel for as long as the consumer chooses to remember it.
 ///
@@ -177,6 +177,54 @@ impl<'h> Toplevel<'h> {
             let surface = (*base).surface;
             let current = &(*surface).current;
             (current.width, current.height)
+        }
+    }
+
+    /// The client's window geometry (`xdg_surface.set_window_geometry`): the
+    /// part of its surface that is the window proper, in surface-local
+    /// pixels, as of its latest commit. A client drawing its own shadows
+    /// sets an inset box here; one that never calls it gets wlroots' default,
+    /// the extent of the surface and its sub-surfaces. Prefer this over
+    /// [`current_size`](Toplevel::current_size) when framing the window: the
+    /// two differ exactly when there is something outside the window to
+    /// leave out.
+    ///
+    /// An empty box (zero size) before the client's first commit.
+    pub fn window_geometry(&self) -> Box2D {
+        // SAFETY: as `current_size`: the toplevel is live, so `base` is
+        // non-null, and `geometry` is an embedded `wlr_box` wlroots updates
+        // on every commit.
+        unsafe {
+            let base = (*self.raw.as_ptr()).base;
+            let g = (*base).geometry;
+            Box2D {
+                x: g.x,
+                y: g.y,
+                width: g.width,
+                height: g.height,
+            }
+        }
+    }
+
+    /// Whether a configure is still outstanding: scheduled and not yet sent,
+    /// or sent and not yet acked by the client.
+    ///
+    /// While one is, the client's commits still answer an *earlier*
+    /// configure, so their size is not yet a reply to the latest one: a
+    /// compositor that adopts a committed size as the window's own (the
+    /// client may pick a smaller size than asked, a terminal snapping to its
+    /// cell grid, say) should wait until this is `false`, or it would undo a
+    /// resize or maximize it has just asked for.
+    pub fn configure_pending(&self) -> bool {
+        // SAFETY: as `window_geometry`. `configure_list` is an embedded
+        // `wl_list` of sent, unacked configures; `configure_idle` is the idle
+        // source of a configure scheduled for the next loop iteration, null
+        // when none is.
+        unsafe {
+            let base = (*self.raw.as_ptr()).base;
+            let list = &(*base).configure_list;
+            let unacked = !std::ptr::eq(list.next, list);
+            unacked || !(*base).configure_idle.is_null()
         }
     }
 

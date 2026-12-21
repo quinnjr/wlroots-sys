@@ -150,7 +150,7 @@ pub use handler::{
 };
 pub use id::{OutputId, SourceId};
 pub use interest::{Interest, Readiness};
-pub use layer::{Anchor, Layer, LayerSurface, LayerSurfaceId};
+pub use layer::{Anchor, Layer, LayerMargin, LayerSurface, LayerSurfaceId};
 pub use log::{LogLevel, init_logging, log_verbosity};
 pub use output::{
     AdaptiveSyncStatus, CommittedFields, LayerState, Mode, ModeType, Output, OutputCursor,

@@ -221,6 +221,27 @@ impl Layer {
     }
 }
 
+/// A layer surface's margins (`zwlr_layer_surface_v1.set_margin`): the
+/// distance, in surface-local pixels, to keep from each anchored edge of the
+/// output (or of the area left by other surfaces' exclusive zones). A margin
+/// on an edge the surface is not anchored to has no effect, per the
+/// protocol; this reports all four as sent.
+///
+/// Values are the client's own, unvalidated: wlr-layer-shell bounds them by
+/// nothing but `i32`, and they may be negative. Clamp before feeding them
+/// into placement arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LayerMargin {
+    /// Distance from the top edge.
+    pub top: i32,
+    /// Distance from the right edge.
+    pub right: i32,
+    /// Distance from the bottom edge.
+    pub bottom: i32,
+    /// Distance from the left edge.
+    pub left: i32,
+}
+
 /// Which edge(s) of the output a layer surface is anchored to.
 ///
 /// Same shape as [`crate::Edges`], and for the same reason: wlr-layer-shell's
@@ -408,6 +429,21 @@ impl<'h> LayerSurface<'h> {
     pub fn exclusive_zone(&self) -> i32 {
         // SAFETY: as `output_id`.
         unsafe { (*self.raw.as_ptr()).pending.exclusive_zone }
+    }
+
+    /// The client's margins, [`LayerMargin`]. Read from `pending`, for the
+    /// same reason [`layer`](LayerSurface::layer) is.
+    pub fn margin(&self) -> LayerMargin {
+        // SAFETY: as `output_id`.
+        unsafe {
+            let m = &(*self.raw.as_ptr()).pending.margin;
+            LayerMargin {
+                top: m.top,
+                right: m.right,
+                bottom: m.bottom,
+                left: m.left,
+            }
+        }
     }
 
     /// The client's requested size, in surface-local pixels. Either
