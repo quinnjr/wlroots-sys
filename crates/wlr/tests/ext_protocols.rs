@@ -14,8 +14,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -42,7 +40,7 @@ fn foreign_state(title: Option<&str>, app_id: Option<&str>) -> ExtForeignTopleve
 /// observation-only foreign-toplevel-list leg.
 #[derive(Default)]
 struct Idle {
-    client: Option<JoinHandle<common::client::ExtForeignToplevelEvents>>,
+    client: Option<common::client::ClientThread<common::client::ExtForeignToplevelEvents>>,
 }
 
 impl wlr::OutputHandler for Idle {}
@@ -59,7 +57,7 @@ impl wlr::LoopHandler for Idle {
 /// The handler the workspace commit leg records into.
 #[derive(Default)]
 struct WorkspaceApp {
-    client: Option<JoinHandle<common::client::ExtWorkspaceEvents>>,
+    client: Option<common::client::ClientThread<common::client::ExtWorkspaceEvents>>,
     requests: Vec<WorkspaceRequest>,
 }
 
@@ -908,16 +906,16 @@ fn spawn_staged_request(
     staged: std::sync::mpsc::Sender<()>,
     destroyed: std::sync::mpsc::Receiver<()>,
     request: StagedRequest,
-) -> JoinHandle<()> {
+) -> common::client::ClientThread<()> {
     let path = common::isolated_runtime_dir().join(socket);
-    let stream = std::os::unix::net::UnixStream::connect(&path).expect("connect to wayland socket");
+    let stream = common::connect_socket(&path);
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set read timeout on wayland socket");
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set write timeout on wayland socket");
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<StagedState>(&conn).expect("registry queue init");
@@ -983,7 +981,7 @@ fn spawn_staged_request(
 /// [`WorkspaceApp`], and destroys one held handle once the client has staged
 /// its request but before the commit arrives.
 struct StagedApp {
-    client: Option<JoinHandle<()>>,
+    client: Option<common::client::ClientThread<()>>,
     requests: Vec<WorkspaceRequest>,
     /// How many `workspace_commit` deliveries fired. The staged tests assert
     /// on the delivered batch, so a run where the drain never fired must fail
@@ -1305,7 +1303,7 @@ fn staged_remove_with_destroyed_workspace_arrives_stale() {
 /// The handler the empty-commit leg records into: one entry per commit, so an
 /// empty commit is visible instead of vanishing into a flat request list.
 struct CommitCountingApp {
-    client: Option<JoinHandle<common::client::ExtWorkspaceEvents>>,
+    client: Option<common::client::ClientThread<common::client::ExtWorkspaceEvents>>,
     commits: Vec<Vec<WorkspaceRequest>>,
 }
 

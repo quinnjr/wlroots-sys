@@ -1,5 +1,10 @@
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
 use wlr::{Backend, Display, Runtime, Until};
 
 #[derive(Default)]
@@ -58,4 +63,80 @@ fn a_real_client_creates_a_toplevel_the_server_observes() {
         events.acked_configures >= 1,
         "the client should have acked the configure it received"
     );
+}
+
+/// Stops once its client is finished, as every client-driven test does, or
+/// once the rescue thread gives up waiting for that.
+struct UntilFinished {
+    client: common::client::ClientThread<()>,
+    rescued: Arc<AtomicBool>,
+}
+
+impl wlr::OutputHandler for UntilFinished {}
+impl wlr::ToplevelHandler for UntilFinished {}
+impl wlr::SeatHandler for UntilFinished {}
+impl wlr::FdHandler for UntilFinished {}
+impl wlr::LoopHandler for UntilFinished {
+    fn should_stop(&mut self) -> bool {
+        self.client.is_finished() || self.rescued.load(Ordering::SeqCst)
+    }
+}
+
+/// Run a client that disconnects well before its thread ends, and return how
+/// the thread ended. The disconnect wakes the server while the client is
+/// unfinished, so only a wakeup from [`common::client::ClientThread`] can end
+/// the run. Without one the rescue thread ends it, and the test fails rather
+/// than hanging.
+fn run_a_client_that_outlives_its_connection(panics: bool) -> std::thread::Result<()> {
+    let _serial = common::headless_guard();
+    common::headless_env();
+    let runtime_dir = common::isolated_runtime_dir();
+    let display = Display::new().expect("display");
+    let backend = Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = Runtime::new().expect("runtime");
+    let path = runtime_dir.join(display.add_socket_auto().expect("socket"));
+
+    let stream = common::connect_socket(&path);
+    let client = common::client::ClientThread::spawn(&path, move || {
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!panics, "the client fails, as the test asked");
+    });
+
+    let rescued = Arc::new(AtomicBool::new(false));
+    let (ended, run_ended) = std::sync::mpsc::channel::<()>();
+    let rescue = std::thread::spawn({
+        let rescued = Arc::clone(&rescued);
+        move || {
+            if run_ended.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout) {
+                rescued.store(true, Ordering::SeqCst);
+                drop(common::connect_socket(&path));
+            }
+        }
+    });
+
+    let mut app = UntilFinished {
+        client,
+        rescued: Arc::clone(&rescued),
+    };
+    backend
+        .run_all(&display, &mut app, &runtime, Until::Stop)
+        .expect("run_all");
+    drop(ended);
+    rescue.join().expect("rescue thread");
+    assert!(
+        !rescued.load(Ordering::SeqCst),
+        "nothing woke the server after the client finished"
+    );
+    app.client.join()
+}
+
+#[test]
+fn a_client_finishing_after_it_disconnects_still_ends_the_run() {
+    run_a_client_that_outlives_its_connection(false).expect("client thread");
+}
+
+#[test]
+fn a_client_panicking_after_it_disconnects_still_ends_the_run() {
+    run_a_client_that_outlives_its_connection(true).expect_err("the client panicked");
 }

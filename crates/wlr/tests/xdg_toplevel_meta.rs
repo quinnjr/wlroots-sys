@@ -9,8 +9,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use common::client::IconForm;
 use wlr::{Backend, Display, Error, Runtime, Toplevel, ToplevelIcon, Until};
 
@@ -69,7 +67,7 @@ fn icon_and_tag_managers_create_once() {
 /// them; the buffer and clone probes stay scalar because only `Some`
 /// deliveries carry an icon to inspect.
 struct App {
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     /// Whether the first delivered icon carried a pixel buffer.
     icon_has_buffer: Option<bool>,
     /// Whether a clone of the delivered icon was independent (the refcount
@@ -312,7 +310,7 @@ type IconFormObserved = (Option<Option<String>>, Option<Option<(i32, i32)>>);
 /// Records the single icon each form driver assigns: its stock name and its
 /// first buffer's size, if any.
 struct IconFormApp {
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     icon_name: Option<Option<String>>,
     icon_size: Option<Option<(i32, i32)>>,
 }

@@ -8,8 +8,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wlr::{
     Backend, Display, ForeignToplevelHandle, ForeignToplevelId, ForeignToplevelState, SurfaceId,
     Until,
@@ -27,7 +25,7 @@ struct Requests {
 }
 
 struct App {
-    client: Option<JoinHandle<common::client::ForeignToplevelEvents>>,
+    client: Option<common::client::ClientThread<common::client::ForeignToplevelEvents>>,
     handle: Option<ForeignToplevelHandle>,
     requests: Requests,
 }
@@ -377,7 +375,7 @@ fn set_rectangle_with_a_tracked_surface_resolves_to_some() {
     handle.set_title("Wlr Test Window").expect("title");
 
     struct App {
-        client: Option<JoinHandle<common::client::ForeignToplevelEvents>>,
+        client: Option<common::client::ClientThread<common::client::ForeignToplevelEvents>>,
         handle: Option<ForeignToplevelHandle>,
         rectangles: Vec<(Option<SurfaceId>, i32, i32, i32, i32)>,
         children: Vec<SurfaceId>,
