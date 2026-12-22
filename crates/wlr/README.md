@@ -24,7 +24,7 @@ follows on the same branches, not because they are on crates.io yet.
 The API is held identical across all four, so once they ship, moving between
 them is a version change rather than a code change.
 
-## Compatibility policy, and its one recorded exception
+## Compatibility policy, and its two recorded exceptions
 
 Releases within a `wlr` minor line are **additive only**: no published item
 changes name, signature, or trait bounds, and no published item changes what
@@ -68,6 +68,27 @@ picks up the `raise_toplevel` and un-lowered-rect stacking change described
 above on a plain `cargo update`, with no version bump of their own to
 review against. The disclosure here is what makes that acceptable, not a
 guarantee that nothing observable moved.
+
+**`0.20.40` is the second knowing exception**, again to what is observed and
+not to any signature. A session lock could leave the desktop on screen and
+tell its locker it was locked before that was true, and a run could sleep
+with work left to do. Fixing that changed:
+
+- **When `locked` is sent.** The locker hears it once every output that is on
+  has presented a frame of the locked session, painted by `commit_output` or
+  `commit_scene_output`. A compositor that paints an output another way keeps
+  its locker waiting while that output is on.
+- **What is painted while locked.** Only the lock screen, each surface on its
+  own output, whatever the compositor adds or raises meanwhile.
+- **When `should_stop` is asked.** It can be asked without a new event, so one
+  that always returns `true` no longer waits for an event first. Have the
+  handler set a flag and return that. One that causes an event each time it is
+  asked now keeps the CPU busy.
+- **Calls that used to abort the process** are refused instead, as listed in
+  that release's section.
+
+The caveat above holds here too: `^0.20` picks this up on a plain
+`cargo update`.
 
 No further compatibility exception is sanctioned in the `0.20` line.
 
@@ -520,6 +541,64 @@ buffered-but-unmapped surface at `associate`, and adds a per-surface
 pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
+
+## 0.20.40 — no aborts from safe calls, and a session lock that hides the desktop
+
+### Changed behaviour
+
+- `should_stop` can be asked without a new event. The first turn of a run no longer waits, and neither does a turn that follows a handler call, because the handler may have changed the answer. A `should_stop` that always returns `true` used to return after one event; it now returns at once. To run until something happens, have the handler for it set a flag and return that flag.
+- A `should_stop` that causes an event on every turn now keeps the CPU busy, where 0.20.39 slept. An example is calling `schedule_frame` in it each time while `frame` commits nothing to that output, or fails to. Call it only when there is something new to draw.
+
+### New
+
+- `SeatHandler::session_lock_requested` lets the compositor say who may lock the session. **Override it.** Whoever locks can also unlock, so without it any client can take the place of a locker that died and unlock without a password. It is given the client's credentials and security context. The default accepts everyone, as before.
+- `Runtime::session_lock_is_presented` and `SeatHandler::session_lock_presented` tell when the session is locked and every output that is on shows it. Wait for that before suspending. It is true with no output on, and can turn false when an output is plugged in, enabled or given another frame.
+- `XwaylandSurface::requested` returns the maximized, minimized and fullscreen state an X11 window asks for, including before it is mapped. That state used to be lost if the client created and mapped the window in one go.
+
+### Session lock
+
+- Only the lock screen is painted while the session is locked. An output that was plugged in, turned on, resized, rescaled or moved during a lock could show the desktop, as could a root rect added or raised meanwhile. If the desktop can't be hidden, `commit_output` and `commit_scene_output` return an error and paint nothing.
+- `locked` is sent once every output that is on has presented a frame of the locked session, so a locker can safely suspend the system on it. It used to be sent before such a frame was painted, and never while an output was off.
+- `locked` no longer waits for the lock surfaces: a blank screen is enough.
+- Only frames painted by `commit_output` or `commit_scene_output` count. A compositor that renders an output in another way, or not at all, keeps the locker waiting while that output is on. While the session is locked, `OutputHandler::frame` is called about every 100 ms until there is such a frame.
+- `session_lock_changed` and `is_session_locked` report the lock as soon as it is accepted, before it is on screen. Do not suspend on them.
+- Each lock surface is shown on its own output, at that output's logical size, and follows it when it is moved, resized, rescaled or rotated. All of them used to be painted at the corner of the layout, at the size in pixels.
+- The keyboard goes to the lock surface the user presses on. If the one that has it is destroyed or its output goes away, another one gets it, or the next one that appears. It used to go nowhere and not come back. Where outputs overlap, the topmost one has it.
+- A lock lasts as long as its locker lives, across runs. A session lock that outlived its run could never be unlocked: the unlock was not heard, and no other locker was let in, even after the first one had gone. If the locker dies, the session stays locked and another locker can take over, if the compositor lets it.
+- An unlock between two runs is honoured, and the next run reports it. A lock requested between two runs is taken as the next one begins, but only if the handler accepts it and its client is still there. Until then the session is not locked. Both used to be ignored.
+- Call `create_session_lock_manager` before the run that is to serve it. A lock requested through a manager created during a run waits for the next run.
+- While locked, `set_node_enabled` on a desktop node takes effect at the unlock, and `node_enabled` returns what was asked for. The scene root can't be disabled meanwhile, and a lock enables it.
+
+### Calls that aborted the process and are now refused
+
+- The toplevel state setters, before the client's first commit and after an unmap, return `None` and stage nothing. Set the state in `initial_commit`.
+- Negative rect sizes, negative modes, protocol versions newer than wlroots implements, and a 65th output in the scene.
+- `set_subsurface_tree_clip` on a node with no client surface; `Output::set_name` once the output has its global; `Output::lock_attach_render(false)` without a lock; `set_output_position` before `init_output`.
+- `OutputCursor::set_buffer` without a renderer or with a mapped buffer; a render format on an output without an allocator; committing a scene to an output without a renderer or size, or through a swapchain of another size.
+- A colour transform on an output with an image description.
+- `restack_xwayland_surface` on an override-redirect window does nothing. With such a window as the sibling it stacks to the top or bottom; that could drop a window from the client list or send the X server a bad sibling id.
+- A transient seat for a client that a global filter hides the seat from is denied.
+
+### Other crashes
+
+- `Popup::position` and `Runtime::popup_position` aborted for layer-shell popups. They work now.
+- Moving the cursor of a seat made before the graphics, and looking up a resource of another interface, no longer abort.
+- A client could crash the compositor with a touch drag that has no data source, by letting go of it over another client's window.
+
+### Memory safety
+
+- A transient-seat request destroyed after its run could be answered through freed memory. The seat it was answered with was destroyed along with the client's object.
+- An activation token dropped by the handler told of its redemption was destroyed twice.
+- Pointer constraints, drag icons, text inputs, input methods and keyboards are no longer used after the run that watched them. A popup could be taken for one that had a grab in an earlier run.
+- A refused drag without a data source is freed. It used to leak.
+
+### Other
+
+- A run no longer waits with something left to tell the handler or a client. Events caused inside `should_stop` are delivered even if it ends the run, and reach clients at once. They used to wait until something else woke the loop.
+- An input method that outlives its run is released, deactivated and told it is `unavailable`.
+
+No public signatures changed. See the compatibility policy above for what
+behaves differently.
 
 ## 0.20.39 — window geometry, pending configures, layer margins
 
