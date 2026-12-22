@@ -423,6 +423,11 @@ pub trait LoopHandler {
     /// Called once per dispatch turn, after that turn's events have been
     /// delivered. Return `true` to end the run.
     ///
+    /// Asked again at once, without a wait, if a handler was called since it was
+    /// last asked, as by an event that something done in here caused: the answer
+    /// may be another one now. So do not cause an event each time, or the loop
+    /// never sleeps.
+    ///
     /// Consulted under both [`Until::Turns`](crate::Until::Turns) and
     /// [`Until::Stop`](crate::Until::Stop) — but *between* turns, never
     /// during one. Under [`Until::Stop`](crate::Until::Stop) a turn only

@@ -17052,6 +17052,88 @@ mod tests {
         assert!(!grabbed);
     }
 
+    /// A client that is found dead only as the last of a run is sent takes the
+    /// grab on the seat with it, and the handler is still told.
+    #[test]
+    fn a_grab_that_ends_as_the_run_does_is_told() {
+        let _serialised = crate::id::id_test_lock();
+        struct App {
+            /// Closed when asked whether to stop.
+            client: Option<WireClient>,
+            stop: Box<dyn Fn()>,
+            told: bool,
+        }
+        impl crate::OutputHandler for App {}
+        impl crate::ToplevelHandler for App {}
+        impl crate::SeatHandler for App {
+            fn grab_ended(&mut self) {
+                self.told = true;
+            }
+        }
+        impl crate::FdHandler for App {}
+        impl crate::LoopHandler for App {
+            fn should_stop(&mut self) -> bool {
+                let last = self.client.take().is_some();
+                if last {
+                    (self.stop)();
+                }
+                last
+            }
+        }
+
+        let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
+        let display = std::rc::Rc::new(crate::Display::new().expect("display"));
+        let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
+        let rt = Runtime::new().expect("runtime");
+        rt.init_graphics(&display, &backend).expect("graphics");
+        rt.create_seat(&display, "seat0").expect("seat");
+        rt.create_session_lock_manager(&display).expect("manager");
+        let (shell, on) = (rt.clone(), std::rc::Rc::downgrade(&display));
+        let mut app = App {
+            client: None,
+            // Every client is told of a new global.
+            stop: Box::new(move || {
+                let display = on.upgrade().expect("live");
+                shell.create_xdg_shell(&display, 3).expect("shell");
+            }),
+            told: false,
+        };
+        let run = |app: &mut App| {
+            backend
+                .run_all(&display, app, &rt, crate::Until::Turns(5))
+                .expect("run_all");
+        };
+
+        const REGISTRY: u32 = 2;
+        const MANAGER: u32 = 3;
+        let client = WireClient::connect(&display);
+        client.send(&[wire(1, 1, &[REGISTRY])]);
+        run(&mut app);
+        let manager = "ext_session_lock_manager_v1";
+        client.send(&[
+            WireClient::bind(&client.receive(), REGISTRY, manager, MANAGER),
+            wire(MANAGER, 1, &[4]),
+        ]);
+        run(&mut app);
+        assert!(rt.session_lock_ptr().is_some());
+
+        let seat = rt.seat_ptr().expect("seat").as_ptr();
+        // SAFETY: the seat is live, and the grab a copy of the default one, as
+        // in the test above. It outlives its time on the seat.
+        let mut grab = unsafe { std::ptr::read((*seat).keyboard_state.default_grab) };
+        // SAFETY: as above.
+        let interface = unsafe { std::ptr::read(grab.interface) };
+        grab.interface = &raw const interface;
+        // SAFETY: as above.
+        unsafe { (*seat).keyboard_state.grab = &raw mut grab };
+        app.client = Some(client);
+        run(&mut app);
+        assert!(rt.session_lock_ptr().is_none(), "the client is gone");
+        assert!(!rt.seat_has_explicit_grab());
+        assert!(app.told);
+    }
+
     /// An input method that outlives its run lets go of its keys, is
     /// deactivated and told that it is over, and a run later there is place for
     /// another. Its popups' nodes go too. wlroots asserts that none of the

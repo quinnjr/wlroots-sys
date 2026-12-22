@@ -179,6 +179,8 @@ struct Server<'d> {
     app: App,
 }
 
+type Once = Box<dyn FnOnce(&Runtime)>;
+
 #[derive(Default)]
 struct App {
     requests: Vec<TransientSeatId>,
@@ -186,6 +188,17 @@ struct App {
     answers: Vec<TransientSeatAnswer>,
     token: Option<ActivationTokenHandle>,
     redeemed: usize,
+    /// Do this when asked whether to stop, once.
+    when_asked: Option<Once>,
+    /// Stop once this is so.
+    until: Option<fn(&App) -> bool>,
+    /// Whether an fd that is ready means that it took too long, and it did.
+    alarm: bool,
+    late: bool,
+    /// How often the handler was told of a frame.
+    frames: usize,
+    /// How often it was asked whether to stop.
+    asked: usize,
     /// Answer the requests when asked whether to stop, not as they come.
     answer_late: bool,
     /// Has the outputs shown.
@@ -261,6 +274,7 @@ impl wlr::OutputHandler for App {
     }
 
     fn frame(&mut self, output: &wlr::Output<'_>) {
+        self.frames += 1;
         if self.skip_frames > 0 {
             self.skip_frames -= 1;
         } else {
@@ -304,6 +318,7 @@ impl wlr::SeatHandler for App {
 }
 impl wlr::FdHandler for App {
     fn fd_ready(&mut self, _: wlr::SourceId, _: BorrowedFd<'_>, _: wlr::Readiness) {
+        self.late |= self.alarm;
         if std::mem::take(&mut self.hotplug) {
             plug_in(
                 self.screen
@@ -326,6 +341,13 @@ impl wlr::LoopHandler for App {
                     .expect("a runtime")
                     .rt_debug_known_outputs()[0],
             );
+            return true;
+        }
+        self.asked += 1;
+        if let Some(act) = self.when_asked.take() {
+            act(self.screen.as_ref().expect("a runtime"));
+        }
+        if self.until.is_some_and(|until| self.late || until(self)) {
             return true;
         }
         if self.answer_late {
@@ -739,6 +761,81 @@ fn a_transient_seat_request_destroyed_between_runs_cannot_be_answered() {
             driven.client.join().expect("client");
         });
     }
+}
+
+impl Server<'_> {
+    /// Run until `until`, with nothing to wake the loop but what the run does,
+    /// for up to a second. Returns whether it was so before that.
+    fn run_undisturbed(&mut self, until: fn(&App) -> bool) -> bool {
+        let (cue, mut end) = UnixStream::pair().expect("socket pair");
+        let source = self.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
+        let alarm = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // The run may be over.
+            let _ = end.write_all(&[0]);
+        });
+        self.app.until = Some(until);
+        self.app.alarm = true;
+        self.backend
+            .run_all(self.display, &mut self.app, self.runtime, Until::Stop)
+            .expect("run_all");
+        self.app.until = None;
+        self.app.alarm = false;
+        self.runtime.remove_fd(source).expect("still there");
+        self.between_runs();
+        alarm.join().expect("alarm");
+        !std::mem::take(&mut self.app.late)
+    }
+}
+
+/// What a run has yet to tell the handler is told before the loop waits, and
+/// what the handler makes of it is asked for.
+#[test]
+fn a_run_does_not_wait_with_something_left_to_tell() {
+    with_server(|mut server| {
+        server.run();
+        without_a_frame(&mut server);
+
+        // It sleeps if there is nothing: once it was asked as the run began,
+        // and then the alarm is what wakes it.
+        let before = server.app.asked;
+        assert!(!server.run_undisturbed(|_| false));
+        let asked = server.app.asked - before;
+        assert!((2..=4).contains(&asked), "{asked}");
+
+        // An output that has yet to show the lock goes, and with it its timer.
+        let driven = server.spawn(lock_and_wait);
+        server.until_next_step(&driven, Server::run);
+        without_a_frame(&mut server);
+        assert_eq!(server.app.presented, []);
+        server.app.when_asked = Some(Box::new(|runtime| {
+            for output in runtime.rt_debug_known_outputs() {
+                // SAFETY: a live output, and not used after this.
+                unsafe { wlr_sys::wlr_output_destroy(output) };
+            }
+        }));
+        assert!(server.run_undisturbed(|app| app.presented == [true]));
+        server.until_next_step(&driven, Server::between_runs);
+        assert!(driven.client.join().expect("client").locked);
+        assert!(server.run_undisturbed(|app| app.presented == [true, false]));
+    });
+}
+
+/// wlroots tells of a frame that was asked for from an idle callback, which
+/// libwayland calls just before it waits.
+#[test]
+fn a_run_does_not_wait_after_an_idle_callback() {
+    with_server(|mut server| {
+        server.app.skip_frames = usize::MAX;
+        assert!(server.run_undisturbed(|app| {
+            if app.frames == 1 {
+                let runtime = app.screen.as_ref().expect("a runtime");
+                // SAFETY: a live output.
+                unsafe { wlr_sys::wlr_output_schedule_frame(runtime.rt_debug_known_outputs()[0]) };
+            }
+            app.frames > 1
+        }));
+    });
 }
 
 /// Where outputs come to overlap during a lock, the topmost lock surface gets

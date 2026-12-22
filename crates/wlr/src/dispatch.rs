@@ -875,6 +875,8 @@ pub(crate) struct Dispatcher<S> {
     state: *mut S,
     in_dispatch: Cell<bool>,
     deferred: RefCell<VecDeque<Event>>,
+    /// How many events the state was given, wrapping around.
+    delivered: Cell<usize>,
 }
 
 impl<S> Dispatcher<S> {
@@ -883,7 +885,17 @@ impl<S> Dispatcher<S> {
             state,
             in_dispatch: Cell::new(false),
             deferred: RefCell::new(VecDeque::new()),
+            delivered: Cell::new(0),
         }
+    }
+
+    /// A number that is another one once the state was given an event since.
+    pub(crate) fn delivered(&self) -> usize {
+        self.delivered.get()
+    }
+
+    fn count_delivery(&self) {
+        self.delivered.set(self.delivered.get().wrapping_add(1));
     }
 
     /// Run `f` as a handler frame: events it causes are deferred rather than
@@ -952,6 +964,7 @@ impl<S> Dispatcher<S> {
         // Sets both flags and clears them on every exit path, unwind included.
         let _handler = HandlerGuard::enter(&self.in_dispatch);
 
+        self.count_delivery();
         // SAFETY: the flag above guarantees no other `&mut S` is live for the
         // duration of this call (any reentrant `emit` sees the flag set and
         // queues instead of calling `deliver`), and the caller guarantees the
@@ -989,12 +1002,13 @@ impl<S> Dispatcher<S> {
         // statement, so a handler may queue more while we deliver.
         loop {
             let next = self.deferred.borrow_mut().pop_front();
-            match next {
-                // SAFETY: as above — still inside the guarded region, so no
-                // other `&mut S` can be live.
-                Some(ev) => unsafe { deliver(ctx, &mut *self.state, ev) },
-                None => break,
-            }
+            let Some(ev) = next else {
+                break;
+            };
+            self.count_delivery();
+            // SAFETY: as above — still inside the guarded region, so no other
+            // `&mut S` can be live.
+            unsafe { deliver(ctx, &mut *self.state, ev) };
         }
     }
 }

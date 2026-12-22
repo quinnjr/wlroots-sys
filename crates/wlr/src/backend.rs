@@ -2308,15 +2308,23 @@ impl<'d> Backend<'d> {
         // point would emit them into an empty signal; see `ensure_started`.
         self.ensure_started()?;
 
-        let (timeout, mut remaining) = match until {
-            Until::Turns(n) => (0, Some(n)),
-            Until::Stop => (-1, None),
+        let mut remaining = match until {
+            Until::Turns(n) => Some(n),
+            Until::Stop => None,
         };
+        // The loop may only block with nothing left undone, as that would wait for
+        // whatever happens to wake it: libwayland's idle callbacks have run,
+        // every event was delivered, everything was sent to the clients, and
+        // `should_stop` was asked after the last handler. `settle` leaves the
+        // first three so, and `idle` says whether the last is so too. It is not
+        // yet: setting this run up may have called handlers.
+        let mut idle = false;
 
         loop {
             if let Some(0) = remaining {
                 return Ok(());
             }
+            let timeout = if idle && remaining.is_none() { -1 } else { 0 };
             // Called directly via `wl_event_loop_dispatch`, rather than
             // through `EventLoop::dispatch`, so a signal landing mid-poll
             // (`EINTR`) can be retried with the same timeout instead of
@@ -2361,31 +2369,7 @@ impl<'d> Backend<'d> {
                 // EINTR: a signal landed mid-poll; retry with the same
                 // timeout.
             }
-            deliver_lock_presented(&session);
-            // Again as long as a grab ended: its handler may have left something
-            // to do, and flushing can end one too, by ending a client.
-            loop {
-                runtime.end_finished_popup_grab();
-                // Every callback this turn's dispatch could have invoked —
-                // including any `FdHandler::fd_ready` that called
-                // `Runtime::remove_fd` on itself or another source — has
-                // returned by now, so no `BorrowedFd` handed out during this
-                // turn can still be alive. This is the one point per turn
-                // `Runtime::remove_fd`'s deferred-close doc promises a close
-                // will actually happen by.
-                runtime.drain_pending_closes();
-                // Same point, same reason: a foreign-toplevel handle dropped from
-                // inside a handler deferred its wlroots destroy until the request
-                // signal emitting it had finished. See
-                // `RuntimeInner::pending_foreign_toplevel_destroys`.
-                runtime.drain_pending_foreign_toplevel_destroys();
-                if let Some(display) = display {
-                    display.flush_clients();
-                }
-                if !deliver_grab_end(&session) {
-                    break;
-                }
-            }
+            settle(&session, display);
             // Checked every turn rather than only on entry: a backend that dies
             // mid-loop leaves nothing useful to dispatch, and reporting it is
             // the difference between a consumer learning about an unplugged GPU
@@ -2413,6 +2397,7 @@ impl<'d> Backend<'d> {
             // it is running with, and a nested handler free to destroy a node
             // while wlroots is mid-commit. Marking the frame makes those
             // events defer, exactly as they do for every other handler.
+            let delivered = session.dispatcher.delivered();
             let stop = session.dispatcher.in_handler_frame(|| unsafe {
                 (hooks.should_stop)(session.dispatcher.state_ptr())
             });
@@ -2423,14 +2408,12 @@ impl<'d> Backend<'d> {
                 let deliver = session.deliver;
                 session.dispatcher.deliver_deferred(&session, deliver);
             }
-            // Or before the wait for the next turn: a client that waits for one
-            // of these events would send nothing that ends it.
-            if let Some(display) = display {
-                display.flush_clients();
-            }
+            settle(&session, display);
             if stop {
                 return Ok(());
             }
+            // A handler may have changed the answer.
+            idle = session.dispatcher.delivered() == delivered;
             if let Some(n) = remaining.as_mut() {
                 *n -= 1;
             }
@@ -5236,28 +5219,65 @@ unsafe extern "C" fn on_pointer_grab_end<S: Handlers>(
     }
 }
 
+/// Do what was put off until no wlroots call is on the stack, and send the
+/// clients what there is for them, until nothing is left of either.
+///
+/// That can call handlers and lose clients, which makes for more: a handler may
+/// leave something to do, and a client goes with its grabs and surfaces. So this
+/// goes on until a round has neither.
+fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
+    let runtime = session.runtime;
+    loop {
+        let delivered = session.dispatcher.delivered();
+        runtime.end_finished_popup_grab();
+        // Every callback that this turn's dispatch could have invoked,
+        // including any `FdHandler::fd_ready` that called `Runtime::remove_fd`
+        // on itself or another source, has returned by now, so no `BorrowedFd`
+        // handed out during this turn can still be alive. This is the point
+        // `Runtime::remove_fd`'s deferred-close doc promises a close will
+        // actually happen by.
+        runtime.drain_pending_closes();
+        // Same point, same reason: a foreign-toplevel handle dropped from
+        // inside a handler deferred its wlroots destroy until the request
+        // signal emitting it had finished. See
+        // `RuntimeInner::pending_foreign_toplevel_destroys`.
+        runtime.drain_pending_foreign_toplevel_destroys();
+        deliver_grab_end(session);
+        // libwayland does this itself just before it waits, with no regard to
+        // what comes of it. wlroots asks for frames this way, and reports some
+        // as presented. All of the above can add to it.
+        if let Some(display) = display {
+            display.event_loop().dispatch_idle();
+        }
+        deliver_lock_presented(session);
+        // Last, so that all of the above is sent.
+        let lost = display.is_some_and(Display::flush_and_count_losses);
+        if !lost && session.dispatcher.delivered() == delivered {
+            return;
+        }
+    }
+}
+
 /// Tell the handler that a grab ended in this turn of the loop, if one did and
-/// there is no other now. Returns whether it was told.
+/// there is no other now.
 ///
 /// Not from the signals: wlroots goes on with the grab and its popups after
 /// those, and a handler that closes the last popup frees the grab.
-fn deliver_grab_end<S>(session: &Session<'_, S>) -> bool {
+fn deliver_grab_end<S>(session: &Session<'_, S>) {
     let runtime = session.runtime;
     if !runtime.inner.grab_end_due.take() || runtime.seat_has_explicit_grab() {
-        return false;
+        return;
     }
     let deliver = session.deliver;
     // SAFETY: `session` outlives the call, and no handler is running.
     unsafe { session.dispatcher.emit(session, Event::GrabEnded, deliver) };
-    true
 }
 
 /// Tell the handler whether the session lock is on every screen, if that is news
 /// to it.
 ///
 /// Not as it changes: the runtime's own watches hear of that, which know of no
-/// run. Whatever changes it wakes the loop, so the run need not look again
-/// before it waits: an output that is on and has yet to present has a timer.
+/// run.
 fn deliver_lock_presented<S>(session: &Session<'_, S>) {
     let runtime = session.runtime;
     let presented = runtime.session_lock_is_presented();
