@@ -16,6 +16,7 @@
 //! [`Connection::from_socket`], keeping `setenv`/`getenv` out of the spawned
 //! thread entirely.
 
+use std::cell::Cell;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -67,9 +68,17 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 /// second, idle connection to the server and closes it only after
 /// [`is_finished`](Self::is_finished) has become true, so a turn always
 /// follows. Every client a test waits on must be spawned through it.
+///
+/// Nor is that turn proof that the server has *seen* the disconnect. The
+/// client can disconnect and finish while a turn is already dispatching
+/// something else, and `should_stop`, which runs at the end of it, would then
+/// end the run with the client's surfaces still alive. So
+/// [`is_finished`](Self::is_finished) holds back for one more turn.
 pub struct ClientThread<T> {
     handle: std::thread::JoinHandle<T>,
     finished: Arc<AtomicBool>,
+    path: std::path::PathBuf,
+    turn_after_finish: Cell<bool>,
 }
 
 /// Marks the client finished, then wakes the server, in that order. Being a
@@ -101,11 +110,34 @@ impl<T: Send + 'static> ClientThread<T> {
             let _guard = guard;
             body()
         });
-        Self { handle, finished }
+        Self {
+            handle,
+            finished,
+            path: path.to_owned(),
+            turn_after_finish: Cell::new(false),
+        }
     }
 
-    /// Whether the client is done, by returning or by panicking.
+    /// Whether the client is done, by returning or by panicking, and the
+    /// server has had a turn to dispatch its disconnect. Ask once a turn.
+    ///
+    /// The disconnect comes before the thread is marked finished, so it is
+    /// pending by the time that is first seen here, and the next turn
+    /// dispatches it. A connection made and dropped here makes sure there is a
+    /// next turn, for when this one already dispatched the disconnect.
     pub fn is_finished(&self) -> bool {
+        if !self.has_ended() {
+            return false;
+        }
+        if self.turn_after_finish.replace(true) {
+            return true;
+        }
+        drop(crate::common::connect_socket(&self.path));
+        false
+    }
+
+    /// Whether the client is done, whatever the server has seen of it.
+    pub fn has_ended(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
 
@@ -894,6 +926,36 @@ pub fn spawn(
             .expect("roundtrip so the server's configure is dispatched");
 
         state.events
+    })
+}
+
+/// Create a toplevel, and disconnect as soon as `seen` says the server is
+/// handling it.
+///
+/// The toplevel is never committed, so the server has nothing to send. If it
+/// had, writing that to the closed connection would itself destroy the client,
+/// and hide whether the disconnect was dispatched.
+// Shared harness: see `spawn_mapped`.
+#[allow(dead_code)]
+pub fn spawn_toplevel_until_seen(
+    socket: &str,
+    seen: std::sync::mpsc::Receiver<()>,
+) -> ClientThread<()> {
+    let path = crate::common::isolated_runtime_dir().join(socket);
+    let stream = crate::common::connect_socket(&path);
+    ClientThread::spawn(&path, move || {
+        let (conn, globals, queue, _state) = ClientState::fresh(stream);
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor =
+            globals.bind(&qh, 1..=6, ()).expect("bind wl_compositor");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            globals.bind(&qh, 1..=6, ()).expect("bind xdg_wm_base");
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        conn.flush().expect("flush the toplevel requests");
+        seen.recv_timeout(crate::common::IO_TIMEOUT)
+            .expect("the server handles the toplevel");
     })
 }
 
