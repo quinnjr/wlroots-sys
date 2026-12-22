@@ -1,6 +1,9 @@
 //! That the state an X11 client asks for before its window is mapped is told
-//! and kept, with a real Xwayland and a client that speaks X11 to it. Skipped
-//! where Xwayland cannot be started.
+//! and kept, with a real Xwayland and a client that speaks X11 to it.
+//!
+//! Where Xwayland cannot be started this tests nothing, and says so, whether or
+//! not the output of tests is captured. It fails instead on CI if Xwayland is
+//! installed there, and anywhere with `WLR_REQUIRE_XWAYLAND=1`.
 #![cfg(wlr_has_xwayland)]
 
 mod common;
@@ -170,6 +173,32 @@ impl wlr::LoopHandler for App {
     }
 }
 
+/// Whether there is an Xwayland to start.
+fn is_installed() -> bool {
+    let named = std::env::var_os("WLR_XWAYLAND").map(std::path::PathBuf::from);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path).map(|dir| dir.join("Xwayland"));
+    let usual = std::path::PathBuf::from("/usr/bin/Xwayland");
+    named
+        .into_iter()
+        .chain(found)
+        .chain([usual])
+        .any(|file| file.is_file())
+}
+
+/// Have the test pass without a result, if that is all right here.
+fn skip(why: &str) {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let installed = is_installed();
+    assert!(
+        !is_set("WLR_REQUIRE_XWAYLAND") && !(is_set("CI") && installed),
+        "nothing was tested: {why} (Xwayland installed: {installed})"
+    );
+    // Not by `eprintln!`, which is only shown for a test that fails.
+    let note = format!("\nSKIPPED, nothing was tested: {why} (Xwayland installed: {installed})\n");
+    std::io::stderr().write_all(note.as_bytes()).expect("write");
+}
+
 /// Run `client` in a thread against a compositor with Xwayland.
 fn with_client(client: impl FnOnce(Client, Receiver<Told>) + Send + 'static) {
     let _serial = common::headless_guard();
@@ -181,7 +210,7 @@ fn with_client(client: impl FnOnce(Client, Receiver<Told>) + Send + 'static) {
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_seat(&display, "seat0").expect("seat");
     if let Err(error) = runtime.create_xwayland(&display, false) {
-        eprintln!("skipped: {error}");
+        skip(&error.to_string());
         return;
     }
     let (told, hears) = channel();
@@ -196,7 +225,7 @@ fn with_client(client: impl FnOnce(Client, Receiver<Told>) + Send + 'static) {
         .run_all(&display, &mut app, &runtime, Until::Turns(u32::MAX))
         .expect("run_all");
     let Some(thread) = app.thread.take() else {
-        eprintln!("skipped: Xwayland does not start");
+        skip("Xwayland does not start");
         return;
     };
     // Without the sender in it, the client waits for nothing more.

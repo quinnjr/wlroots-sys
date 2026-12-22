@@ -420,21 +420,30 @@ pub trait FdHandler {
 /// calls it between dispatch turns, with no handler on the stack. A panic here
 /// unwinds normally out of `run_all`. It is still the wrong place for one.
 pub trait LoopHandler {
-    /// Called once per dispatch turn, after that turn's events have been
-    /// delivered. Return `true` to end the run.
+    /// Called once per dispatch turn, after that turn's events, if there were
+    /// any, have been delivered. Return `true` to end the run.
     ///
-    /// Asked again at once, without a wait, if a handler was called since it was
-    /// last asked, as by an event that something done in here caused: the answer
-    /// may be another one now. So do not cause an event each time, or the loop
-    /// never sleeps.
+    /// **It can be asked without a new event.** The first turn of a run does not
+    /// wait, and neither does one that follows a call of any handler since this
+    /// was last asked: that may have changed the answer. So one that always
+    /// returns `true` ends the run at once, and does not wait for an event. To
+    /// run until something happens, have the handler for it set a flag, and
+    /// return that.
+    ///
+    /// **Do not cause an event each time**, or the loop never sleeps and keeps
+    /// the CPU busy. For example,
+    /// [`Runtime::schedule_frame`](crate::Runtime::schedule_frame) in here on
+    /// every turn does so while
+    /// [`OutputHandler::frame`](crate::OutputHandler::frame) commits nothing to
+    /// that output, or fails to. Do it only when there is something new to draw.
     ///
     /// Consulted under both [`Until::Turns`](crate::Until::Turns) and
     /// [`Until::Stop`](crate::Until::Stop) — but *between* turns, never
-    /// during one. Under [`Until::Stop`](crate::Until::Stop) a turn only
-    /// happens when the loop has something to dispatch, so a run whose events
-    /// dry up blocks in `poll` and never asks again: this bounds a run that
-    /// keeps receiving events, and cannot rescue one that stops. If you need
-    /// a run that ends whatever the event traffic does, use
+    /// during one. Under [`Until::Stop`](crate::Until::Stop) any other turn than
+    /// those above only happens when the loop has something to dispatch, so a
+    /// run whose events dry up blocks in `poll` and does not ask again: this
+    /// bounds a run that keeps receiving events, and cannot rescue one that
+    /// stops. If you need a run that ends whatever the event traffic does, use
     /// [`Until::Turns`](crate::Until::Turns), whose count is enforced by
     /// `run_all` itself.
     ///

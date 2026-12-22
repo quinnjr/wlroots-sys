@@ -3116,7 +3116,9 @@ pub enum Until {
     /// the shape [`Backend::run`] has always had. Use this in tests: a run
     /// that nothing ever stops still returns.
     Turns(u32),
-    /// Block on each turn until [`LoopHandler::should_stop`] returns `true`.
+    /// Go on until [`LoopHandler::should_stop`] returns `true`, and block while
+    /// there is nothing to do. The first turn does not block, nor does one after
+    /// a handler was called, so that `should_stop` is asked about that first.
     ///
     /// This is the shape a real compositor wants — the process sleeps between
     /// events instead of spinning — and it is why `should_stop` exists at all.

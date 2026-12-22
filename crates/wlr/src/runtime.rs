@@ -10358,6 +10358,11 @@ impl Runtime {
     /// while locked, and a locker that dies without unlocking leaves the
     /// session locked. Errors if called twice.
     ///
+    /// **Call this before the [`Backend::run_all`](crate::Backend::run_all) that
+    /// is to serve it.** A run does not hear of a manager that is created while
+    /// it goes on: a client can bind it, but its lock waits for the next run, and
+    /// the session is not locked until then.
+    ///
     /// While the session is locked, nothing of the scene is painted but
     /// [`Band::Lock`], on any output, whenever that was plugged in or enabled:
     /// it is black where no lock surface is.
@@ -10395,7 +10400,7 @@ impl Runtime {
     /// no other is let in, and an unlock counts whenever it comes. A lock that
     /// a client asks for between two runs waits for the next
     /// [`Backend::run_all`](crate::Backend::run_all), which takes it as it
-    /// begins. A run whose handler was last told otherwise calls
+    /// begins, if the client is still there and the handler lets it. A run whose handler was last told otherwise calls
     /// [`session_lock_changed`](crate::SeatHandler::session_lock_changed) then.
     ///
     /// **Any client may lock the session, and so unlock it once the first locker
