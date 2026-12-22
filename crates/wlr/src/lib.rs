@@ -131,6 +131,8 @@ mod xdg_toplevel_tag;
 #[cfg(wlr_has_xwayland)]
 mod xwayland;
 #[cfg(wlr_has_xwayland)]
+mod xwm_state;
+#[cfg(wlr_has_xwayland)]
 mod xwm_wake;
 
 pub use backend::{Backend, Until};
@@ -195,7 +197,7 @@ pub use seat::{
     Modifiers, PointerAxis, SwitchType,
 };
 pub use security_context::{SecurityContext, SecurityContextState};
-pub use session_lock::{LockSurface, LockSurfaceState};
+pub use session_lock::{LockSurface, LockSurfaceState, SessionLockRequest};
 pub use subsurface::SubsurfaceParentState;
 pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
 pub use tearing::{TearingControl, TearingHint};
@@ -205,7 +207,7 @@ pub use xdg_dialog::Dialog;
 pub use xdg_foreign::{ForeignExportInfo, ForeignExported};
 pub use xdg_toplevel_icon::ToplevelIcon;
 #[cfg(wlr_has_xwayland)]
-pub use xwayland::{XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
+pub use xwayland::{XwaylandRequested, XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
 
 /// The wlroots version this build of `wlr` binds, as `(major, minor)`.
 ///

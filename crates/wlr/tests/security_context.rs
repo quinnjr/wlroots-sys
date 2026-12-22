@@ -279,6 +279,13 @@ impl wlr::OutputHandler for LockApp {
             .is_some_and(|runtime| runtime.init_output(output).is_ok());
         self.output_ready = Some(enabled_ok && init_ok);
     }
+
+    fn frame(&mut self, output: &wlr::Output<'_>) {
+        // `locked` waits for this. One that fails is asked for again.
+        if let Some(runtime) = &self.runtime {
+            let _ = runtime.commit_output(output);
+        }
+    }
 }
 
 impl wlr::SeatHandler for LockApp {}
@@ -366,7 +373,7 @@ fn a_locker_covers_the_headless_output() {
     );
     assert!(
         events.saw_locked,
-        "every output is covered by a mapped lock surface, so the server sent `locked`"
+        "every output has presented the locked scene, so the server sent `locked`"
     );
     assert!(
         !events.saw_finished,

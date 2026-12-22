@@ -140,3 +140,67 @@ fn a_client_finishing_after_it_disconnects_still_ends_the_run() {
 fn a_client_panicking_after_it_disconnects_still_ends_the_run() {
     run_a_client_that_outlives_its_connection(true).expect_err("the client panicked");
 }
+
+/// Holds the server inside a handler until the client has disconnected and
+/// finished, so that the turn's `should_stop` runs with the disconnect still
+/// waiting to be dispatched.
+struct StallsUntilTheClientEnds {
+    client: common::client::ClientThread<()>,
+    seen: std::sync::mpsc::Sender<()>,
+    stalled: bool,
+    destroyed: usize,
+}
+
+impl wlr::OutputHandler for StallsUntilTheClientEnds {}
+impl wlr::SeatHandler for StallsUntilTheClientEnds {}
+impl wlr::FdHandler for StallsUntilTheClientEnds {}
+impl wlr::ToplevelHandler for StallsUntilTheClientEnds {
+    fn new_toplevel(&mut self, _toplevel: &wlr::Toplevel<'_>) {
+        let _ = self.seen.send(());
+        let started = std::time::Instant::now();
+        while !self.client.has_ended() && started.elapsed() < common::IO_TIMEOUT {
+            std::thread::yield_now();
+        }
+        self.stalled = self.client.has_ended();
+    }
+
+    fn toplevel_destroyed(&mut self, _id: wlr::ToplevelId) {
+        self.destroyed += 1;
+    }
+}
+impl wlr::LoopHandler for StallsUntilTheClientEnds {
+    fn should_stop(&mut self) -> bool {
+        self.client.is_finished()
+    }
+}
+
+#[test]
+fn a_run_that_waits_for_its_client_also_sees_it_disconnect() {
+    let _serial = common::headless_guard();
+    common::headless_env();
+    common::isolated_runtime_dir();
+    let display = Display::new().expect("display");
+    let backend = Backend::autocreate(&display.event_loop()).expect("backend");
+    let runtime = Runtime::new().expect("runtime");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_xdg_shell(&display, 6).expect("xdg-shell");
+    let socket = display.add_socket_auto().expect("socket");
+
+    let (seen, client_seen) = std::sync::mpsc::channel();
+    let mut app = StallsUntilTheClientEnds {
+        client: common::client::spawn_toplevel_until_seen(&socket, client_seen),
+        seen,
+        stalled: false,
+        destroyed: 0,
+    };
+    backend
+        .run_all(&display, &mut app, &runtime, Until::Stop)
+        .expect("run_all");
+    app.client.join().expect("client thread");
+
+    assert!(
+        app.stalled,
+        "the client ended while its toplevel was handled"
+    );
+    assert_eq!(app.destroyed, 1, "the run lasted until the disconnect");
+}

@@ -888,6 +888,8 @@ impl wlr::LoopHandler for TouchApp {
             match self.runtime.inject_touch_down(10.0, 10.0, 7, 1) {
                 Some(serial) if serial != 0 => {
                     self.injected_down = Some(Some(serial));
+                    // To focus a window is the compositor's business.
+                    assert_eq!(self.runtime.keyboard_focus_position(), None);
                     if self.drive_motion {
                         self.runtime.inject_touch_motion(12.0, 12.0, 7, 2);
                     }

@@ -1075,3 +1075,183 @@ fn popup_tree_is_walkable_and_hittable_on_a_live_toplevel() {
         "popup_surface_at misses far outside the tree"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Setters on a live toplevel that cannot be configured
+// ---------------------------------------------------------------------------
+
+/// Drive a client that asks to be maximized before its first commit, maps,
+/// unmaps by committing a null buffer, and starts again with a first commit.
+fn spawn_remapping_client(
+    socket: &str,
+) -> common::client::ClientThread<common::client::ClientEvents> {
+    use std::os::fd::AsFd as _;
+    let path = common::isolated_runtime_dir().join(socket);
+    let shm_path = common::shm_path_for(&format!("{socket}-remap"));
+    let stream = common::connect_socket(&path);
+    common::client::ClientThread::spawn(&path, move || {
+        let conn = Connection::from_socket(stream).expect("wrap wayland socket");
+        let (globals, mut queue) =
+            registry_queue_init::<PopupState>(&conn).expect("registry queue init");
+        let qh = queue.handle();
+        let mut state = PopupState {
+            events: common::client::ClientEvents::default(),
+        };
+        let compositor: wl_compositor::WlCompositor =
+            globals.bind(&qh, 1..=6, ()).expect("bind wl_compositor");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            globals.bind(&qh, 1..=6, ()).expect("bind xdg_wm_base");
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).expect("bind wl_shm");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
+        toplevel.set_maximized();
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the first configure is acked");
+
+        const SIDE: i32 = 16;
+        const SIZE: i32 = SIDE * SIDE * 4;
+        let file = common::create_shm_backing(&shm_path, SIZE as u64);
+        let pool = shm.create_pool(file.as_fd(), SIZE, &qh, ());
+        let buffer = pool.create_buffer(0, SIDE, SIDE, SIDE * 4, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut state).expect("roundtrip to map");
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut state).expect("roundtrip to unmap");
+
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the second first commit is answered");
+
+        let _ = std::fs::remove_file(&shm_path);
+        state.events
+    })
+}
+
+/// Every setter that ends in `wlr_xdg_surface_schedule_configure`, by name.
+fn every_configuring_setter(runtime: &Runtime, id: ToplevelId) -> Vec<(&'static str, Option<()>)> {
+    let edges = wlr::Edges::default();
+    vec![
+        ("size", runtime.set_toplevel_size(id, 10, 10)),
+        ("activated", runtime.set_toplevel_activated(id, true)),
+        ("maximized", runtime.set_toplevel_maximized(id, true)),
+        ("fullscreen", runtime.set_toplevel_fullscreen(id, false)),
+        ("bounds", runtime.set_toplevel_bounds(id, 10, 10)),
+        ("constrained", runtime.set_toplevel_constrained(id, edges)),
+        ("tiled", runtime.set_toplevel_tiled(id, edges)),
+        ("resizing", runtime.set_toplevel_resizing(id, false)),
+        ("suspended", runtime.set_toplevel_suspended(id, false)),
+        (
+            "wm_capabilities",
+            runtime.set_toplevel_wm_capabilities(id, WmCapabilities::MAXIMIZE),
+        ),
+    ]
+}
+
+/// A toplevel is live but not configurable before its first commit and after
+/// an unmap. wlroots asserts on a configure in both windows, so a setter that
+/// got through would abort this binary.
+#[test]
+fn setters_refuse_a_toplevel_that_cannot_be_configured() {
+    type Results = Vec<(&'static str, Option<()>)>;
+
+    struct RemapApp {
+        runtime: Runtime,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
+        was_unmapped: bool,
+        on_new: Results,
+        on_early_request: Results,
+        after_unmap: Results,
+        on_initial_commit: Vec<Results>,
+        requested_at_initial_commit: Option<bool>,
+    }
+
+    impl HasClient for RemapApp {
+        fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
+            self.client.take().expect("client handle")
+        }
+    }
+    impl wlr::OutputHandler for RemapApp {}
+    impl wlr::SeatHandler for RemapApp {}
+    impl wlr::FdHandler for RemapApp {}
+    impl wlr::LoopHandler for RemapApp {
+        fn should_stop(&mut self) -> bool {
+            self.client.as_ref().is_some_and(|h| h.is_finished())
+        }
+    }
+    impl wlr::ToplevelHandler for RemapApp {
+        fn new_toplevel(&mut self, toplevel: &wlr::Toplevel<'_>) {
+            self.on_new = every_configuring_setter(&self.runtime, toplevel.id());
+        }
+
+        fn request_maximize(&mut self, toplevel: &wlr::Toplevel<'_>, _maximize: bool) {
+            self.on_early_request = every_configuring_setter(&self.runtime, toplevel.id());
+        }
+
+        fn initial_commit(&mut self, toplevel: &wlr::Toplevel<'_>) {
+            self.requested_at_initial_commit
+                .get_or_insert(toplevel.requested().maximized);
+            self.on_initial_commit
+                .push(every_configuring_setter(&self.runtime, toplevel.id()));
+        }
+
+        fn unmapped(&mut self, _id: ToplevelId) {
+            self.was_unmapped = true;
+        }
+
+        fn surface_committed(&mut self, surface: &wlr::Surface<'_>) {
+            // The commit that unmapped the surface, once wlroots is done with
+            // it: the flag is reset after the unmap event.
+            if self.was_unmapped
+                && self.after_unmap.is_empty()
+                && let Some(toplevel) = wlr::Toplevel::from_surface(surface)
+            {
+                self.after_unmap = every_configuring_setter(&self.runtime, toplevel.id());
+            }
+        }
+    }
+
+    let (app, events) = run_with(7, None, spawn_remapping_client, |runtime, client| {
+        RemapApp {
+            runtime,
+            client: Some(client),
+            was_unmapped: false,
+            on_new: Vec::new(),
+            on_early_request: Vec::new(),
+            after_unmap: Vec::new(),
+            on_initial_commit: Vec::new(),
+            requested_at_initial_commit: None,
+        }
+    });
+
+    for (when, results) in [
+        ("new_toplevel", &app.on_new),
+        ("a request before the first commit", &app.on_early_request),
+        ("the commit that unmapped it", &app.after_unmap),
+    ] {
+        assert_eq!(results.len(), 10, "the setters ran at {when}");
+        for (name, result) in results {
+            assert_eq!(*result, None, "{name} is refused at {when}");
+        }
+    }
+    assert_eq!(app.on_initial_commit.len(), 2, "one per map cycle");
+    for (name, result) in app.on_initial_commit.iter().flatten() {
+        assert_eq!(*result, Some(()), "{name} is accepted at initial_commit");
+    }
+    assert_eq!(
+        app.requested_at_initial_commit,
+        Some(true),
+        "a request made too early to grant can still be read at initial_commit"
+    );
+    assert!(
+        events.acked_configures >= 2,
+        "both first commits were answered"
+    );
+}

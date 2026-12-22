@@ -420,16 +420,30 @@ pub trait FdHandler {
 /// calls it between dispatch turns, with no handler on the stack. A panic here
 /// unwinds normally out of `run_all`. It is still the wrong place for one.
 pub trait LoopHandler {
-    /// Called once per dispatch turn, after that turn's events have been
-    /// delivered. Return `true` to end the run.
+    /// Called once per dispatch turn, after that turn's events, if there were
+    /// any, have been delivered. Return `true` to end the run.
+    ///
+    /// **It can be asked without a new event.** The first turn of a run does not
+    /// wait, and neither does one that follows a call of any handler since this
+    /// was last asked: that may have changed the answer. So one that always
+    /// returns `true` ends the run at once, and does not wait for an event. To
+    /// run until something happens, have the handler for it set a flag, and
+    /// return that.
+    ///
+    /// **Do not cause an event each time**, or the loop never sleeps and keeps
+    /// the CPU busy. For example,
+    /// [`Runtime::schedule_frame`](crate::Runtime::schedule_frame) in here on
+    /// every turn does so while
+    /// [`OutputHandler::frame`](crate::OutputHandler::frame) commits nothing to
+    /// that output, or fails to. Do it only when there is something new to draw.
     ///
     /// Consulted under both [`Until::Turns`](crate::Until::Turns) and
     /// [`Until::Stop`](crate::Until::Stop) — but *between* turns, never
-    /// during one. Under [`Until::Stop`](crate::Until::Stop) a turn only
-    /// happens when the loop has something to dispatch, so a run whose events
-    /// dry up blocks in `poll` and never asks again: this bounds a run that
-    /// keeps receiving events, and cannot rescue one that stops. If you need
-    /// a run that ends whatever the event traffic does, use
+    /// during one. Under [`Until::Stop`](crate::Until::Stop) any other turn than
+    /// those above only happens when the loop has something to dispatch, so a
+    /// run whose events dry up blocks in `poll` and does not ask again: this
+    /// bounds a run that keeps receiving events, and cannot rescue one that
+    /// stops. If you need a run that ends whatever the event traffic does, use
     /// [`Until::Turns`](crate::Until::Turns), whose count is enforced by
     /// `run_all` itself.
     ///
@@ -440,6 +454,10 @@ pub trait LoopHandler {
     /// [`JoinHandle::is_finished`](std::thread::JoinHandle::is_finished) turns
     /// true, so stopping on that alone can block forever. Set a flag and then
     /// write to a pipe registered with [`Runtime::add_fd`](crate::Runtime::add_fd).
+    ///
+    /// The events that something done in here causes are delivered after it
+    /// returns, also when it returns `true`: handlers can still be called
+    /// before the run ends.
     fn should_stop(&mut self) -> bool {
         false
     }
@@ -480,6 +498,14 @@ pub trait ToplevelHandler {
     /// waiting for a configure.
     ///
     /// Record [`Toplevel::id`] here; the handle is valid only for this call.
+    /// It is too early to configure the client:
+    /// [`Runtime::set_toplevel_size`](crate::Runtime::set_toplevel_size) and
+    /// the setters of its bounds, of its activated, maximized, fullscreen,
+    /// resizing, tiled, constrained and suspended states and of its window
+    /// manager capabilities return `None` until
+    /// [`initial_commit`](ToplevelHandler::initial_commit). What only this
+    /// compositor sees can be set already: its position, whether it is
+    /// visible, and its parent.
     fn new_toplevel(&mut self, toplevel: &Toplevel<'_>) {
         let _ = toplevel;
     }
@@ -566,6 +592,12 @@ pub trait ToplevelHandler {
     /// call already staged (`Runtime::set_toplevel_*`), so overriding this
     /// method to honour the request costs nothing extra: the dispatch
     /// layer's schedule after it returns is harmless, not a duplicate send.
+    ///
+    /// A client may ask before its first commit, when nothing can be
+    /// configured yet and `Runtime::set_toplevel_*` returns `None`. Grant
+    /// such a request from
+    /// [`initial_commit`](ToplevelHandler::initial_commit), where
+    /// [`Toplevel::requested`](crate::Toplevel::requested) still has it.
     fn request_maximize(&mut self, toplevel: &Toplevel<'_>, maximize: bool) {
         let _ = (toplevel, maximize);
     }
@@ -578,6 +610,13 @@ pub trait ToplevelHandler {
     /// [`request_maximize`](ToplevelHandler::request_maximize) throughout —
     /// the dispatch layer, not this default, guarantees the answering
     /// configure, and the handle is passed for the same policy reason.
+    ///
+    /// Asking before the first commit is the usual way for a client to start
+    /// fullscreen. Nothing can be configured then, and
+    /// [`Runtime::set_toplevel_fullscreen`](crate::Runtime::set_toplevel_fullscreen)
+    /// returns `None`, so grant it from
+    /// [`initial_commit`](ToplevelHandler::initial_commit), where
+    /// [`Toplevel::requested`](crate::Toplevel::requested) still has it.
     fn request_fullscreen(&mut self, toplevel: &Toplevel<'_>, fullscreen: bool) {
         let _ = (toplevel, fullscreen);
     }
@@ -1414,20 +1453,65 @@ pub trait SeatHandler {
         let _ = (x, y, axis, delta, delta_discrete, source, time_msec);
     }
 
+    /// A client asks to lock the session. Return whether to let it: a client
+    /// that is refused is told `finished`, and everything stays as it was.
+    ///
+    /// Whoever may lock the session **may also unlock it**, without a password:
+    /// what asks the user for one is the client. Without an answer of its own a
+    /// compositor lets everyone, so if the locker dies, any client can take its
+    /// place and unlock. The global cannot be hidden from a client, as this
+    /// crate has no way to filter globals, and need not be, given this.
+    ///
+    /// Start the locker yourself, and accept none but that process, by
+    /// [`pid`](crate::SessionLockRequest::pid): a child that has not been waited
+    /// for keeps its number, though a client that connected before it was started
+    /// can have had the same. Refuse a client with a
+    /// [`security_context`](crate::SessionLockRequest::security_context) in any
+    /// case. If the locker dies, start it again, and do not wait for whoever
+    /// comes: the session stays locked meanwhile.
+    ///
+    /// Asked before anything of the lock takes effect, and so before
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed). A lock that
+    /// is asked for while no run is there waits for the next, which asks as it
+    /// begins. Not asked while another locker lives, as the protocol lets nobody
+    /// in then. Defaulted to `true`.
+    fn session_lock_requested(&mut self, request: &crate::SessionLockRequest) -> bool {
+        let _ = request;
+        true
+    }
+
     /// The session's lock state changed. `locked = true` when a locker takes a
     /// lock (the compositor should suspend its own focus/layout work and stop
     /// painting normal chrome); `locked = false` **only** on a genuine
     /// `unlock` (never when a locker dies — the session stays locked then, so
-    /// this is not called on that path). Defaulted to a no-op.
+    /// this is not called on that path). An unlock between two runs, and a lock
+    /// that was asked for then, is told at the start of the next, unless the other followed it: what
+    /// counts is whether the state is another than was last told. Defaulted to
+    /// a no-op.
     ///
     /// The crate has already enforced the security half by the time this runs:
     /// while locked, no normal toplevel or layer surface can take keyboard or
     /// pointer focus regardless of what a handler does here (see
     /// [`Runtime::is_session_locked`](crate::Runtime::is_session_locked)). This
     /// callback is the compositor's cue to stop *its own* bookkeeping, not the
-    /// thing that makes the lock safe.
+    /// thing that makes the lock safe. It comes before anything of the lock is
+    /// on a screen, so it is no cue to suspend the system:
+    /// [`session_lock_presented`](SeatHandler::session_lock_presented) is.
     fn session_lock_changed(&mut self, locked: bool) {
         let _ = locked;
+    }
+
+    /// Whether the session is locked **and that is on every screen** changed:
+    /// the answer of
+    /// [`Runtime::session_lock_is_presented`](crate::Runtime::session_lock_is_presented),
+    /// which says when that is so. With `true`, the system may be suspended.
+    ///
+    /// Told between two turns of the event loop, if the answer is another than
+    /// was last told, by this run or an earlier one. So it follows
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed), and what
+    /// changes back within a turn is not told. Defaulted to a no-op.
+    fn session_lock_presented(&mut self, presented: bool) {
+        let _ = presented;
     }
 
     /// A client asked to change the cursor image via `cursor-shape-v1`.

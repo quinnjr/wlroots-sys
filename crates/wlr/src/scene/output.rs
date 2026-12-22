@@ -333,7 +333,9 @@ impl<'a> SceneOutputStateOptions<'a> {
     /// Apply `transform` before the output's own colour transform.
     ///
     /// wlroots **cannot** combine this with an image description set on the
-    /// output; the commit fails rather than choosing one.
+    /// output, so
+    /// [`Runtime::commit_scene_output`](crate::Runtime::commit_scene_output)
+    /// refuses the commit rather than choosing one.
     pub fn color_transform(mut self, transform: &'a ColorTransform) -> Self {
         self.color_transform = Some(transform);
         self
@@ -342,7 +344,9 @@ impl<'a> SceneOutputStateOptions<'a> {
     /// Render into `swapchain` instead of the output's own.
     ///
     /// For trying an output configuration out before committing to it. The
-    /// swapchain's dimensions must match the output's, or the commit fails.
+    /// swapchain's dimensions must match the output's, or
+    /// [`Runtime::commit_scene_output`](crate::Runtime::commit_scene_output)
+    /// refuses the commit.
     pub fn swapchain(mut self, swapchain: &'a Swapchain<'a>) -> Self {
         self.swapchain = Some(swapchain);
         self

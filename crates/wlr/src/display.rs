@@ -133,6 +133,38 @@ impl Display {
         Some(())
     }
 
+    /// [`flush_clients`](Display::flush_clients), which must not be refused, and
+    /// whether that ended a client. It is the one thing that flushing does
+    /// besides writing.
+    pub(crate) fn flush_and_count_losses(&self) -> bool {
+        let before = self.client_count();
+        self.flush_clients();
+        self.client_count() != before
+    }
+
+    fn client_count(&self) -> usize {
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        // SAFETY: `self` is live, so its display is, and its list of clients,
+        // each of which is linked to it for as long as it lives.
+        unsafe {
+            let head = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_get_client_list,
+                self.raw.as_ptr()
+            );
+            let mut count = 0;
+            let mut link = (*head).next;
+            while !std::ptr::eq(link, head) {
+                count += 1;
+                link = (*link).next;
+            }
+            count
+        }
+    }
+
     /// The raw display, for the one in-crate caller that has to compare it
     /// against a backend's event loop.
     pub(crate) fn as_ptr(&self) -> *mut sys::wl_display {
@@ -291,6 +323,24 @@ impl<'d> EventLoop<'d> {
             Ok(())
         } else {
             Err(Error::Operation("wl_event_loop_dispatch"))
+        }
+    }
+
+    /// Run the callbacks that wait for the loop to be idle, and those that they
+    /// add. For [`Backend::run_all`](crate::Backend::run_all) between its turns,
+    /// with no handler running.
+    pub(crate) fn dispatch_idle(&self) {
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        // SAFETY: the borrow guarantees the display, and so the loop, is live.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_event_loop_dispatch_idle,
+                self.raw.as_ptr()
+            );
         }
     }
 }

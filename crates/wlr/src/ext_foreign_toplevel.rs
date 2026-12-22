@@ -218,12 +218,21 @@ impl Runtime {
     /// Handles are created against it with
     /// [`Runtime::create_ext_foreign_toplevel`] and must be dropped before the
     /// display.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_ext_foreign_toplevel_list(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.ext_foreign_toplevel_list.borrow().is_some() {
             return Err(Error::Operation(
                 "Runtime::create_ext_foreign_toplevel_list called twice",
             ));
         }
+        crate::runtime::check_version(
+            version,
+            1,
+            "Runtime::create_ext_foreign_toplevel_list above version 1",
+        )?;
         // SAFETY: `display` is live for the call; wlroots owns the returned list
         // and frees it with the display.
         let raw =

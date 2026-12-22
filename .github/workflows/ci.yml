@@ -36,7 +36,8 @@ jobs:
           pacman -Syu --noconfirm \
             git rust clang pkgconf \
             wlroots0.20 wayland wayland-protocols \
-            libxkbcommon libinput libdrm pixman mesa vulkan-headers
+            libxkbcommon libinput libdrm pixman mesa vulkan-headers \
+            xorg-xwayland
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 

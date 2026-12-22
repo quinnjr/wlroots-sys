@@ -70,6 +70,9 @@ wlr-sys = { version = "0.20", path = "../wlr-sys", default-features = false }
 # types here as they are there. Naming a different version would silently
 # produce look-alike types (see wlr-sys's own tests/interop.rs).
 xkbcommon-sys = "1.4"
+# The one `wlr-sys` re-exports. Named for the feature alone, which adds
+# `wl_global_get_name`; wlroots 0.20 needs a newer libwayland than that.
+wayland-sys = { version = "0.31", features = ["server", "libwayland_server_1_22"] }
 
 [build-dependencies]
 # build.rs re-emits wlr-sys's subsystem cfgs (they do not cross the package
