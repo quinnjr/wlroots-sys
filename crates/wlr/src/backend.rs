@@ -1650,6 +1650,7 @@ struct XwaylandSurfaceListeners {
     _request_minimize: Registration,
     _request_activate: Registration,
     _set_override_redirect: Registration,
+    _map_request: Registration,
     /// The content surface's `map`, linked on `associate`, dropped on
     /// `dissociate`. `None` while the window has no associated surface.
     _map: Option<Registration>,
@@ -3963,6 +3964,12 @@ unsafe extern "C" fn on_new_xwayland_surface<S: Handlers>(
             (*bound).session,
             id,
         );
+        let map_request = Registration::link_xwayland(
+            &raw mut (*xsurface).events.map_request,
+            on_xwayland_surface_map_request::<S>,
+            (*bound).session,
+            id,
+        );
 
         let displaced = (*session).xwayland_surfaces.borrow_mut().insert(
             id,
@@ -3980,6 +3987,7 @@ unsafe extern "C" fn on_new_xwayland_surface<S: Handlers>(
                 _request_minimize: request_minimize,
                 _request_activate: request_activate,
                 _set_override_redirect: set_override_redirect,
+                _map_request: map_request,
                 _map: None,
                 _unmap: None,
                 _commit: None,
@@ -4500,6 +4508,33 @@ unsafe extern "C" fn on_xwayland_surface_request_activate<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::XwaylandRequestActivate(id), deliver);
+    }
+}
+
+/// The X11 client asked for the window to be mapped, which wlroots has done once
+/// this returns. The state asked for with it would be lost by then: see
+/// `xwm_state`.
+#[cfg(wlr_has_xwayland)]
+unsafe extern "C" fn on_xwayland_surface_map_request<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_new_xwayland_surface` into `events.map_request`;
+    // identity from `BoundKind::Xwayland`. The window is live, and so is the
+    // Xwayland that it is of.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let BoundKind::Xwayland(id) = (*bound).kind else {
+            return;
+        };
+        let runtime = (*session).runtime;
+        let (Some(xwayland), Some(xsurface)) =
+            (runtime.xwayland_ptr(), runtime.xwayland_surface_ptr(id))
+        else {
+            return;
+        };
+        crate::xwm_state::adopt_requested_state(xwayland, xsurface);
     }
 }
 

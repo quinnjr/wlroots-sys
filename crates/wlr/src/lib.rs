@@ -131,6 +131,8 @@ mod xdg_toplevel_tag;
 #[cfg(wlr_has_xwayland)]
 mod xwayland;
 #[cfg(wlr_has_xwayland)]
+mod xwm_state;
+#[cfg(wlr_has_xwayland)]
 mod xwm_wake;
 
 pub use backend::{Backend, Until};

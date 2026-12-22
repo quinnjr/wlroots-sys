@@ -219,20 +219,21 @@ impl<'h> XwaylandSurface<'h> {
     /// The state the client asked for with `_NET_WM_STATE`, copied out. The X11
     /// counterpart of [`Toplevel::requested`](crate::Toplevel::requested).
     ///
-    /// A client asks before its window is mapped by setting that property,
-    /// which wlroots reads just before
-    /// [`xwayland_surface_associate`](crate::ToplevelHandler::xwayland_surface_associate).
-    /// No `xwayland_request_*` callback is made for that. So look here from then
+    /// A client asks before its window is mapped by setting that property, and
+    /// no `xwayland_request_*` callback is made for that. It is read as the
+    /// client asks for the window to be mapped, so look here from
+    /// [`xwayland_surface_associate`](crate::ToplevelHandler::xwayland_surface_associate)
     /// on, at the latest in
     /// [`xwayland_surface_mapped`](crate::ToplevelHandler::xwayland_surface_mapped),
     /// and answer with [`Runtime::set_xwayland_surface_maximized`] and the like.
     /// In
     /// [`new_xwayland_surface`](crate::ToplevelHandler::new_xwayland_surface)
-    /// it is too early.
+    /// it is too early. An [`override_redirect`](Self::override_redirect) window
+    /// does not ask to be mapped, so its state may be missing here.
     ///
     /// X11 has one state for what is asked for and what is, unlike xdg-shell. So
-    /// this is also what the compositor last set by those methods, and a window
-    /// that is mapped again may still have the state that it had before.
+    /// this is also what the compositor last set by those methods. A window that
+    /// is mapped again starts anew, with what its client asks for then.
     ///
     /// [`Runtime::set_xwayland_surface_maximized`]: crate::Runtime::set_xwayland_surface_maximized
     #[must_use]
