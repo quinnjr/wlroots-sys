@@ -741,6 +741,72 @@ fn a_transient_seat_request_destroyed_between_runs_cannot_be_answered() {
     }
 }
 
+/// Where outputs come to overlap during a lock, the topmost lock surface gets
+/// the keyboard. It is left where the user put it if they overlapped before.
+#[test]
+fn the_keyboard_follows_what_covers_its_lock_surface() {
+    with_server(|mut server| {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let theirs = shared.clone();
+        let driven = Rc::new(server.spawn(|conn, steps| run_locker(conn, steps, theirs)));
+        let press = || {
+            Act::Do(Box::new(|runtime: &Runtime, _: Outputs<'_>| {
+                let down = runtime.inject_touch_down(5.0, 5.0, 1, 0);
+                down.expect("on a surface");
+                runtime.inject_touch_up(1, 0);
+            }))
+        };
+        let mut script = VecDeque::new();
+        let mut act = |name, act| script.push_back((name, Some(act)));
+        let place = |at: [(i32, i32); 3]| {
+            Act::Do(Box::new(move |runtime: &Runtime, outputs: Outputs<'_>| {
+                for (output, (x, y)) in outputs.iter().zip(at) {
+                    runtime.set_output_position(output.1, x, y);
+                }
+            }))
+        };
+        act("start", Act::Client(driven.clone()));
+        for _ in 0..2 {
+            act(
+                "plug in",
+                Act::Do(Box::new(|_, outputs| plug_in(outputs[0].0))),
+            );
+        }
+        act("place", place([(0, 0), (5000, 0), (9000, 0)]));
+        act("lock", Act::Client(driven.clone()));
+        act("apart", Act::Until(keys_at(0)));
+        // Each has its surface by now.
+        act(
+            "shown",
+            Act::Until(Box::new(move |_, _| {
+                let sizes = shared.lock().expect("sound").sizes.clone();
+                expect(sizes.len() == 3 && !sizes.contains(&(0, 0)), || {
+                    format!("{sizes:?}")
+                })
+            })),
+        );
+        act("in line", place([(0, 0), (0, 5000), (5000, 0)]));
+        act("not over it", Act::Until(keys_at(0)));
+        act("over one another", place([(0, 0), (9000, 0), (9200, 0)]));
+        act("not over the first", Act::Until(keys_at(0)));
+        act("under both", place([(9100, 0), (9000, 0), (9200, 0)]));
+        act("the topmost", Act::Until(keys_at(2)));
+        act("apart again", place([(0, 0), (5000, 0), (9000, 0)]));
+        act("not given back", Act::Until(keys_at(2)));
+        act("press the first", press());
+        act("has it", Act::Until(keys_at(0)));
+        act("over the first", place([(0, 0), (200, 100), (400, 200)]));
+        act("covered", Act::Until(keys_at(2)));
+        act("press what is left of the first", press());
+        act("pressed", Act::Until(keys_at(0)));
+        act("move a little", place([(0, 0), (210, 100), (410, 200)]));
+        act("not taken again", Act::Until(keys_at(0)));
+        act("unlock", Act::Client(driven.clone()));
+        server.paint(script);
+        assert!(!server.runtime.is_session_locked());
+    });
+}
+
 /// Ask for a transient seat, and wait for the answer without sending anything
 /// that would have the server take another turn.
 fn ask_and_listen(conn: Connection, _: &Steps) -> Client {

@@ -8848,6 +8848,7 @@ unsafe fn follow_lock_surface<S: Handlers>(
                 surface,
                 tree,
                 asked: Cell::new(None),
+                at: Cell::new(None),
                 watch,
             });
         }

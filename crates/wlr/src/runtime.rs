@@ -3588,6 +3588,8 @@ pub(crate) struct LockSurfaceEntry {
     pub(crate) tree: NonNull<sys::wlr_scene_tree>,
     /// The size it was last asked to have.
     pub(crate) asked: std::cell::Cell<Option<(i32, i32)>>,
+    /// Where it is in the layout, if its output is there.
+    pub(crate) at: std::cell::Cell<Option<sys::wlr_box>>,
     /// Removes this entry when the lock surface goes. The runtime's, not a
     /// run's.
     pub(crate) watch: crate::backend::Registration,
@@ -4091,6 +4093,19 @@ pub(crate) fn check_version(version: u32, max: u32, refusal: &'static str) -> Re
         return Err(Error::Operation(refusal));
     }
     Ok(())
+}
+
+/// Whether two parts of the layout, if both are there, have some in common.
+fn boxes_overlap(a: Option<sys::wlr_box>, b: Option<sys::wlr_box>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    // Wide enough for any position and size.
+    let meet = |a: i32, a_len: i32, b: i32, b_len: i32| {
+        i64::from(a) < i64::from(b) + i64::from(b_len)
+            && i64::from(b) < i64::from(a) + i64::from(a_len)
+    };
+    meet(a.x, a.width, b.x, b.width) && meet(a.y, a.height, b.y, b.height)
 }
 
 /// How many outputs one scene can hold. `wlr_scene_output_create` gives each
@@ -11611,16 +11626,8 @@ impl Runtime {
 
     /// Show a lock surface on its output, from now on.
     pub(crate) fn record_lock_surface(&self, entry: LockSurfaceEntry) {
-        let (surface, output) = (entry.surface, entry.output);
         self.inner.lock_surfaces.borrow_mut().push(entry);
         self.arrange_lock_surfaces();
-        // The newest is on top. If it is over the one with the keyboard, as on a
-        // mirrored output, the user types into what cannot be seen.
-        let focused = self.focused_lock_surface();
-        if focused.is_some_and(|(_, below)| self.outputs_overlap(below, output)) {
-            // SAFETY: live, as it was just recorded.
-            unsafe { self.focus_lock_surface_keyboard(surface.as_ptr()) };
-        }
         self.focus_a_lock_surface();
     }
 
@@ -11640,28 +11647,12 @@ impl Runtime {
         (bounds.width > 0 && bounds.height > 0).then_some(bounds)
     }
 
-    /// Whether two outputs show some of the same part of the layout.
-    fn outputs_overlap(&self, a: NonNull<sys::wlr_output>, b: NonNull<sys::wlr_output>) -> bool {
-        let (Some(a), Some(b)) = (self.layout_box(a), self.layout_box(b)) else {
-            return false;
-        };
-        // Wide enough for any position and size.
-        let meet = |a: i32, a_len: i32, b: i32, b_len: i32| {
-            i64::from(a) < i64::from(b) + i64::from(b_len)
-                && i64::from(b) < i64::from(a) + i64::from(a_len)
-        };
-        meet(a.x, a.width, b.x, b.width) && meet(a.y, a.height, b.y, b.height)
-    }
-
-    /// The lock surface that has the keyboard, and its output.
-    fn focused_lock_surface(
-        &self,
-    ) -> Option<(NonNull<sys::wlr_surface>, NonNull<sys::wlr_output>)> {
+    /// The place of the lock surface that has the keyboard among them.
+    fn focused_lock_surface(&self) -> Option<usize> {
         // SAFETY: the seat is live.
         let focused = unsafe { (*self.seat_ptr()?.as_ptr()).keyboard_state.focused_surface };
         let surfaces = self.inner.lock_surfaces.borrow();
-        let entry = surfaces.iter().find(|e| e.surface.as_ptr() == focused)?;
-        Some((entry.surface, entry.output))
+        surfaces.iter().position(|e| e.surface.as_ptr() == focused)
     }
 
     /// Put each lock surface where its output is in the layout, ask it for the
@@ -11670,8 +11661,18 @@ impl Runtime {
     ///
     /// Called when there is another lock surface, and on every change of the
     /// layout, which is also made by an output's mode, scale and transform.
+    ///
+    /// If another one comes to be over the one with the keyboard by that, as on
+    /// a mirrored output, the topmost gets it: the user would type into what
+    /// cannot be seen. One that was over it before does not, as the user may
+    /// have pressed on what is left of the one below.
     pub(crate) fn arrange_lock_surfaces(&self) {
         let count = self.inner.lock_surfaces.borrow().len();
+        let places = || -> Vec<_> {
+            let surfaces = self.inner.lock_surfaces.borrow();
+            surfaces.iter().map(|entry| entry.at.get()).collect()
+        };
+        let before = places();
         for index in 0..count {
             // No borrow is held over the calls, which can reach a handler.
             let (raw, tree, bounds, asked) = {
@@ -11681,7 +11682,9 @@ impl Runtime {
                 };
                 // The output of a live lock surface is live, as wlroots destroys
                 // that first.
-                let Some(bounds) = self.layout_box(entry.output) else {
+                let bounds = self.layout_box(entry.output);
+                entry.at.set(bounds);
+                let Some(bounds) = bounds else {
                     continue;
                 };
                 let size = Some((bounds.width, bounds.height));
@@ -11707,6 +11710,19 @@ impl Runtime {
                 }
             }
         }
+        let Some(focused) = self.focused_lock_surface() else {
+            return;
+        };
+        let after = places();
+        let over = |at: &[Option<sys::wlr_box>], n: usize| boxes_overlap(at[focused], at[n]);
+        let above = focused + 1..after.len();
+        if above.clone().any(|n| over(&after, n) && !over(&before, n))
+            && let Some(top) = above.rev().find(|n| over(&after, *n))
+        {
+            let surface = self.inner.lock_surfaces.borrow()[top].surface;
+            // SAFETY: live, as its entry is there.
+            unsafe { self.focus_lock_surface_keyboard(surface.as_ptr()) };
+        }
     }
 
     /// See that one of the lock surfaces has the keyboard: if none has it, the
@@ -11721,7 +11737,7 @@ impl Runtime {
             // Later ones are above earlier ones.
             let top = surfaces.first().and_then(|first| {
                 let mut above = surfaces.iter().rev();
-                above.find(|e| e.raw == first.raw || self.outputs_overlap(first.output, e.output))
+                above.find(|e| e.raw == first.raw || boxes_overlap(first.at.get(), e.at.get()))
             });
             top.map(|entry| entry.surface)
         };
