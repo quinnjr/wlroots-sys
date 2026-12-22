@@ -1454,11 +1454,23 @@ pub trait SeatHandler {
     /// [`Runtime::is_session_locked`](crate::Runtime::is_session_locked)). This
     /// callback is the compositor's cue to stop *its own* bookkeeping, not the
     /// thing that makes the lock safe. It comes before anything of the lock is
-    /// on a screen, so it is no cue to suspend the system. The protocol's
-    /// `locked` event is, which the locker gets: see
-    /// [`create_session_lock_manager`](crate::Runtime::create_session_lock_manager).
+    /// on a screen, so it is no cue to suspend the system:
+    /// [`session_lock_presented`](SeatHandler::session_lock_presented) is.
     fn session_lock_changed(&mut self, locked: bool) {
         let _ = locked;
+    }
+
+    /// Whether the session is locked **and that is on every screen** changed:
+    /// the answer of
+    /// [`Runtime::session_lock_is_presented`](crate::Runtime::session_lock_is_presented),
+    /// which says when that is so. With `true`, the system may be suspended.
+    ///
+    /// Told between two turns of the event loop, if the answer is another than
+    /// was last told, by this run or an earlier one. So it follows
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed), and what
+    /// changes back within a turn is not told. Defaulted to a no-op.
+    fn session_lock_presented(&mut self, presented: bool) {
+        let _ = presented;
     }
 
     /// A client asked to change the cursor image via `cursor-shape-v1`.

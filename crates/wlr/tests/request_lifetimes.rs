@@ -14,8 +14,10 @@ use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use common::client::ClientThread;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -184,6 +186,8 @@ struct App {
     answers: Vec<TransientSeatAnswer>,
     token: Option<ActivationTokenHandle>,
     redeemed: usize,
+    /// Answer the requests when asked whether to stop, not as they come.
+    answer_late: bool,
     /// Has the outputs shown.
     screen: Option<Runtime>,
     outputs: usize,
@@ -196,6 +200,8 @@ struct App {
     until_gone: Option<Rc<Driven>>,
     /// What the handler was told of the session lock.
     locks: Vec<bool>,
+    /// What the handler was told of its being on the screens.
+    presented: Vec<bool>,
     /// Paints the outputs, and looks at what is painted.
     painter: Option<Painter>,
     /// Paint with the one call or the other.
@@ -288,6 +294,13 @@ impl wlr::SeatHandler for App {
     fn session_lock_changed(&mut self, locked: bool) {
         self.locks.push(locked);
     }
+
+    fn session_lock_presented(&mut self, presented: bool) {
+        let runtime = self.screen.as_ref().expect("a runtime");
+        assert_eq!(runtime.session_lock_is_presented(), presented);
+        assert_eq!(self.locks.last(), Some(&runtime.is_session_locked()));
+        self.presented.push(presented);
+    }
 }
 impl wlr::FdHandler for App {
     fn fd_ready(&mut self, _: wlr::SourceId, _: BorrowedFd<'_>, _: wlr::Readiness) {
@@ -314,6 +327,12 @@ impl wlr::LoopHandler for App {
                     .rt_debug_known_outputs()[0],
             );
             return true;
+        }
+        if self.answer_late {
+            let runtime = self.screen.as_ref().expect("a runtime");
+            for id in self.requests.drain(..) {
+                self.answers.push(runtime.ready_transient_seat(id));
+            }
         }
         self.painter.as_ref().is_some_and(|p| p.script.is_empty())
             || self
@@ -414,17 +433,26 @@ impl Drop for FrameWatch {
     }
 }
 
-type Change = Box<dyn FnOnce(&Runtime, &[(*mut wlr_sys::wlr_output, wlr::OutputId)])>;
+type Outputs<'a> = &'a [(*mut wlr_sys::wlr_output, wlr::OutputId)];
+type Change = Box<dyn FnOnce(&Runtime, Outputs<'_>)>;
+type Condition = Box<dyn FnMut(&Runtime, Outputs<'_>) -> Result<(), String>>;
+
+/// Fail with `why` unless `is`.
+fn expect(is: bool, why: impl FnOnce() -> String) -> Result<(), String> {
+    if is { Ok(()) } else { Err(why()) }
+}
 
 enum Act {
     /// Have the client go on to its next step, or its end.
     Client(Rc<Driven>),
     Do(Change),
+    /// Wait until this holds.
+    Until(Condition),
     /// Unplug the output of this number.
     Unplug(usize),
 }
 
-/// Takes a script through one run, some turns for each act.
+/// Takes a script through one run, some turns for each act once that is done.
 struct Painter {
     painted: Rc<Painted>,
     /// Boxed, as each is linked to where it is.
@@ -432,6 +460,10 @@ struct Painter {
     watches: Vec<Box<FrameWatch>>,
     script: VecDeque<(&'static str, Option<Act>)>,
     turns: usize,
+    /// By when the act must be done that is waited for.
+    deadline: Option<Instant>,
+    /// Why the script ended early.
+    failure: Option<String>,
 }
 
 impl Painter {
@@ -472,7 +504,7 @@ impl Painter {
             return;
         };
         self.painted.after.set(name);
-        let mut waits = false;
+        let mut waits = None;
         match act {
             Some(Act::Client(driven)) => {
                 if self.turns == 0 && driven.waiting.replace(true) {
@@ -481,7 +513,14 @@ impl Painter {
                 if driven.done.try_recv().is_ok() || driven.client.has_ended() {
                     *act = None;
                 } else {
-                    waits = true;
+                    waits = Some("the client is stuck".to_owned());
+                }
+            }
+            Some(Act::Until(condition)) => {
+                let outputs: Vec<_> = self.watches.iter().map(|w| (w.output, w.id)).collect();
+                match condition(runtime, &outputs) {
+                    Ok(()) => *act = None,
+                    Err(why) => waits = Some(why),
                 }
             }
             Some(Act::Do(_)) => {
@@ -502,7 +541,19 @@ impl Painter {
             None => {}
         }
         self.turns += 1;
-        if !waits && self.turns > 40 {
+        if let Some(why) = waits {
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| Instant::now() + common::IO_TIMEOUT);
+            if Instant::now() >= deadline {
+                // A panic here would have to go through the event loop.
+                self.failure = Some(format!("{name}: {why}"));
+                self.script.clear();
+            }
+        } else if self.deadline.take().is_some() {
+            // What came of it is painted in the turns from here on.
+            self.turns = 1;
+        } else if self.turns > 40 {
             self.turns = 0;
             self.script.pop_front();
         }
@@ -549,9 +600,9 @@ impl Server<'_> {
         if driven.waiting.replace(true) {
             driven.go.send(()).expect("the client waits");
         }
-        let deadline = std::time::Instant::now() + common::IO_TIMEOUT;
+        let deadline = Instant::now() + common::IO_TIMEOUT;
         while driven.done.try_recv().is_err() && !driven.client.has_ended() {
-            assert!(std::time::Instant::now() < deadline, "the client is stuck");
+            assert!(Instant::now() < deadline, "the client is stuck");
             turn(self);
         }
         // For a disconnect, which nothing answers.
@@ -569,9 +620,9 @@ impl Server<'_> {
 
     /// Run until the locker was told that the session is locked.
     fn until_locked(&mut self) {
-        let deadline = std::time::Instant::now() + common::IO_TIMEOUT;
+        let deadline = Instant::now() + common::IO_TIMEOUT;
         while !self.runtime.rt_debug_locked_sent() {
-            assert!(std::time::Instant::now() < deadline, "never told");
+            assert!(Instant::now() < deadline, "never told");
             self.run();
         }
     }
@@ -688,6 +739,50 @@ fn a_transient_seat_request_destroyed_between_runs_cannot_be_answered() {
             driven.client.join().expect("client");
         });
     }
+}
+
+/// Ask for a transient seat, and wait for the answer without sending anything
+/// that would have the server take another turn.
+fn ask_and_listen(conn: Connection, _: &Steps) -> Client {
+    let (globals, mut queue) = registry_queue_init::<Client>(&conn).expect("registry");
+    let qh = queue.handle();
+    let mut state = Client::default();
+    let manager: ext_transient_seat_manager_v1::ExtTransientSeatManagerV1 =
+        globals.bind(&qh, 1..=1, ()).expect("transient seats");
+    let _request = manager.create(&qh, ());
+    queue.flush().expect("flush");
+    let deadline = Instant::now() + common::IO_TIMEOUT / 4;
+    while state.ready.is_none() && Instant::now() < deadline {
+        if let Some(guard) = queue.prepare_read() {
+            // Nothing may have come yet.
+            let _ = guard.read();
+        }
+        queue.dispatch_pending(&mut state).expect("dispatch");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    state
+}
+
+/// What `should_stop` causes reaches the clients before the loop waits again.
+#[test]
+fn an_answer_from_should_stop_is_sent_at_once() {
+    with_server(|mut server| {
+        // Let the outputs come to rest, so that nothing of theirs wakes the loop.
+        server.run();
+        without_a_frame(&mut server);
+        let driven = Rc::new(server.spawn(ask_and_listen));
+        server.app.answer_late = true;
+        server.app.until_gone = Some(driven.clone());
+        server
+            .backend
+            .run_all(server.display, &mut server.app, server.runtime, Until::Stop)
+            .expect("run_all");
+        server.app.until_gone = None;
+        assert_eq!(server.app.answers, [TransientSeatAnswer::Answered]);
+        let driven = Rc::into_inner(driven).expect("the last one");
+        let client = driven.client.join().expect("client");
+        assert!(client.ready.is_some(), "never told");
+    });
 }
 
 #[test]
@@ -943,8 +1038,8 @@ fn no_other_locker_is_let_in_while_the_first_one_lives() {
 /// Take turns with no frame painted for longer than another one is asked for.
 fn without_a_frame(server: &mut Server<'_>) {
     server.app.skip_frames = usize::MAX;
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
-    while std::time::Instant::now() < end {
+    let end = Instant::now() + std::time::Duration::from_millis(300);
+    while Instant::now() < end {
         server.run();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -1003,6 +1098,79 @@ fn a_locker_is_told_after_a_frame_that_was_discarded() {
         server.until_next_step(&driven, Server::run);
         assert!(driven.client.join().expect("client").locked);
     });
+}
+
+impl Server<'_> {
+    /// Run until the lock is on every screen.
+    fn until_presented(&mut self) {
+        let deadline = Instant::now() + common::IO_TIMEOUT;
+        while !self.runtime.session_lock_is_presented() {
+            assert!(Instant::now() < deadline, "never presented");
+            self.run();
+        }
+        self.run();
+    }
+}
+
+/// The handler is told when the session lock is on every screen that is on, and
+/// when it is not any more, whether there is a locker or not. A frame that was
+/// discarded is followed by another one after the locker was told, too.
+#[test]
+fn the_handler_is_told_when_the_lock_is_on_every_screen() {
+    for dies in [false, true] {
+        with_server(|mut server| {
+            server.run();
+            assert!(!server.runtime.session_lock_is_presented(), "not locked");
+            let driven = server.spawn(move |conn, steps| lock_screen(conn, steps, false, dies));
+            for _ in 0..3 {
+                server.until_next_step(&driven, Server::run);
+            }
+            server.until_presented();
+            assert!(server.runtime.rt_debug_locked_sent());
+            assert_eq!(server.app.presented, [true]);
+            if dies {
+                server.until_next_step(&driven, Server::run);
+                assert!(server.runtime.session_lock_is_presented());
+            }
+
+            let output = server.runtime.rt_debug_known_outputs()[0];
+            turn_on(output, false);
+            assert!(server.runtime.session_lock_is_presented(), "nothing is on");
+            server.run();
+            assert_eq!(server.app.presented, [true]);
+            server.app.discard = true;
+            without_a_frame(&mut server);
+            turn_on(output, true);
+            assert!(!server.runtime.session_lock_is_presented());
+            without_a_frame(&mut server);
+            assert_eq!(server.app.presented, [true, false]);
+            server.app.skip_frames = 0;
+            server.until_presented();
+            assert!(!server.app.discard);
+            assert_eq!(server.app.presented, [true, false, true]);
+
+            server.app.skip_frames = usize::MAX;
+            server.hotplug();
+            without_a_frame(&mut server);
+            assert_eq!(server.app.presented, [true, false, true, false]);
+            server.app.skip_frames = 0;
+            server.until_presented();
+            assert_eq!(server.app.presented, [true, false, true, false, true]);
+            assert_eq!(server.app.locks, [true]);
+            server.app.presented.clear();
+
+            if !dies {
+                // The next run tells of what comes between two.
+                server.until_next_step(&driven, Server::between_runs);
+                assert!(!server.runtime.session_lock_is_presented());
+                assert!(server.app.presented.is_empty());
+                server.run();
+                assert_eq!(server.app.presented, [false]);
+                assert_eq!(server.app.locks, [true, false]);
+            }
+            driven.client.join().expect("client");
+        });
+    }
 }
 
 #[test]
@@ -1098,11 +1266,14 @@ impl Server<'_> {
             watches: Vec::new(),
             script,
             turns: 0,
+            deadline: None,
+            failure: None,
         });
         self.backend
             .run_all(self.display, &mut self.app, self.runtime, Until::Stop)
             .expect("run_all");
-        self.app.painter = None;
+        let painter = self.app.painter.take().expect("put there");
+        assert_eq!(painter.failure, None);
         self.runtime.remove_fd(source).expect("still there");
         painted.frames.take()
     }
@@ -1380,8 +1551,8 @@ fn a_locker_does_not_wait_for_an_output_that_is_off_or_gone() {
                 let driven = server.spawn(lock_and_wait);
                 server.until_next_step(&driven, Server::run);
                 if case != "off before" {
-                    let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
-                    while std::time::Instant::now() < end {
+                    let end = Instant::now() + std::time::Duration::from_millis(300);
+                    while Instant::now() < end {
                         server.run();
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
@@ -1473,7 +1644,7 @@ struct LockedScreen {
     role: ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
 }
 
-const COLOURS: [u32; 3] = [0x00_ff00, 0x00_00ff, 0x00_ffff];
+const COLOURS: [u32; 4] = [0x00_ff00, 0x00_00ff, 0x00_ffff, 0x00_7f7f];
 
 impl Locker {
     fn show_on(&mut self, registry: &wl_registry::WlRegistry, global: u32) {
@@ -1655,7 +1826,17 @@ fn run_locker(conn: Connection, steps: &Steps, shared: Arc<Mutex<Shared>>) -> Cl
         state.show_on(globals.registry(), global.name);
     }
     let mut told = false;
-    while !told || steps.go.try_recv().is_err() {
+    let deadline = Instant::now() + common::IO_TIMEOUT;
+    loop {
+        if told {
+            match steps.go.try_recv() {
+                Ok(()) => break,
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => panic!("the server is gone"),
+            }
+        } else {
+            assert!(Instant::now() < deadline, "never told");
+        }
         if state.shared.lock().expect("sound").stuck {
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
@@ -1687,6 +1868,62 @@ fn run_locker(conn: Connection, steps: &Steps, shared: Arc<Mutex<Shared>>) -> Cl
     }
 }
 
+/// That the lock surface on the output of this number has the keyboard.
+fn keys_at(on: usize) -> Condition {
+    Box::new(move |runtime, outputs| {
+        let at = runtime.output_layout_box(outputs[on].1);
+        let at = at.map(|(x, y, ..)| (x, y));
+        let keys = runtime.keyboard_focus_position();
+        expect(keys.is_some() && keys == at, || {
+            format!("the keys go to {keys:?}, not {at:?}")
+        })
+    })
+}
+
+/// Where outputs overlap, the newest lock surface is on top, and that is the one
+/// that the user types into.
+#[test]
+fn the_topmost_lock_surface_has_the_keyboard() {
+    with_server(|mut server| {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let theirs = shared.clone();
+        let driven = Rc::new(server.spawn(|conn, steps| run_locker(conn, steps, theirs)));
+        let mut script = VecDeque::new();
+        let mut act = |name, act| script.push_back((name, Some(act)));
+        act("start", Act::Client(driven.clone()));
+        for _ in 0..3 {
+            act(
+                "plug in",
+                Act::Do(Box::new(|_, outputs| plug_in(outputs[0].0))),
+            );
+        }
+        act(
+            "place",
+            Act::Do(Box::new(|runtime, outputs| {
+                for (output, x) in outputs.iter().zip([0, 200, 5000, 9000]) {
+                    runtime.set_output_position(output.1, x, x / 2);
+                }
+            })),
+        );
+        act("lock", Act::Client(driven.clone()));
+        act("the second is over the first", Act::Until(keys_at(1)));
+        act(
+            "press",
+            Act::Do(Box::new(|runtime, _| {
+                let down = runtime.inject_touch_down(5005.0, 2505.0, 1, 0);
+                down.expect("on a surface");
+                runtime.inject_touch_up(1, 0);
+            })),
+        );
+        act("pressed", Act::Until(keys_at(2)));
+        act("unplug", Act::Unplug(2));
+        act("the second is over the first still", Act::Until(keys_at(1)));
+        act("unlock", Act::Client(driven.clone()));
+        server.paint(script);
+        assert!(!server.runtime.is_session_locked());
+    });
+}
+
 /// Each lock surface is on its own output, wherever that is and whatever size
 /// it has there, and stays so while the outputs change. What the user does on
 /// one reaches the surface there, keys included.
@@ -1709,8 +1946,9 @@ fn every_output_shows_its_own_lock_surface() {
         );
         script.push_back(("lock", Some(Act::Client(driven.clone()))));
 
-        // Look at the sizes asked for, and have the output `on` pressed.
-        let look = |on: usize, there: &'static [usize]| -> Change {
+        // Wait for the right sizes to be asked for, and have the output `on`
+        // pressed.
+        let look = |on: usize, there: &'static [usize]| -> Condition {
             let shared = shared.clone();
             Box::new(move |runtime, outputs| {
                 let mut shared = shared.lock().expect("sound");
@@ -1720,7 +1958,10 @@ fn every_output_shows_its_own_lock_surface() {
                 };
                 for number in there {
                     let (.., width, height) = bounds(*number);
-                    assert_eq!(shared.sizes[*number], (width, height), "{number}");
+                    let size = shared.sizes.get(*number);
+                    expect(size == Some(&(width, height)), || {
+                        format!("{number} was asked for {size:?}, not {width}x{height}")
+                    })?;
                 }
                 let all: Vec<_> = there.iter().map(|number| bounds(*number)).collect();
                 let left = all.iter().map(|b| b.0).min().expect("some");
@@ -1735,28 +1976,28 @@ fn every_output_shows_its_own_lock_surface() {
                     (right - left) as u32,
                     (bottom - top) as u32,
                 ));
+                Ok(())
             })
         };
-        let keys_at = |on: usize| -> Change {
-            Box::new(move |runtime, outputs| {
-                let (x, y, ..) = runtime.output_layout_box(outputs[on].1).expect("shown");
-                assert_eq!(runtime.keyboard_focus_position(), Some((x, y)), "{on}");
-            })
-        };
-        let pressed = |on: usize| -> Change {
+        let pressed = |on: usize| -> Condition {
             let shared = shared.clone();
-            let keys = keys_at(on);
+            let mut keys = keys_at(on);
             Box::new(move |runtime, outputs| {
-                assert_eq!(shared.lock().expect("sound").pressed, Some(on));
-                keys(runtime, outputs);
+                let pressed = shared.lock().expect("sound").pressed;
+                expect(pressed == Some(on), || {
+                    format!("{pressed:?} was pressed, not {on}")
+                })?;
+                keys(runtime, outputs)
             })
         };
         let stuck = |stuck| -> Change {
             let shared = shared.clone();
             Box::new(move |_, _| shared.lock().expect("sound").stuck = stuck)
         };
-        let mut act = |name, act: Change| script.push_back((name, Some(Act::Do(act))));
-        act("look", keys_at(0));
+        script.push_back(("look", Some(Act::Until(keys_at(0)))));
+        // The client shows on both by the time that it presses on one.
+        script.push_back(("look", Some(Act::Until(look(0, &[0, 1])))));
+        script.push_back(("look", Some(Act::Until(pressed(0)))));
         let changes: [(&'static str, Change); 7] = [
             (
                 "scale 2",
@@ -1825,38 +2066,39 @@ fn every_output_shows_its_own_lock_surface() {
         ];
         for (name, change) in changes {
             // What is painted before the locker catches up is in the frames.
-            act("look", stuck(true));
-            act(name, change);
-            act("look", stuck(false));
-            act("look", look(1, &[0, 1]));
-            act("look", pressed(1));
+            let mut act = |name, act| script.push_back((name, Some(act)));
+            act("look", Act::Do(stuck(true)));
+            act(name, Act::Do(change));
+            act("look", Act::Do(stuck(false)));
+            act("look", Act::Until(look(1, &[0, 1])));
+            act("look", Act::Until(pressed(1)));
         }
-        act("look", look(0, &[0, 1]));
-        act("look", pressed(0));
+        let mut act = |name, act| script.push_back((name, Some(act)));
+        act("look", Act::Until(look(0, &[0, 1])));
+        act("look", Act::Until(pressed(0)));
         // As a button press does, so does a touch.
         act(
             "look",
-            Box::new(|runtime, outputs| {
+            Act::Do(Box::new(|runtime, outputs| {
                 let (x, y, ..) = runtime.output_layout_box(outputs[1].1).expect("shown");
                 let (x, y) = (f64::from(x + 5), f64::from(y + 5));
                 runtime.inject_touch_down(x, y, 1, 0).expect("on a surface");
                 runtime.inject_touch_up(1, 0);
-            }),
+            })),
         );
-        act("look", keys_at(1));
-        act("look", look(0, &[0, 1]));
-        act("look", pressed(0));
-        act("look", look(1, &[0, 1]));
-        act("look", pressed(1));
-        script.push_back(("unplug", Some(Act::Unplug(1))));
-        let mut act = |name, act: Change| script.push_back((name, Some(Act::Do(act))));
-        act("look", keys_at(0));
+        act("look", Act::Until(keys_at(1)));
+        act("look", Act::Until(look(0, &[0, 1])));
+        act("look", Act::Until(pressed(0)));
+        act("look", Act::Until(look(1, &[0, 1])));
+        act("look", Act::Until(pressed(1)));
+        act("unplug", Act::Unplug(1));
+        act("look", Act::Until(keys_at(0)));
         act(
             "plug in again",
-            Box::new(|_, outputs| plug_in(outputs[0].0)),
+            Act::Do(Box::new(|_, outputs| plug_in(outputs[0].0))),
         );
-        act("look", look(2, &[0, 2]));
-        act("look", pressed(2));
+        act("look", Act::Until(look(2, &[0, 2])));
+        act("look", Act::Until(pressed(2)));
         script.push_back(("unlock", Some(Act::Client(driven.clone()))));
 
         let frames = server.paint(script);

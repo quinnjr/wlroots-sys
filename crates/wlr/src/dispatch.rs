@@ -348,6 +348,10 @@ pub(crate) enum Event {
     /// transition that actually happened.
     SessionLockChanged(bool),
 
+    /// Whether every output that is on shows the session lock changed, since the
+    /// handler was last told. Emitted between two turns of the loop.
+    SessionLockPresented(bool),
+
     /// A client asked to change the cursor image via
     /// `wp_cursor_shape_device_v1.set_shape`. Carries the device kind, the
     /// serial the client supplied, and the requested shape — all read at

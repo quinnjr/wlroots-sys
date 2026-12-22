@@ -2360,6 +2360,7 @@ impl<'d> Backend<'d> {
                 // EINTR: a signal landed mid-poll; retry with the same
                 // timeout.
             }
+            deliver_lock_presented(&session);
             // Again as long as a grab ended: its handler may have left something
             // to do, and flushing can end one too, by ending a client.
             loop {
@@ -2420,6 +2421,11 @@ impl<'d> Backend<'d> {
             unsafe {
                 let deliver = session.deliver;
                 session.dispatcher.deliver_deferred(&session, deliver);
+            }
+            // Or before the wait for the next turn: a client that waits for one
+            // of these events would send nothing that ends it.
+            if let Some(display) = display {
+                display.flush_clients();
             }
             if stop {
                 return Ok(());
@@ -3611,6 +3617,7 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
             session.runtime.inner.told_locked.set(locked);
             state.session_lock_changed(locked);
         }
+        Event::SessionLockPresented(presented) => state.session_lock_presented(presented),
         Event::RequestSetShape(device, serial, shape) => {
             state.request_set_shape(device, serial, shape)
         }
@@ -5210,6 +5217,24 @@ fn deliver_grab_end<S>(session: &Session<'_, S>) -> bool {
     true
 }
 
+/// Tell the handler whether the session lock is on every screen, if that is news
+/// to it.
+///
+/// Not as it changes: the runtime's own watches hear of that, which know of no
+/// run. Whatever changes it wakes the loop, so the run need not look again
+/// before it waits: an output that is on and has yet to present has a timer.
+fn deliver_lock_presented<S>(session: &Session<'_, S>) {
+    let runtime = session.runtime;
+    let presented = runtime.session_lock_is_presented();
+    if runtime.inner.told_presented.replace(presented) == presented {
+        return;
+    }
+    let deliver = session.deliver;
+    let event = Event::SessionLockPresented(presented);
+    // SAFETY: `session` outlives the call, and no handler is running.
+    unsafe { session.dispatcher.emit(session, event, deliver) };
+}
+
 /// Honors a client's request to start a drag-and-drop operation. wlroots
 /// hands this listener a `wlr_drag` already built (by
 /// `wlr_data_device_manager`/`wlr_primary_selection`) but not yet armed; the
@@ -5234,10 +5259,11 @@ unsafe extern "C" fn on_request_start_drag<S: Handlers>(
         let event = data.cast::<sys::wlr_seat_request_start_drag_event>();
         // A drag would keep the keys and the pointer from the lock screen.
         if (*session).runtime.is_session_locked() {
-            sys::wlr_data_source_destroy((*(*event).drag).source);
+            refuse_drag((*event).drag);
             return;
         }
         let Some(seat) = (*session).runtime.seat_ptr() else {
+            refuse_drag((*event).drag);
             return;
         };
         let seat = seat.as_ptr();
@@ -5258,9 +5284,35 @@ unsafe extern "C" fn on_request_start_drag<S: Handlers>(
             return;
         }
         // Neither grab validated: the serial is invalid, so the drag never
-        // starts. This is not an error, but the client waits for its end:
-        // destroying the source says so, and frees the drag.
-        sys::wlr_data_source_destroy((*(*event).drag).source);
+        // starts. This is not an error.
+        refuse_drag((*event).drag);
+    }
+}
+
+/// End a drag that was asked for and is not to start, and free it.
+///
+/// Destroying its source does so, and tells the client, which waits for the
+/// end. A client may leave the source out, for a drag within itself; then
+/// nothing else would ever free the drag. The cancel of its grab does no more
+/// than that, as the grab is on no seat: wlroots ends grabs only for a drag that
+/// was started.
+///
+/// # Safety
+///
+/// `drag` must be live and not started, and is freed.
+unsafe fn refuse_drag(drag: *mut sys::wlr_drag) {
+    // SAFETY: by the contract. `wlr_drag_create` sets the grab's interface, and
+    // its `data` to the drag.
+    unsafe {
+        let source = (*drag).source;
+        if !source.is_null() {
+            sys::wlr_data_source_destroy(source);
+            return;
+        }
+        let grab = &raw mut (*drag).keyboard_grab;
+        if let Some(cancel) = (*(*grab).interface).cancel {
+            cancel(grab);
+        }
     }
 }
 
@@ -8497,7 +8549,7 @@ unsafe extern "C" fn on_watched_session_unlock(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: linked by `on_new_session_lock`, whose `session` is the runtime
+    // SAFETY: linked by `take_session_lock`, whose `session` is the runtime
     // that holds the registration, and so is live.
     unsafe {
         let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
@@ -8651,7 +8703,6 @@ unsafe extern "C" fn on_known_output_destroy(
         runtime.inner.forget_known_output(l as usize);
         // It may have been the last one that a locker waited for.
         runtime.send_locked_if_presented();
-        runtime.ask_for_locked_frames();
     }
 }
 
@@ -8855,7 +8906,7 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: linked by `on_new_session_lock` into a live
+    // SAFETY: linked by `follow_session_lock` into a live
     // `wlr_session_lock_v1.events.unlock`, whose `session` is the paired
     // `*const Session<'_, S>`. `_data` unused — the active lock is already
     // recorded on the runtime.
@@ -8897,8 +8948,8 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
 ///   (now blank — the dead client's surface trees are dropped, but input is
 ///   still refused to every normal client by the focus/hit-test gates), and
 ///   `session_lock_changed(false)` is **never** fired. A subsequent
-///   `on_new_session_lock` may take over and eventually unlock. This is what
-///   keeps the screen locked when a lock screen crashes; it is reviewed
+///   lock may take over, by [`take_session_lock`], and eventually unlock. This
+///   is what keeps the screen locked when a lock screen crashes; it is reviewed
 ///   adversarially and must not be weakened.
 ///
 /// The runtime's own watch has forgotten the lock already, and never touches
@@ -8907,11 +8958,11 @@ unsafe extern "C" fn on_session_lock_destroy<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: linked by `on_new_session_lock` into this lock's own
+    // SAFETY: linked by `follow_session_lock` into this lock's own
     // `events.destroy`; the lock is still live memory for this emission.
     // wlroots emits this signal with a **null** `data`, so identity comes from
     // `l` — the address of this handler's own listener, under which
-    // `on_new_session_lock` keyed the `session_locks` entry — not from the
+    // `follow_session_lock` keyed the `session_locks` entry — not from the
     // object pointer.
     unsafe {
         let bound = bound_of(l);
@@ -13541,6 +13592,7 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         // (`Backend::register_toplevel_and_input` is `run_all`'s hook; `run`
         // uses `no_extra`), so this cannot be produced on this path.
         | Event::SessionLockChanged(..)
+        | Event::SessionLockPresented(..)
         // Unreachable: `run` never registers a cursor-shape, xdg-activation,
         // gamma-control, power, ext-workspace or any other `run_all`-only
         // manager either, for the same reason as the session lock manager above
