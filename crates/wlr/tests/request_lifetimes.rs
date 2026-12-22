@@ -9,17 +9,19 @@
 mod common;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use common::client::ClientThread;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{
@@ -32,6 +34,9 @@ use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
 use wlr::{
     ActivationToken, ActivationTokenHandle, Backend, Display, Runtime, ToplevelId,
     TransientSeatAnswer, TransientSeatId, Until,
@@ -192,6 +197,8 @@ struct App {
     locks: Vec<bool>,
     /// Paints the outputs, and looks at what is painted.
     painter: Option<Painter>,
+    /// Paint with the one call or the other.
+    by_scene_output: bool,
 }
 
 impl wlr::OutputHandler for App {
@@ -210,7 +217,14 @@ impl wlr::OutputHandler for App {
     fn frame(&mut self, output: &wlr::Output<'_>) {
         if self.painter.is_some() {
             let screen = self.screen.as_ref().expect("a runtime");
-            screen.commit_output(output).expect("commit");
+            if self.by_scene_output {
+                let scene_output = screen.scene_output(output.id()).expect("in the scene");
+                screen
+                    .commit_scene_output(scene_output, &wlr::SceneOutputStateOptions::new())
+                    .expect("commit");
+            } else {
+                screen.commit_output(output).expect("commit");
+            }
         }
     }
 }
@@ -272,8 +286,17 @@ struct Frame {
     /// What the script had done last.
     after: &'static str,
     output: usize,
-    /// Whether anything of the desktop, which is red, is in it.
-    desktop: bool,
+    /// How many pixels of each colour, `0xrrggbb`.
+    colours: BTreeMap<u32, usize>,
+}
+
+const DESKTOP: u32 = 0xff_0000;
+
+impl Frame {
+    /// Whether anything of the desktop is in it.
+    fn desktop(&self) -> bool {
+        self.colours.contains_key(&DESKTOP)
+    }
 }
 
 #[derive(Default)]
@@ -311,30 +334,40 @@ unsafe extern "C" fn on_painted(l: *mut wlr_sys::wl_listener, data: *mut std::ff
             &raw mut format,
             &raw mut stride,
         ));
-        let mut desktop = false;
+        let mut colours = BTreeMap::new();
         for y in 0..(*buffer).height as usize {
             let row = pixels.cast::<u8>().add(y * stride).cast::<u32>();
             for x in 0..(*buffer).width as usize {
-                desktop |= row.add(x).read() & 0x00ff_ffff != 0;
+                *colours.entry(row.add(x).read() & 0xff_ffff).or_insert(0) += 1;
             }
         }
         wlr_sys::wlr_buffer_end_data_ptr_access(buffer);
         watch.painted.frames.borrow_mut().push(Frame {
             after: watch.painted.after.get(),
             output: watch.number,
-            desktop,
+            colours,
         });
+    }
+}
+
+impl FrameWatch {
+    /// Hear no more, as before the output goes.
+    fn unlink(&mut self) {
+        let own = &raw mut self.listener.link;
+        // SAFETY: linked by `Painter::watch` while the output is live, or else
+        // to itself, which is left so.
+        unsafe {
+            (*(*own).prev).next = (*own).next;
+            (*(*own).next).prev = (*own).prev;
+            (*own).prev = own;
+            (*own).next = own;
+        }
     }
 }
 
 impl Drop for FrameWatch {
     fn drop(&mut self) {
-        // SAFETY: linked by `Painter::watch`, and dropped before the output.
-        unsafe {
-            let link = &self.listener.link;
-            (*link.prev).next = link.next;
-            (*link.next).prev = link.prev;
-        }
+        self.unlink();
     }
 }
 
@@ -344,6 +377,8 @@ enum Act {
     /// Have the client go on to its next step, or its end.
     Client(Rc<Driven>),
     Do(Change),
+    /// Unplug the output of this number.
+    Unplug(usize),
 }
 
 /// Takes a script through one run, some turns for each act.
@@ -411,6 +446,15 @@ impl Painter {
                     let outputs: Vec<_> = self.watches.iter().map(|w| (w.output, w.id)).collect();
                     act(runtime, &outputs);
                 }
+            }
+            Some(Act::Unplug(number)) => {
+                let watch = &mut self.watches[*number];
+                watch.unlink();
+                // SAFETY: live until now, and not used after this.
+                unsafe { wlr_sys::wlr_output_destroy(watch.output) };
+                // Another one may come to be in its place.
+                watch.output = std::ptr::null_mut();
+                *act = None;
             }
             None => {}
         }
@@ -519,6 +563,9 @@ fn with_server(test: impl FnOnce(Server<'_>)) {
     runtime
         .create_xdg_activation_manager(&display)
         .expect("activation");
+    runtime
+        .create_virtual_pointer_manager(&display)
+        .expect("virtual pointer");
     test(Server {
         display: &display,
         backend: &backend,
@@ -928,6 +975,29 @@ fn a_token_dropped_by_the_handler_told_of_its_redemption_is_destroyed_once() {
     });
 }
 
+impl Server<'_> {
+    /// Take `script` through one run. Returns every frame of every output.
+    fn paint(&mut self, script: VecDeque<(&'static str, Option<Act>)>) -> Vec<Frame> {
+        // Always ready, so that the run goes on.
+        let (cue, mut end) = UnixStream::pair().expect("socket pair");
+        end.write_all(&[0]).expect("write");
+        let source = self.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
+        let painted = Rc::new(Painted::default());
+        self.app.painter = Some(Painter {
+            painted: painted.clone(),
+            watches: Vec::new(),
+            script,
+            turns: 0,
+        });
+        self.backend
+            .run_all(self.display, &mut self.app, self.runtime, Until::Stop)
+            .expect("run_all");
+        self.app.painter = None;
+        self.runtime.remove_fd(source).expect("still there");
+        painted.frames.take()
+    }
+}
+
 /// Commit a state of `output` that `set` fills in.
 fn change(output: *mut wlr_sys::wlr_output, set: impl FnOnce(*mut wlr_sys::wlr_output_state)) {
     let mut state = std::mem::MaybeUninit::<wlr_sys::wlr_output_state>::uninit();
@@ -1004,12 +1074,14 @@ fn change_outputs(script: &mut VecDeque<(&'static str, Option<Act>)>) {
 /// show on them, shows on them, or is gone.
 #[test]
 fn no_output_paints_the_desktop_while_the_session_is_locked() {
-    for steps in [
-        &["lock"][..],
-        &["lock", "show", "paint"],
-        &["lock", "show", "paint", "die"],
+    for (steps, by_scene_output) in [
+        (&["lock"][..], false),
+        (&["lock"], true),
+        (&["lock", "show", "paint"], false),
+        (&["lock", "show", "paint", "die"], false),
     ] {
         with_server(|mut server| {
+            server.app.by_scene_output = by_scene_output;
             let red = [1.0, 0.0, 0.0, 1.0];
             let desktop = server.runtime.add_rect(20_000, 20_000, red).expect("rect");
             server
@@ -1038,22 +1110,8 @@ fn no_output_paints_the_desktop_while_the_session_is_locked() {
                 }))),
             ));
             script.push_back(("end", None));
-            let (cue, mut end) = UnixStream::pair().expect("socket pair");
-            end.write_all(&[0]).expect("write");
-            server.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
-            let painted = Rc::new(Painted::default());
-            server.app.painter = Some(Painter {
-                painted: painted.clone(),
-                watches: Vec::new(),
-                script,
-                turns: 0,
-            });
-            server
-                .backend
-                .run_all(server.display, &mut server.app, server.runtime, Until::Stop)
-                .expect("run_all");
+            let frames = server.paint(script);
             assert!(server.runtime.is_session_locked());
-            let frames = painted.frames.borrow();
             let mut seen: Vec<Frame> = Vec::new();
             for frame in frames.iter() {
                 if !seen.contains(frame) {
@@ -1062,10 +1120,12 @@ fn no_output_paints_the_desktop_while_the_session_is_locked() {
             }
             let (before, locked): (Vec<_>, Vec<_>) =
                 seen.into_iter().partition(|frame| frame.after == "start");
-            assert!(before.iter().any(|frame| frame.desktop), "{before:?}");
-            let exposed: Vec<_> = locked.iter().filter(|frame| frame.desktop).collect();
+            assert!(before.iter().any(|frame| frame.desktop()), "{before:?}");
+            let exposed: Vec<_> = locked.iter().filter(|frame| frame.desktop()).collect();
             assert!(exposed.is_empty(), "{steps:?}: {exposed:#?}");
-            for name in ["resize", "rescale", "move", "enable", "plug in", "raise"] {
+            for name in [
+                "lock", "resize", "rescale", "move", "enable", "plug in", "raise",
+            ] {
                 assert!(locked.iter().any(|frame| frame.after == name), "{name}");
             }
         });
@@ -1083,24 +1143,10 @@ fn the_desktop_is_painted_again_after_an_unlock() {
         for step in ["lock", "show", "paint", "unlock"] {
             script.push_back((step, Some(Act::Client(driven.clone()))));
         }
-        let (cue, mut end) = UnixStream::pair().expect("socket pair");
-        end.write_all(&[0]).expect("write");
-        server.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
-        let painted = Rc::new(Painted::default());
-        server.app.painter = Some(Painter {
-            painted: painted.clone(),
-            watches: Vec::new(),
-            script,
-            turns: 0,
-        });
-        server
-            .backend
-            .run_all(server.display, &mut server.app, server.runtime, Until::Stop)
-            .expect("run_all");
+        let frames = server.paint(script);
         assert!(!server.runtime.is_session_locked());
-        let frames = painted.frames.borrow();
         let last = frames.last().expect("painted");
-        assert!(last.after == "unlock" && last.desktop, "{last:?}");
+        assert!(last.after == "unlock" && last.desktop(), "{last:?}");
     });
 }
 
@@ -1146,8 +1192,8 @@ fn a_lock_asked_for_between_runs_is_taken() {
     });
 }
 
-/// wlroots asserts that nothing listens to the lock manager or an output when
-/// they go.
+/// wlroots asserts that nothing listens to the lock manager or the output layout
+/// when they go.
 #[test]
 fn a_runtime_may_outlive_the_display_of_its_lock_manager() {
     let _serial = common::headless_guard();
@@ -1155,9 +1201,12 @@ fn a_runtime_may_outlive_the_display_of_its_lock_manager() {
     common::isolated_runtime_dir();
     let runtime = Runtime::new().expect("runtime");
     let display = Display::new().expect("display");
+    let backend = Backend::autocreate(&display.event_loop()).expect("backend");
+    runtime.init_graphics(&display, &backend).expect("graphics");
     runtime
         .create_session_lock_manager(&display)
         .expect("session lock");
+    drop(backend);
     drop(display);
     assert!(!runtime.is_session_locked());
 }
@@ -1276,4 +1325,454 @@ fn a_locker_does_not_wait_while_every_output_is_off() {
             });
         }
     }
+}
+
+/// What the test and [`Locker`] tell each other.
+#[derive(Default)]
+struct Shared {
+    /// The size asked for on each output, in the order that they came in.
+    sizes: Vec<(i32, i32)>,
+    /// Where to point at and press, in the whole layout, and its extent.
+    press: Option<(u32, u32, u32, u32)>,
+    /// The output whose surface was pressed on last.
+    pressed: Option<usize>,
+    /// Have the locker do nothing.
+    stuck: bool,
+}
+
+/// A lock screen that shows on every output there is, in another colour each,
+/// for as long as it is there.
+struct Locker {
+    qh: QueueHandle<Self>,
+    lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    screens: Vec<LockedScreen>,
+    locked: bool,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    pointed: Option<usize>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+struct LockedScreen {
+    global: u32,
+    _output: wl_output::WlOutput,
+    surface: wl_surface::WlSurface,
+    role: ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+}
+
+const COLOURS: [u32; 3] = [0x00_ff00, 0x00_00ff, 0x00_ffff];
+
+impl Locker {
+    fn show_on(&mut self, registry: &wl_registry::WlRegistry, global: u32) {
+        let (Some(lock), Some(compositor)) = (&self.lock, &self.compositor) else {
+            return;
+        };
+        let number = self.shared.lock().expect("sound").sizes.len();
+        self.shared.lock().expect("sound").sizes.push((0, 0));
+        let output = registry.bind(global, 1, &self.qh, ());
+        let surface = compositor.create_surface(&self.qh, ());
+        let role = lock.get_lock_surface(&surface, &output, &self.qh, number);
+        self.screens.push(LockedScreen {
+            global,
+            _output: output,
+            surface,
+            role,
+        });
+    }
+
+    fn paint(&self, number: usize, width: i32, height: i32) {
+        let path = common::shm_path_for("locker");
+        let len = width * height * 4;
+        let mut file = common::create_shm_backing(&path, len as u64);
+        let _ = std::fs::remove_file(&path);
+        let row = COLOURS[number]
+            .to_ne_bytes()
+            .repeat((width * height) as usize);
+        file.write_all(&row).expect("write");
+        let shm = self.shm.as_ref().expect("bound");
+        let pool = shm.create_pool(file.as_fd(), len, &self.qh, ());
+        let format = wl_shm::Format::Xrgb8888;
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, &self.qh, ());
+        let surface = &self.screens[number].surface;
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width, height);
+        surface.commit();
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Locker {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == "wl_output" => state.show_on(registry, name),
+            wl_registry::Event::GlobalRemove { name } => {
+                for screen in state.screens.iter().filter(|s| s.global == name) {
+                    screen.role.destroy();
+                    screen.surface.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for Locker {
+    fn event(
+        state: &mut Self,
+        _: &ext_session_lock_v1::ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.locked |= matches!(event, ext_session_lock_v1::Event::Locked);
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, usize> for Locker {
+    fn event(
+        state: &mut Self,
+        role: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        number: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            role.ack_configure(serial);
+            let size = (width as i32, height as i32);
+            state.shared.lock().expect("sound").sizes[*number] = size;
+            state.paint(*number, size.0, size.1);
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Locker {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            let points = capabilities
+                .into_result()
+                .is_ok_and(|c| c.contains(wl_seat::Capability::Pointer));
+            if points && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Locker {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { surface, .. } => {
+                state.pointed = state.screens.iter().position(|s| s.surface == surface);
+            }
+            wl_pointer::Event::Leave { .. } => state.pointed = None,
+            wl_pointer::Event::Button { .. } => {
+                state.shared.lock().expect("sound").pressed = state.pointed;
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Locker: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
+delegate_noop!(Locker: zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(Locker: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(Locker: wl_compositor::WlCompositor);
+delegate_noop!(Locker: ignore wl_surface::WlSurface);
+delegate_noop!(Locker: ignore wl_output::WlOutput);
+delegate_noop!(Locker: ignore wl_shm::WlShm);
+delegate_noop!(Locker: wl_shm_pool::WlShmPool);
+delegate_noop!(Locker: ignore wl_buffer::WlBuffer);
+
+/// Run a [`Locker`]: it locks at its first step, which ends once it is told that
+/// the session is locked, and unlocks at the next.
+fn run_locker(conn: Connection, steps: &Steps, shared: Arc<Mutex<Shared>>) -> Client {
+    steps.done.send(()).expect("the server is there");
+    steps.go.recv().expect("the server goes on");
+    let (globals, mut queue) = registry_queue_init::<Locker>(&conn).expect("registry");
+    let qh = queue.handle();
+    let manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 =
+        globals.bind(&qh, 1..=1, ()).expect("session lock");
+    let mut state = Locker {
+        qh: qh.clone(),
+        lock: Some(manager.lock(&qh, ())),
+        compositor: Some(globals.bind(&qh, 1..=5, ()).expect("compositor")),
+        shm: Some(globals.bind(&qh, 1..=1, ()).expect("shm")),
+        screens: Vec::new(),
+        locked: false,
+        seat: Some(globals.bind(&qh, 1..=5, ()).expect("wl_seat")),
+        pointer: None,
+        pointed: None,
+        shared,
+    };
+    let pointers: zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1 =
+        globals.bind(&qh, 1..=1, ()).expect("virtual pointer");
+    let mouse = pointers.create_virtual_pointer(state.seat.as_ref(), &qh, ());
+    let mut there = globals.contents().clone_list();
+    there.sort_by_key(|global| global.name);
+    for global in there.iter().filter(|g| g.interface == "wl_output") {
+        state.show_on(globals.registry(), global.name);
+    }
+    let mut told = false;
+    while !told || steps.go.try_recv().is_err() {
+        if state.shared.lock().expect("sound").stuck {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        let press = state.shared.lock().expect("sound").press.take();
+        if let Some((x, y, width, height)) = press {
+            mouse.motion_absolute(0, x, y, width, height);
+            mouse.frame();
+            for pressed in [
+                wl_pointer::ButtonState::Pressed,
+                wl_pointer::ButtonState::Released,
+            ] {
+                mouse.button(0, 0x110, pressed);
+                mouse.frame();
+            }
+        }
+        queue.roundtrip(&mut state).expect("no protocol error");
+        if state.locked && !told {
+            told = true;
+            steps.done.send(()).expect("the server is there");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    state.lock.take().expect("locked").unlock_and_destroy();
+    queue.roundtrip(&mut state).expect("no protocol error");
+    Client {
+        locked: state.locked,
+        ..Client::default()
+    }
+}
+
+/// Each lock surface is on its own output, wherever that is and whatever size
+/// it has there, and stays so while the outputs change. What the user does on
+/// one reaches the surface there, keys included.
+#[test]
+fn every_output_shows_its_own_lock_surface() {
+    with_server(|mut server| {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let theirs = shared.clone();
+        let driven = Rc::new(server.spawn(|conn, steps| run_locker(conn, steps, theirs)));
+        let mut script = VecDeque::new();
+        script.push_back(("start", Some(Act::Client(driven.clone()))));
+        let mut act = |name, act: Change| script.push_back((name, Some(Act::Do(act))));
+        act("plug in", Box::new(|_, outputs| plug_in(outputs[0].0)));
+        act(
+            "place",
+            Box::new(|runtime, outputs| {
+                runtime.set_output_position(outputs[0].1, 100, 50);
+                runtime.set_output_position(outputs[1].1, 2000, 300);
+            }),
+        );
+        script.push_back(("lock", Some(Act::Client(driven.clone()))));
+
+        // Look at the sizes asked for, and have the output `on` pressed.
+        let look = |on: usize, there: &'static [usize]| -> Change {
+            let shared = shared.clone();
+            Box::new(move |runtime, outputs| {
+                let mut shared = shared.lock().expect("sound");
+                let bounds = |number: usize| {
+                    let bounds = runtime.output_layout_box(outputs[number].1);
+                    bounds.expect("in the layout")
+                };
+                for number in there {
+                    let (.., width, height) = bounds(*number);
+                    assert_eq!(shared.sizes[*number], (width, height), "{number}");
+                }
+                let all: Vec<_> = there.iter().map(|number| bounds(*number)).collect();
+                let left = all.iter().map(|b| b.0).min().expect("some");
+                let top = all.iter().map(|b| b.1).min().expect("some");
+                let right = all.iter().map(|b| b.0 + b.2).max().expect("some");
+                let bottom = all.iter().map(|b| b.1 + b.3).max().expect("some");
+                let (x, y, width, height) = bounds(on);
+                shared.pressed = None;
+                shared.press = Some((
+                    (x + width / 2 - left) as u32,
+                    (y + height / 2 - top) as u32,
+                    (right - left) as u32,
+                    (bottom - top) as u32,
+                ));
+            })
+        };
+        let keys_at = |on: usize| -> Change {
+            Box::new(move |runtime, outputs| {
+                let (x, y, ..) = runtime.output_layout_box(outputs[on].1).expect("shown");
+                assert_eq!(runtime.keyboard_focus_position(), Some((x, y)), "{on}");
+            })
+        };
+        let pressed = |on: usize| -> Change {
+            let shared = shared.clone();
+            let keys = keys_at(on);
+            Box::new(move |runtime, outputs| {
+                assert_eq!(shared.lock().expect("sound").pressed, Some(on));
+                keys(runtime, outputs);
+            })
+        };
+        let stuck = |stuck| -> Change {
+            let shared = shared.clone();
+            Box::new(move |_, _| shared.lock().expect("sound").stuck = stuck)
+        };
+        let mut act = |name, act: Change| script.push_back((name, Some(Act::Do(act))));
+        act("look", keys_at(0));
+        let changes: [(&'static str, Change); 7] = [
+            (
+                "scale 2",
+                Box::new(|_, outputs| {
+                    // SAFETY: `change` hands out an initialised state, here and
+                    // below.
+                    change(outputs[1].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_scale(state, 2.0);
+                    });
+                }),
+            ),
+            (
+                "scale 1.5",
+                Box::new(|_, outputs| {
+                    change(outputs[1].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_scale(state, 1.5);
+                    });
+                }),
+            ),
+            (
+                "rotate",
+                Box::new(|_, outputs| {
+                    change(outputs[1].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_transform(
+                            state,
+                            wlr_sys::wl_output_transform::WL_OUTPUT_TRANSFORM_90,
+                        );
+                    });
+                }),
+            ),
+            (
+                "move",
+                Box::new(|runtime, outputs| {
+                    runtime.set_output_position(outputs[1].1, 3000, 1000);
+                }),
+            ),
+            (
+                "resize",
+                Box::new(|_, outputs| {
+                    change(outputs[1].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_custom_mode(state, 800, 600, 0);
+                    });
+                }),
+            ),
+            // The surface on the first one is still as wide as both.
+            (
+                "side by side",
+                Box::new(|runtime, outputs| {
+                    change(outputs[0].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_scale(state, 2.0);
+                    });
+                    runtime.set_output_position(outputs[1].1, 740, 50);
+                }),
+            ),
+            // The same the other way round, as the later surface is on top.
+            (
+                "swapped",
+                Box::new(|runtime, outputs| {
+                    change(outputs[1].0, |state| unsafe {
+                        wlr_sys::wlr_output_state_set_scale(state, 3.0);
+                    });
+                    runtime.set_output_position(outputs[0].1, 1000, 50);
+                    runtime.set_output_position(outputs[1].1, 800, 50);
+                }),
+            ),
+        ];
+        for (name, change) in changes {
+            // What is painted before the locker catches up is in the frames.
+            act("look", stuck(true));
+            act(name, change);
+            act("look", stuck(false));
+            act("look", look(1, &[0, 1]));
+            act("look", pressed(1));
+        }
+        act("look", look(0, &[0, 1]));
+        act("look", pressed(0));
+        // As a button press does, so does a touch.
+        act(
+            "look",
+            Box::new(|runtime, outputs| {
+                let (x, y, ..) = runtime.output_layout_box(outputs[1].1).expect("shown");
+                let (x, y) = (f64::from(x + 5), f64::from(y + 5));
+                runtime.inject_touch_down(x, y, 1, 0).expect("on a surface");
+                runtime.inject_touch_up(1, 0);
+            }),
+        );
+        act("look", keys_at(1));
+        act("look", look(0, &[0, 1]));
+        act("look", pressed(0));
+        act("look", look(1, &[0, 1]));
+        act("look", pressed(1));
+        script.push_back(("unplug", Some(Act::Unplug(1))));
+        let mut act = |name, act: Change| script.push_back((name, Some(Act::Do(act))));
+        act("look", keys_at(0));
+        act(
+            "plug in again",
+            Box::new(|_, outputs| plug_in(outputs[0].0)),
+        );
+        act("look", look(2, &[0, 2]));
+        act("look", pressed(2));
+        script.push_back(("unlock", Some(Act::Client(driven.clone()))));
+
+        let frames = server.paint(script);
+        assert!(!server.runtime.is_session_locked());
+        let mut settled = [0; 3];
+        for (at, frame) in frames.iter().enumerate() {
+            if ["start", "plug in", "place", "unlock"].contains(&frame.after) {
+                continue;
+            }
+            for (number, colour) in COLOURS.iter().enumerate() {
+                let foreign = number != frame.output && frame.colours.contains_key(colour);
+                assert!(!foreign, "{frame:?}");
+            }
+            // The last before the next change is what it settles on. The edges
+            // are not quite of the colour, at a scale of 1.5.
+            let next = frames[at + 1..].iter().find(|f| f.output == frame.output);
+            if next.is_none_or(|next| ![frame.after, "look"].contains(&next.after)) {
+                let own = frame.colours.get(&COLOURS[frame.output]);
+                let all: usize = frame.colours.values().sum();
+                assert!(own.is_some_and(|own| own * 100 > all * 98), "{frame:?}");
+                settled[frame.output] += 1;
+            }
+        }
+        // One for the lock and one for each change that shows on it.
+        assert!(
+            settled[0] >= 2 && settled[1] >= 5 && settled[2] >= 1,
+            "{settled:?}"
+        );
+    });
 }

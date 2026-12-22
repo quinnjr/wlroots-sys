@@ -2223,7 +2223,8 @@ impl TouchFrame {
     }
 
     /// Forward a touch-down to the client owning `surface`, registering the
-    /// point `touch_id` at surface-local `(sx, sy)`. Hands back the down
+    /// point `touch_id` at surface-local `(sx, sy)`. A lock surface gets the
+    /// keyboard with that, as from a button press. Hands back the down
     /// serial, or `0` when stale (no seat — nothing went out, so there is no
     /// serial for it).
     ///
@@ -2247,6 +2248,7 @@ impl TouchFrame {
         // per the caller's contract. The table borrow ended inside
         // `seat_ptr`, so no borrow crosses this emit.
         unsafe {
+            self.runtime.focus_pressed_lock_surface(surface);
             sys::wlr_seat_touch_notify_down(seat.as_ptr(), surface, time_msec, touch_id, sx, sy)
         }
     }
@@ -3053,14 +3055,16 @@ pub(crate) struct RuntimeInner {
     /// lock is destroyed. Init `false`.
     pub(crate) session_locked_sent: std::cell::Cell<bool>,
 
-    /// Every current lock surface's scene tree, keyed by the `*mut wlr_output`
-    /// (as `usize`) it covers, alongside the underlying `wlr_surface` so the
-    /// "all outputs covered" check can read its `mapped` flag. Populated by
-    /// `follow_lock_surface` (which creates the tree in [`Band::Lock`]); an
-    /// entry is removed by its own watch **before** wlroots frees the surface
-    /// and the tree with it, in a run or not, and the whole map is cleared on
-    /// unlock and on lock destroy.
-    pub(crate) lock_surface_trees: RefCell<HashMap<usize, LockSurfaceRender>>,
+    /// What each output that the locker shows on is covered with, the first that
+    /// it asked for first. An entry is added by `follow_lock_surface`, and
+    /// removed by its own watch **before** wlroots frees the surface and the
+    /// tree with it, in a run or not. All go on unlock and on lock destroy. Kept
+    /// in place by [`Runtime::arrange_lock_surfaces`].
+    pub(crate) lock_surfaces: RefCell<Vec<LockSurfaceEntry>>,
+
+    /// The runtime's own listeners on the output layout's `change` and
+    /// `destroy`.
+    pub(crate) output_layout_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
 
     /// The children of the scene root that are hidden only because the session
     /// is locked. They are shown again when it is unlocked. Kept by
@@ -3444,7 +3448,7 @@ pub(crate) struct SurfaceEntry {
 ///
 /// `tree` is `None` until the surface associates a `wlr_surface` — an X11
 /// window exists before it has content — and returns to `None` on unassociate.
-/// Like [`crate::runtime::LockSurfaceRender`]'s tree, it is created by
+/// Like [`crate::runtime::LockSurfaceEntry`]'s tree, it is created by
 /// `wlr_scene_subsurface_tree_create` and **never destroyed by this crate**:
 /// wlroots owns the subsurface tree and frees it together with the `wlr_surface`
 /// it was built from, so the crate only ever stores and drops the pointer.
@@ -3458,23 +3462,18 @@ pub(crate) struct XwaylandSurfaceEntry {
     pub(crate) tree: std::cell::Cell<Option<NonNull<sys::wlr_scene_tree>>>,
 }
 
-/// One current lock surface as this crate tracks it: the scene tree it renders
-/// through (a child of [`Band::Lock`], created by
-/// `wlr_scene_subsurface_tree_create`) and the underlying `wlr_surface` whose
-/// `mapped` flag the "all outputs covered" check reads. See
-/// [`RuntimeInner::lock_surface_trees`] for the lifetime rules — the `tree`
-/// here is never dereferenced through the map, only stored and dropped.
-pub(crate) struct LockSurfaceRender {
-    /// The scene tree the lock surface renders through. Stored to name the
-    /// per-output lock-surface tree (the crate's model of what covers each
-    /// output) and to hold the handle for the surface's whole lifetime, but
-    /// **never dereferenced** and never destroyed by this crate: wlroots owns
-    /// the subsurface tree and frees it with the surface, so this crate only
-    /// ever inserts and drops the pointer. Hence `dead_code`-allowed — its
-    /// value is its presence in the map, not a read.
-    #[allow(dead_code)]
+/// One lock surface, and so the output that it covers. See
+/// [`RuntimeInner::lock_surfaces`].
+pub(crate) struct LockSurfaceEntry {
+    pub(crate) raw: NonNull<sys::wlr_session_lock_surface_v1>,
+    pub(crate) output: NonNull<sys::wlr_output>,
+    /// Its `mapped` flag says whether it covers the output.
+    pub(crate) surface: NonNull<sys::wlr_surface>,
+    /// What it is shown with, a child of [`Band::Lock`]. wlroots owns it, and
+    /// frees it together with the surface.
     pub(crate) tree: NonNull<sys::wlr_scene_tree>,
-    pub(crate) surface: *mut sys::wlr_surface,
+    /// The size it was last asked to have.
+    pub(crate) asked: std::cell::Cell<Option<(i32, i32)>>,
     /// Removes this entry when the lock surface goes. The runtime's, not a
     /// run's.
     pub(crate) watch: crate::backend::Registration,
@@ -3954,9 +3953,9 @@ impl RuntimeInner {
     /// going. wlroots owns and frees its scene tree itself, so this must never
     /// destroy that.
     pub(crate) fn forget_lock_surface(&self, watch: usize) {
-        self.lock_surface_trees
+        self.lock_surfaces
             .borrow_mut()
-            .retain(|_, entry| entry.watch.listener_addr() != watch);
+            .retain(|entry| entry.watch.listener_addr() != watch);
     }
 
     /// Forget the active lock, which is going: unlocked, or with its locker.
@@ -3965,7 +3964,7 @@ impl RuntimeInner {
     /// session locked by construction. This is the security invariant.
     pub(crate) fn forget_session_lock(&self) {
         *self.session_lock.borrow_mut() = None;
-        self.lock_surface_trees.borrow_mut().clear();
+        self.lock_surfaces.borrow_mut().clear();
         self.session_locked_sent.set(false);
     }
 }
@@ -4200,7 +4199,8 @@ impl Runtime {
                 tablet_tool_at: std::cell::Cell::new(None),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
-                lock_surface_trees: RefCell::new(HashMap::new()),
+                lock_surfaces: RefCell::new(Vec::new()),
+                output_layout_watch: RefCell::new(None),
                 hidden_by_lock: RefCell::new(HashSet::new()),
                 toplevels: RefCell::new(HashMap::new()),
                 surfaces: RefCell::new(HashMap::new()),
@@ -4719,7 +4719,10 @@ impl Runtime {
             graphics.overlay_band,
             graphics.lock_band,
         ];
+        let layout = graphics.layout;
         *self.inner.graphics.borrow_mut() = Some(graphics);
+        // SAFETY: just created, so live.
+        unsafe { crate::backend::watch_output_layout(self, layout) };
         // Ids for the seven nodes a consumer can name but must not restructure:
         // the scene root and the six bands.
         // Attached *after* the fallible section, so `SceneGuard`'s rollback
@@ -10211,6 +10214,11 @@ impl Runtime {
     /// session is locked once it shows on every enabled output, which is at
     /// once if there is none.
     ///
+    /// Each lock surface is kept at the place of its output in the layout, and
+    /// is asked for the logical size of that again whenever it changes. The
+    /// first one has the keyboard, until the user presses on another one or it
+    /// goes with its output.
+    ///
     /// A lock lasts for as long as its locker, not for a run: until it is gone
     /// no other is let in, and an unlock counts whenever it comes. So does a
     /// lock that a client asks for between two runs: the session is locked from
@@ -11374,25 +11382,110 @@ impl Runtime {
         }
     }
 
-    /// Record a lock surface's scene tree, keyed by the output it covers, so
-    /// the coverage check can find it. Called from `follow_lock_surface` after
-    /// the tree is created in [`Band::Lock`]. `watch` is the runtime's own
-    /// listener on the lock surface's `destroy`.
-    pub(crate) fn record_lock_surface(
-        &self,
-        output: *mut sys::wlr_output,
-        tree: NonNull<sys::wlr_scene_tree>,
-        surface: *mut sys::wlr_surface,
-        watch: crate::backend::Registration,
-    ) {
-        self.inner.lock_surface_trees.borrow_mut().insert(
-            output as usize,
-            LockSurfaceRender {
-                tree,
-                surface,
-                watch,
-            },
-        );
+    /// Show a lock surface on its output, from now on.
+    pub(crate) fn record_lock_surface(&self, entry: LockSurfaceEntry) {
+        self.inner.lock_surfaces.borrow_mut().push(entry);
+        self.arrange_lock_surfaces();
+        self.focus_a_lock_surface();
+    }
+
+    /// Put each lock surface where its output is in the layout, ask it for the
+    /// size that the output has there, if that is news to it, and keep what it
+    /// shows meanwhile off the outputs beside it.
+    ///
+    /// Called when there is another lock surface, and on every change of the
+    /// layout, which is also made by an output's mode, scale and transform.
+    pub(crate) fn arrange_lock_surfaces(&self) {
+        let Some(layout) = self.inner.graphics.borrow().as_ref().map(|g| g.layout) else {
+            return;
+        };
+        let count = self.inner.lock_surfaces.borrow().len();
+        for index in 0..count {
+            // No borrow is held over the calls, which can reach a handler.
+            let (raw, tree, bounds, asked) = {
+                let surfaces = self.inner.lock_surfaces.borrow();
+                let Some(entry) = surfaces.get(index) else {
+                    return;
+                };
+                // SAFETY: the layout is this runtime's own, and the output of a
+                // live lock surface is live, as wlroots destroys that first.
+                let bounds = unsafe {
+                    let mut bounds = std::mem::MaybeUninit::<sys::wlr_box>::uninit();
+                    let output = entry.output.as_ptr();
+                    sys::wlr_output_layout_get_box(layout.as_ptr(), output, bounds.as_mut_ptr());
+                    bounds.assume_init()
+                };
+                // Out of the layout, or without a mode.
+                if bounds.width <= 0 || bounds.height <= 0 {
+                    continue;
+                }
+                let size = Some((bounds.width, bounds.height));
+                let asked = entry.asked.replace(size) == size;
+                (entry.raw, entry.tree, bounds, asked)
+            };
+            let clip = sys::wlr_box {
+                x: 0,
+                y: 0,
+                ..bounds
+            };
+            // SAFETY: the entry's own watch removes it before wlroots frees the
+            // lock surface or the tree, and nothing above does. The tree is a
+            // subsurface tree, and the clip is copied.
+            unsafe {
+                let node = &raw mut (*tree.as_ptr()).node;
+                sys::wlr_scene_node_set_position(node, bounds.x, bounds.y);
+                sys::wlr_scene_subsurface_tree_set_clip(node, &raw const clip);
+                if !asked {
+                    // Positive, as checked above.
+                    let (width, height) = (bounds.width as u32, bounds.height as u32);
+                    sys::wlr_session_lock_surface_v1_configure(raw.as_ptr(), width, height);
+                }
+            }
+        }
+    }
+
+    /// See that one of the lock surfaces has the keyboard, the first if none
+    /// has it. The one that had it may have gone with its output.
+    pub(crate) fn focus_a_lock_surface(&self) {
+        let Some(seat) = self.seat_ptr() else {
+            return;
+        };
+        // SAFETY: the seat is live.
+        let focused = unsafe { (*seat.as_ptr()).keyboard_state.focused_surface };
+        let first = {
+            let surfaces = self.inner.lock_surfaces.borrow();
+            if surfaces.iter().any(|e| e.surface.as_ptr() == focused) {
+                return;
+            }
+            surfaces.first().map(|entry| entry.surface)
+        };
+        if let Some(surface) = first {
+            // SAFETY: live, as its entry was there.
+            unsafe { self.focus_lock_surface_keyboard(surface.as_ptr()) };
+        }
+    }
+
+    /// Give the keyboard to the lock surface that the user pressed on, if
+    /// `pressed` is one or in one. A compositor cannot, as its `focus_*` calls
+    /// are refused while the session is locked.
+    ///
+    /// # Safety
+    ///
+    /// `pressed` must be null or a live `wlr_surface`.
+    pub(crate) unsafe fn focus_pressed_lock_surface(&self, pressed: *mut sys::wlr_surface) {
+        if pressed.is_null() {
+            return;
+        }
+        // SAFETY: live, per the contract, and so is what it is part of.
+        unsafe {
+            let root = sys::wlr_surface_get_root_surface(pressed);
+            let surfaces = self.inner.lock_surfaces.borrow();
+            let known = surfaces.iter().any(|e| e.surface.as_ptr() == root);
+            drop(surfaces);
+            if known {
+                self.focus_lock_surface_keyboard(root);
+            }
+        }
     }
 
     /// Whether every live output that shows something, and that a client can
@@ -11413,7 +11506,7 @@ impl Runtime {
     /// shows nothing that would have to be covered.
     pub(crate) fn all_outputs_lock_covered(&self) -> bool {
         let outputs = self.inner.known_outputs.borrow();
-        let trees = self.inner.lock_surface_trees.borrow();
+        let surfaces = self.inner.lock_surfaces.borrow();
         outputs.keys().all(|output| {
             // SAFETY: a known output is live, by its own watch.
             unsafe {
@@ -11421,14 +11514,12 @@ impl Runtime {
                     return true;
                 }
             }
-            let Some(entry) = trees.get(&(output.as_ptr() as usize)) else {
-                return false;
-            };
+            let entry = surfaces.iter().find(|entry| entry.output == *output);
             // SAFETY: the surface is live while its lock surface is — the
             // entry's own watch removes it before wlroots frees the surface, in
             // a run or not. `mapped` is wlroots' own flag, true once the client
             // has committed a buffer.
-            !entry.surface.is_null() && unsafe { (*entry.surface).mapped }
+            entry.is_some_and(|entry| unsafe { (*entry.surface.as_ptr()).mapped })
         })
     }
 
@@ -11460,7 +11551,7 @@ impl Runtime {
     /// `on_watched_session_unlock`, in a run or not. The handler is told by the
     /// run, or by the next one.
     pub(crate) fn unlock_session(&self) {
-        self.inner.lock_surface_trees.borrow_mut().clear();
+        self.inner.lock_surfaces.borrow_mut().clear();
         self.inner.session_locked.set(false);
         self.inner.session_locked_sent.set(false);
         // A locker *dying* never reaches here (`forget_session_lock` keeps the
@@ -11473,8 +11564,7 @@ impl Runtime {
     /// Unlike [`focus_toplevel_keyboard`](Runtime::focus_toplevel_keyboard)
     /// and [`focus_layer_keyboard`](Runtime::focus_layer_keyboard), this is
     /// **not** gated on the lock state — it is the one surface class allowed
-    /// focus while locked, and is called from `on_session_lock_new_surface`
-    /// for the first lock surface so the lock screen can receive keystrokes.
+    /// focus while locked, so the lock screen can receive keystrokes.
     /// A no-op with no seat or a null surface.
     ///
     /// # Safety

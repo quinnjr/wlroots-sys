@@ -8541,6 +8541,68 @@ unsafe extern "C" fn on_watched_lock_surface_destroy(
             .session
             .cast::<crate::runtime::RuntimeInner>();
         (*inner).forget_lock_surface(l as usize);
+        Runtime::from_inner(inner).focus_a_lock_surface();
+    }
+}
+
+/// Have `runtime` keep the lock surfaces where the outputs are in `layout`.
+///
+/// # Safety
+///
+/// `layout` must be live.
+pub(crate) unsafe fn watch_output_layout(
+    runtime: &Runtime,
+    layout: NonNull<sys::wlr_output_layout>,
+) {
+    let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
+    // SAFETY: the layout is live, and the runtime outlives its own cell, which
+    // holds the registrations until the layout goes.
+    let watch = unsafe {
+        [
+            Registration::link_bare(
+                &raw mut (*layout.as_ptr()).events.change,
+                on_watched_output_layout_change,
+                inner,
+                std::ptr::null(),
+            ),
+            Registration::link_bare(
+                &raw mut (*layout.as_ptr()).events.destroy,
+                on_watched_output_layout_destroy,
+                inner,
+                std::ptr::null(),
+            ),
+        ]
+    };
+    *runtime.inner.output_layout_watch.borrow_mut() = Some(watch);
+}
+
+/// The runtime's own listener on the output layout's `change`, which hears it in
+/// a run or not.
+unsafe extern "C" fn on_watched_output_layout_change(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `watch_output_layout`, whose `session` is the runtime
+    // that holds the registration, and so is live.
+    unsafe {
+        Runtime::from_inner((*bound_of(l)).session.cast()).arrange_lock_surfaces();
+    }
+}
+
+/// The output layout goes with its display, and wlroots asserts that nobody
+/// listens to it any more.
+unsafe extern "C" fn on_watched_output_layout_destroy(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as for `on_watched_output_layout_change`. Unlinking the firing
+    // listener is sound: libwayland's walk has moved past it.
+    unsafe {
+        let inner = (*bound_of(l))
+            .session
+            .cast::<crate::runtime::RuntimeInner>();
+        let watch = (*inner).output_layout_watch.take();
+        drop(watch);
     }
 }
 
@@ -8622,11 +8684,10 @@ unsafe extern "C" fn on_session_lock_new_surface<S: Handlers>(
     }
 }
 
-/// Renders a lock surface in [`Band::Lock`] (topmost, above every normal
-/// surface), configures it to the output's current size, and focuses the first
-/// one for the keyboard, unless an earlier run has done that; and links this
-/// run's commit/destroy listeners. The commit listener is what eventually sends
-/// the protocol's `locked` event once every output is covered.
+/// Shows a lock surface on its output, in [`Band::Lock`], unless an earlier run
+/// has done that, and links this run's commit/destroy listeners. The commit
+/// listener is what eventually sends the protocol's `locked` event once every
+/// output is covered.
 ///
 /// # Safety
 ///
@@ -8641,17 +8702,16 @@ unsafe fn follow_lock_surface<S: Handlers>(
     // the listeners.
     unsafe {
         let runtime = (*session).runtime;
-        let output = (*lock_surface.as_ptr()).output;
-        let surface = (*lock_surface.as_ptr()).surface;
-        if surface.is_null() {
+        let (Some(output), Some(surface)) = (
+            NonNull::new((*lock_surface.as_ptr()).output),
+            NonNull::new((*lock_surface.as_ptr()).surface),
+        ) else {
             return;
-        }
+        };
 
-        let known = runtime
-            .inner
-            .lock_surface_trees
-            .borrow()
-            .contains_key(&(output as usize));
+        let surfaces = runtime.inner.lock_surfaces.borrow();
+        let known = surfaces.iter().any(|entry| entry.raw == lock_surface);
+        drop(surfaces);
         if !known {
             // No lock band means graphics was never initialised — drop the surface
             // rather than dereference a null tree, the same shape `on_new_toplevel`
@@ -8661,43 +8721,26 @@ unsafe fn follow_lock_surface<S: Handlers>(
             };
 
             // Render the lock surface in the topmost lock band.
-            let tree = sys::wlr_scene_subsurface_tree_create(lock_band.as_ptr(), surface);
+            let tree = sys::wlr_scene_subsurface_tree_create(lock_band.as_ptr(), surface.as_ptr());
             let Some(tree) = NonNull::new(tree) else {
                 return;
             };
-
-            // Focus the *first* lock surface for the keyboard: if nothing is
-            // covered yet, this is the first. Computed before recording so the
-            // check is honest.
-            let is_first = runtime.inner.lock_surface_trees.borrow().is_empty();
             let watch = Registration::link_bare(
                 &raw mut (*lock_surface.as_ptr()).events.destroy,
                 on_watched_lock_surface_destroy,
                 Rc::as_ptr(&runtime.inner).cast::<()>(),
                 std::ptr::null(),
             );
-            runtime.record_lock_surface(output, tree, surface, watch);
-
-            // Configure it to the output's current pixel size, so the client can
-            // paint a full-screen lock. `width`/`height` are `i32` on `wlr_output`
-            // and non-negative for a real mode; clamp to be safe before the `u32`
-            // cast the protocol call takes.
-            let (w, h) = if output.is_null() {
-                (0u32, 0u32)
-            } else {
-                (
-                    (*output).width.max(0) as u32,
-                    (*output).height.max(0) as u32,
-                )
-            };
-            sys::wlr_session_lock_surface_v1_configure(lock_surface.as_ptr(), w, h);
-
-            if is_first {
-                // SAFETY: `surface` is the live surface of a just-announced lock
-                // surface.
-                runtime.focus_lock_surface_keyboard(surface);
-            }
+            runtime.record_lock_surface(crate::runtime::LockSurfaceEntry {
+                raw: lock_surface,
+                output,
+                surface,
+                tree,
+                asked: Cell::new(None),
+                watch,
+            });
         }
+        let surface = surface.as_ptr();
 
         // Commit drives the send-`locked` decision; destroy unlinks both. Both
         // null-liveness, both dropped from `on_session_lock_surface_destroy`.
@@ -12499,6 +12542,8 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
                     // the grab from whatever that left focused.
                     ButtonAction::Begin => {
                         enter_surface_under_cursor(session, &frame, x, y, time_msec);
+                        let pressed = (*seat).pointer_state.focused_surface;
+                        runtime.focus_pressed_lock_surface(pressed);
                         notify();
                         record_pointer_grab(runtime, seat, x, y);
                     }
