@@ -348,6 +348,10 @@ pub(crate) enum Event {
     /// transition that actually happened.
     SessionLockChanged(bool),
 
+    /// Whether every output that is on shows the session lock changed, since the
+    /// handler was last told. Emitted between two turns of the loop.
+    SessionLockPresented(bool),
+
     /// A client asked to change the cursor image via
     /// `wp_cursor_shape_device_v1.set_shape`. Carries the device kind, the
     /// serial the client supplied, and the requested shape — all read at
@@ -871,6 +875,8 @@ pub(crate) struct Dispatcher<S> {
     state: *mut S,
     in_dispatch: Cell<bool>,
     deferred: RefCell<VecDeque<Event>>,
+    /// How many events the state was given, wrapping around.
+    delivered: Cell<usize>,
 }
 
 impl<S> Dispatcher<S> {
@@ -879,7 +885,17 @@ impl<S> Dispatcher<S> {
             state,
             in_dispatch: Cell::new(false),
             deferred: RefCell::new(VecDeque::new()),
+            delivered: Cell::new(0),
         }
+    }
+
+    /// A number that is another one once the state was given an event since.
+    pub(crate) fn delivered(&self) -> usize {
+        self.delivered.get()
+    }
+
+    fn count_delivery(&self) {
+        self.delivered.set(self.delivered.get().wrapping_add(1));
     }
 
     /// Run `f` as a handler frame: events it causes are deferred rather than
@@ -948,6 +964,7 @@ impl<S> Dispatcher<S> {
         // Sets both flags and clears them on every exit path, unwind included.
         let _handler = HandlerGuard::enter(&self.in_dispatch);
 
+        self.count_delivery();
         // SAFETY: the flag above guarantees no other `&mut S` is live for the
         // duration of this call (any reentrant `emit` sees the flag set and
         // queues instead of calling `deliver`), and the caller guarantees the
@@ -958,17 +975,65 @@ impl<S> Dispatcher<S> {
         // (no live aliasing `&mut S`), which `Backend::run`'s `ReentryGuard`
         // discharges by refusing a second concurrent `run`.
         unsafe { deliver(ctx, &mut *self.state, ev) };
+        // SAFETY: as above — still inside the guarded region.
+        unsafe { self.drain(ctx, deliver) };
+    }
 
+    /// Have the handler answer a question that cannot wait, and then deliver what
+    /// that caused. `None`, without asking, if a handler is running.
+    ///
+    /// # Safety
+    ///
+    /// As for [`emit`](Dispatcher::emit).
+    pub(crate) unsafe fn ask<C, R>(
+        &self,
+        ctx: &C,
+        question: impl FnOnce(&mut S) -> R,
+        deliver: fn(&C, &mut S, Event),
+    ) -> Option<R> {
+        if self.in_dispatch.get() {
+            return None;
+        }
+        let _handler = HandlerGuard::enter(&self.in_dispatch);
+        self.count_delivery();
+        // SAFETY: as in `emit`: no other `&mut S` is live, by the flag above, and
+        // the pointer is valid, by the caller.
+        let answer = question(unsafe { &mut *self.state });
+        // SAFETY: as above, still in the guarded region.
+        unsafe { self.drain(ctx, deliver) };
+        Some(answer)
+    }
+
+    /// Deliver what was queued in an [`in_handler_frame`] that is over, which
+    /// no [`emit`] may come after.
+    ///
+    /// # Safety
+    ///
+    /// As for [`emit`], and no handler may be running.
+    ///
+    /// [`in_handler_frame`]: Dispatcher::in_handler_frame
+    /// [`emit`]: Dispatcher::emit
+    pub(crate) unsafe fn deliver_deferred<C>(&self, ctx: &C, deliver: fn(&C, &mut S, Event)) {
+        let _handler = HandlerGuard::enter(&self.in_dispatch);
+        // SAFETY: the caller's.
+        unsafe { self.drain(ctx, deliver) };
+    }
+
+    /// # Safety
+    ///
+    /// As for [`emit`](Dispatcher::emit), with `in_dispatch` set.
+    unsafe fn drain<C>(&self, ctx: &C, deliver: fn(&C, &mut S, Event)) {
         // Drain whatever the handler queued. `pop_front` borrows only for the
         // statement, so a handler may queue more while we deliver.
         loop {
             let next = self.deferred.borrow_mut().pop_front();
-            match next {
-                // SAFETY: as above — still inside the guarded region, so no
-                // other `&mut S` can be live.
-                Some(ev) => unsafe { deliver(ctx, &mut *self.state, ev) },
-                None => break,
-            }
+            let Some(ev) = next else {
+                break;
+            };
+            self.count_delivery();
+            // SAFETY: as above — still inside the guarded region, so no other
+            // `&mut S` can be live.
+            unsafe { deliver(ctx, &mut *self.state, ev) };
         }
     }
 }
@@ -1078,6 +1143,40 @@ mod tests {
             ],
             "the inner event must arrive after the outer handler returns, not during it"
         );
+    }
+
+    /// What the answer to a question causes comes after it, and no question comes
+    /// while a handler runs.
+    #[test]
+    fn a_question_is_asked_like_an_event() {
+        let caused = Event::OutputDestroyed(OutputId(2));
+        let mut state = Recorder {
+            seen: Vec::new(),
+            reenter_with: Cell::new(None),
+            dispatcher: std::ptr::null(),
+        };
+        // One provenance throughout, as in the tests above.
+        let p = &raw mut state;
+        let d = Dispatcher::new(p);
+        let before = d.delivered();
+
+        // SAFETY: as in the tests above.
+        let answer = unsafe {
+            d.ask(
+                &(),
+                |state| {
+                    // Another `emit` only defers, and so makes no second borrow.
+                    d.emit(&(), caused.clone(), deliver);
+                    assert_eq!(state.seen, []);
+                    assert_eq!(d.ask(&(), |_| (), deliver), None);
+                    7
+                },
+                deliver,
+            )
+        };
+        assert_eq!(answer, Some(7));
+        assert_ne!(d.delivered(), before);
+        assert_eq!(state.seen, [caused]);
     }
 
     /// A scroll deferred behind another handler must arrive with every one

@@ -151,7 +151,7 @@ fn decoration_state_returns_the_mode_set_via_set_decoration_mode() {
         /// ack+commit drains it, the queue holds the answered mode for whole
         /// turns, so at least one `should_stop` must see it.
         saw_queued: bool,
-        client: Option<std::thread::JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     }
     impl wlr::OutputHandler for App {}
     impl wlr::ToplevelHandler for App {

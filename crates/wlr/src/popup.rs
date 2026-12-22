@@ -719,16 +719,32 @@ impl Popup<'_> {
         }
     }
 
-    /// `wlr_xdg_popup_get_position` — this popup's position in the **parent
-    /// surface's** coordinates.
+    /// This popup's position in the **parent surface's** coordinates.
+    ///
+    /// `wlr_xdg_popup_get_position` for a popup of a toplevel or of another
+    /// popup. That call asserts the parent is an xdg surface, which the parent
+    /// of a layer-shell popup is not, so for one of those the position is
+    /// worked out here. A layer surface has no window geometry to offset by,
+    /// so its origin is the surface's own, as it is in wlroots' own walk of a
+    /// layer surface's popups.
     #[must_use]
     pub fn position(&self) -> (f64, f64) {
-        let mut sx = 0.0;
-        let mut sy = 0.0;
-        // SAFETY: the handle's lifetime guarantees the popup is live; both
-        // out-parameters point at live locals that outlive the call.
-        unsafe { sys::wlr_xdg_popup_get_position(self.raw.as_ptr(), &raw mut sx, &raw mut sy) };
-        (sx, sy)
+        // SAFETY: the handle's lifetime guarantees the popup is live, and with
+        // it `base` and `parent`: wlroots destroys a parent's popups before
+        // the parent. `parent` is null-checked before the downcast reads it.
+        unsafe {
+            let popup = self.raw.as_ptr();
+            let parent = (*popup).parent;
+            if parent.is_null() || sys::wlr_xdg_surface_try_from_wlr_surface(parent).is_null() {
+                let at = &(*popup).current.geometry;
+                let own = &(*(*popup).base).geometry;
+                return (f64::from(at.x - own.x), f64::from(at.y - own.y));
+            }
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            sys::wlr_xdg_popup_get_position(popup, &raw mut sx, &raw mut sy);
+            (sx, sy)
+        }
     }
 
     /// `wlr_xdg_popup_get_toplevel_coords` — a surface-local point mapped into
@@ -1255,6 +1271,32 @@ mod tests {
         // SAFETY: `raw` is leaked, so it outlives the handle.
         let popup = unsafe { handle(raw, PopupParent::Toplevel(ToplevelId::dangling_for_test())) };
         assert_eq!(popup.send_configure(), 0);
+    }
+
+    /// A layer popup's parent is a surface without the xdg role, on which
+    /// `wlr_xdg_popup_get_position` asserts: calling through would abort the
+    /// test binary.
+    #[test]
+    fn the_position_of_a_layer_popup_is_its_offset_from_the_layer_surface() {
+        use std::alloc::{Layout, alloc_zeroed};
+
+        let raw = scratch_popup(true);
+        // SAFETY: as for `scratch_popup`: a checked, zeroed, leaked
+        // allocation, whose null `role` is what a surface that is not an
+        // xdg one reads as here. The fields written are plain integers.
+        unsafe {
+            let parent = alloc_zeroed(Layout::new::<sys::wlr_surface>()).cast::<sys::wlr_surface>();
+            assert!(!parent.is_null(), "allocation failed");
+            (*raw).parent = parent;
+            (*raw).current.geometry.x = 30;
+            (*raw).current.geometry.y = 40;
+            (*(*raw).base).geometry.x = 4;
+            (*(*raw).base).geometry.y = 6;
+        }
+        let parent = PopupParent::Layer(LayerSurfaceId::dangling_for_test());
+        // SAFETY: `raw` is leaked, so it outlives the handle.
+        let popup = unsafe { handle(raw, parent) };
+        assert_eq!(popup.position(), (26.0, 34.0));
     }
 
     /// `grab_requested` is `(*popup).seat != NULL` — wlroots fills that field

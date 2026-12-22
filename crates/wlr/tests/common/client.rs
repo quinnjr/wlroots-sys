@@ -16,8 +16,11 @@
 //! [`Connection::from_socket`], keeping `setenv`/`getenv` out of the spawned
 //! thread entirely.
 
+use std::cell::Cell;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -55,11 +58,100 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+/// A client thread whose end always wakes the server's event loop.
+///
+/// Tests drive the server under [`wlr::Until::Stop`], whose turns block until
+/// there is something to dispatch, and stop once the client is finished. The
+/// client's own disconnect cannot be the last wakeup: it happens while the
+/// thread is still running, so the loop may wake for it, find the client
+/// unfinished, and block with nothing left to wake it. This type holds a
+/// second, idle connection to the server and closes it only after
+/// [`is_finished`](Self::is_finished) has become true, so a turn always
+/// follows. Every client a test waits on must be spawned through it.
+///
+/// Nor is that turn proof that the server has *seen* the disconnect. The
+/// client can disconnect and finish while a turn is already dispatching
+/// something else, and `should_stop`, which runs at the end of it, would then
+/// end the run with the client's surfaces still alive. So
+/// [`is_finished`](Self::is_finished) holds back for one more turn.
+pub struct ClientThread<T> {
+    handle: std::thread::JoinHandle<T>,
+    finished: Arc<AtomicBool>,
+    path: std::path::PathBuf,
+    turn_after_finish: Cell<bool>,
+}
+
+/// Marks the client finished, then wakes the server, in that order. Being a
+/// drop guard, it does so when the client panics too.
+struct FinishThenWake {
+    finished: Arc<AtomicBool>,
+    wake: Option<UnixStream>,
+}
+
+impl Drop for FinishThenWake {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+        drop(self.wake.take());
+    }
+}
+
+impl<T: Send + 'static> ClientThread<T> {
+    /// Run `body` on its own thread, against the server listening at `path`.
+    ///
+    /// `body` must own its connection, so that the server has the client's
+    /// requests before the wakeup.
+    pub fn spawn(path: &std::path::Path, body: impl FnOnce() -> T + Send + 'static) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let guard = FinishThenWake {
+            finished: Arc::clone(&finished),
+            wake: Some(crate::common::connect_socket(path)),
+        };
+        let handle = std::thread::spawn(move || {
+            let _guard = guard;
+            body()
+        });
+        Self {
+            handle,
+            finished,
+            path: path.to_owned(),
+            turn_after_finish: Cell::new(false),
+        }
+    }
+
+    /// Whether the client is done, by returning or by panicking, and the
+    /// server has had a turn to dispatch its disconnect. Ask once a turn.
+    ///
+    /// The disconnect comes before the thread is marked finished, so it is
+    /// pending by the time that is first seen here, and the next turn
+    /// dispatches it. A connection made and dropped here makes sure there is a
+    /// next turn, for when this one already dispatched the disconnect.
+    pub fn is_finished(&self) -> bool {
+        if !self.has_ended() {
+            return false;
+        }
+        if self.turn_after_finish.replace(true) {
+            return true;
+        }
+        drop(crate::common::connect_socket(&self.path));
+        false
+    }
+
+    /// Whether the client is done, whatever the server has seen of it.
+    pub fn has_ended(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Wait for the thread and take what the client observed.
+    pub fn join(self) -> std::thread::Result<T> {
+        self.handle.join()
+    }
+}
+
 /// What the client observed while it ran, handed back by [`spawn`].
 ///
 /// The seed connection is owned by the spawned thread, so a test cannot read
 /// the configure/ack flags off the [`ClientState`] it never sees. These are
-/// copied out after the round-trips and returned through the `JoinHandle`, so
+/// copied out after the round-trips and returned through the [`ClientThread`], so
 /// the test can assert the wire exchange actually happened rather than only
 /// that the server announced a toplevel.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -307,14 +399,10 @@ impl ClientState {
 /// two-phase shape [`spawn_mapped`] uses — create, bufferless commit,
 /// round-trip so the configure is acked — with the menu request in phase two
 /// instead of a buffer. Returns the observed [`ClientEvents`].
-pub fn spawn_show_window_menu(
-    socket: &str,
-    x: i32,
-    y: i32,
-) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_show_window_menu(socket: &str, x: i32, y: i32) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -358,10 +446,10 @@ pub fn spawn_show_window_menu(
 /// — is dispatched, then drives every handle request the protocol offers except
 /// `destroy`. The requests are round-tripped so the server observes them before
 /// the thread returns. Returns the observed [`ForeignToplevelEvents`].
-pub fn spawn_foreign_toplevel(socket: &str) -> std::thread::JoinHandle<ForeignToplevelEvents> {
+pub fn spawn_foreign_toplevel(socket: &str) -> ClientThread<ForeignToplevelEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -416,10 +504,10 @@ pub fn spawn_foreign_toplevel(socket: &str) -> std::thread::JoinHandle<ForeignTo
 /// [`ForeignToplevelEvents`].
 pub fn spawn_foreign_toplevel_tracked_rectangle(
     socket: &str,
-) -> std::thread::JoinHandle<ForeignToplevelEvents> {
+) -> ClientThread<ForeignToplevelEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -491,12 +579,10 @@ pub fn spawn_foreign_toplevel_tracked_rectangle(
 /// dispatched. The list has no client requests (the protocol is observation
 /// only), so nothing is driven. Returns the observed
 /// [`ExtForeignToplevelEvents`].
-pub fn spawn_ext_foreign_toplevel(
-    socket: &str,
-) -> std::thread::JoinHandle<ExtForeignToplevelEvents> {
+pub fn spawn_ext_foreign_toplevel(socket: &str) -> ClientThread<ExtForeignToplevelEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -522,10 +608,10 @@ pub fn spawn_ext_foreign_toplevel(
 /// workspace is dispatched, then sends every workspace request the protocol
 /// offers and one `commit`. Each request is round-tripped to the server by the
 /// final `commit`'s round-trip. Returns the observed [`ExtWorkspaceEvents`].
-pub fn spawn_ext_workspace(socket: &str) -> std::thread::JoinHandle<ExtWorkspaceEvents> {
+pub fn spawn_ext_workspace(socket: &str) -> ClientThread<ExtWorkspaceEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -575,10 +661,10 @@ pub fn spawn_ext_workspace(socket: &str) -> std::thread::JoinHandle<ExtWorkspace
 /// requests. The server still emits its commit signal for the empty batch, so
 /// this is the baseline that distinguishes "no requests" from "all requests
 /// stale". Returns the observed [`ExtWorkspaceEvents`].
-pub fn spawn_empty_commit(socket: &str) -> std::thread::JoinHandle<ExtWorkspaceEvents> {
+pub fn spawn_empty_commit(socket: &str) -> ClientThread<ExtWorkspaceEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -612,10 +698,10 @@ pub fn spawn_empty_commit(socket: &str) -> std::thread::JoinHandle<ExtWorkspaceE
 /// socket and the pipe end kept alive until after the round-trip are what make
 /// the context valid — the compositor accepts on the listen fd and watches the
 /// close fd for hangup.
-pub fn spawn_security_context(socket: &str) -> std::thread::JoinHandle<()> {
+pub fn spawn_security_context(socket: &str) -> ClientThread<()> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -660,11 +746,11 @@ pub fn spawn_security_context(socket: &str) -> std::thread::JoinHandle<()> {
 /// [`spawn`] documents: the first flushes the lock requests and dispatches
 /// the configure; the second dispatches the ack and the mapped commit.
 /// Proxies are held until the second round-trip is answered.
-pub fn spawn_session_lock(socket: &str) -> std::thread::JoinHandle<SessionLockEvents> {
+pub fn spawn_session_lock(socket: &str) -> ClientThread<SessionLockEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-lock"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -737,8 +823,17 @@ pub fn spawn_session_lock(socket: &str) -> std::thread::JoinHandle<SessionLockEv
         queue
             .roundtrip(&mut state)
             .expect("roundtrip so the server applies the ack and maps");
+        // `locked` comes once the server has presented a frame of that, which
+        // the caller checks.
+        let deadline = std::time::Instant::now() + crate::common::IO_TIMEOUT;
+        while !state.session_lock.saw_locked && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            queue
+                .roundtrip(&mut state)
+                .expect("roundtrip while waiting for locked");
+        }
 
-        // Held until the round-trip above was answered, then dropped here —
+        // Held until the round-trips above were answered, then dropped here —
         // after the map, not before it. The session stays locked after the
         // locker goes away (the crash-stays-locked rule); the test tears the
         // whole compositor down afterwards.
@@ -784,17 +879,17 @@ pub fn spawn_session_lock(socket: &str) -> std::thread::JoinHandle<SessionLockEv
 /// this thread finishes) reads and dispatches it, and the `xdg_surface`
 /// `Dispatch` impl records and acks it before the thread returns.
 ///
-/// Returns the observed [`ClientEvents`] via the `JoinHandle`.
+/// Returns the observed [`ClientEvents`] via the [`ClientThread`].
 pub fn spawn(
     socket: &str,
     drive: impl FnOnce(&mut ClientState, &QueueHandle<ClientState>) + Send + 'static,
-) -> std::thread::JoinHandle<ClientEvents> {
+) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     // `connect_socket` bounds the blocking waits inside the thread (see
     // `IO_TIMEOUT`): without them a stuck hop leaves `roundtrip` blocked
     // forever, the thread never finishes, and CI hangs where it should fail.
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -843,6 +938,36 @@ pub fn spawn(
     })
 }
 
+/// Create a toplevel, and disconnect as soon as `seen` says the server is
+/// handling it.
+///
+/// The toplevel is never committed, so the server has nothing to send. If it
+/// had, writing that to the closed connection would itself destroy the client,
+/// and hide whether the disconnect was dispatched.
+// Shared harness: see `spawn_mapped`.
+#[allow(dead_code)]
+pub fn spawn_toplevel_until_seen(
+    socket: &str,
+    seen: std::sync::mpsc::Receiver<()>,
+) -> ClientThread<()> {
+    let path = crate::common::isolated_runtime_dir().join(socket);
+    let stream = crate::common::connect_socket(&path);
+    ClientThread::spawn(&path, move || {
+        let (conn, globals, queue, _state) = ClientState::fresh(stream);
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor =
+            globals.bind(&qh, 1..=6, ()).expect("bind wl_compositor");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            globals.bind(&qh, 1..=6, ()).expect("bind xdg_wm_base");
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let _toplevel = xdg_surface.get_toplevel(&qh, ());
+        conn.flush().expect("flush the toplevel requests");
+        seen.recv_timeout(crate::common::IO_TIMEOUT)
+            .expect("the server handles the toplevel");
+    })
+}
+
 /// Like [`spawn`], but drives a toplevel all the way to **mapped**.
 ///
 /// xdg-shell requires the role's first commit be bufferless, so the flow is
@@ -856,16 +981,16 @@ pub fn spawn(
 ///
 /// The proxy handles are held until the second round-trip has been answered,
 /// so neither the buffer nor the surface is torn down before the server has
-/// seen the map. Returns the observed [`ClientEvents`] via the `JoinHandle`.
+/// seen the map. Returns the observed [`ClientEvents`] via the [`ClientThread`].
 // Shared harness: not every test binary maps a toplevel, so binaries that never call this would warn without the allow.
 #[allow(dead_code)]
-pub fn spawn_mapped(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_mapped(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     // Built before the thread starts: `socket` is a borrow that cannot cross
     // into the `'static` thread, and the closure needs an owned path anyway.
     let shm_path = crate::common::shm_path_for(&format!("{socket}-mapped"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -954,11 +1079,11 @@ pub fn spawn_mapped(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
 /// and commits again, so the server sees a commit after that ack.
 // Shared harness: see `spawn_mapped`.
 #[allow(dead_code)]
-pub fn spawn_window_geometry(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_window_geometry(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-geometry"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1031,7 +1156,7 @@ pub fn spawn_window_geometry(socket: &str) -> std::thread::JoinHandle<ClientEven
 // Shared harness: not every test binary binds touch, so binaries that never
 // call this would warn without the allow (see module docs).
 #[allow(dead_code)]
-pub fn spawn_touch_client(socket: &str) -> std::thread::JoinHandle<TouchClientEvents> {
+pub fn spawn_touch_client(socket: &str) -> ClientThread<TouchClientEvents> {
     spawn_touch_client_until(socket, false)
 }
 
@@ -1040,20 +1165,17 @@ pub fn spawn_touch_client(socket: &str) -> std::thread::JoinHandle<TouchClientEv
 /// down/up round trip before asserting.
 // Shared harness: see `spawn_touch_client` above.
 #[allow(dead_code)]
-pub fn spawn_touch_client_until_up(socket: &str) -> std::thread::JoinHandle<TouchClientEvents> {
+pub fn spawn_touch_client_until_up(socket: &str) -> ClientThread<TouchClientEvents> {
     spawn_touch_client_until(socket, true)
 }
 
-fn spawn_touch_client_until(
-    socket: &str,
-    wait_for_up: bool,
-) -> std::thread::JoinHandle<TouchClientEvents> {
+fn spawn_touch_client_until(socket: &str, wait_for_up: bool) -> ClientThread<TouchClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     // Built before the thread starts: `socket` is a borrow that cannot cross
     // into the `'static` thread, and the closure needs an owned path anyway.
     let shm_path = crate::common::shm_path_for(&format!("{socket}-touch-mapped"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1191,16 +1313,13 @@ pub enum TearingSetup {
 /// other server observation (feedback, configure, map) behaves exactly as
 /// under `spawn_mapped`. The control and manager proxies are held until the
 /// second round-trip has been answered, like every other handle here.
-pub fn spawn_mapped_with_tearing(
-    socket: &str,
-    setup: TearingSetup,
-) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_mapped_with_tearing(socket: &str, setup: TearingSetup) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     // Built before the thread starts: `socket` is a borrow that cannot cross
     // into the `'static` thread, and the closure needs an owned path anyway.
     let shm_path = crate::common::shm_path_for(&format!("{socket}-mapped-tearing"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1306,8 +1425,8 @@ pub fn spawn_mapped_with_tearing(
 /// server turns in which to destroy the surface through
 /// `Runtime::destroy_layer_surface`; the client records the `closed` event and
 /// then disconnects. Returns the observed [`ClientEvents`] via the
-/// `JoinHandle`.
-pub fn spawn_layer_surface(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+/// [`ClientThread`].
+pub fn spawn_layer_surface(socket: &str) -> ClientThread<ClientEvents> {
     spawn_layer_surface_with_zone(socket, 32)
 }
 
@@ -1317,10 +1436,10 @@ pub fn spawn_layer_surface(socket: &str) -> std::thread::JoinHandle<ClientEvents
 pub fn spawn_layer_surface_with_zone(
     socket: &str,
     exclusive_zone: i32,
-) -> std::thread::JoinHandle<ClientEvents> {
+) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1385,14 +1504,14 @@ pub fn spawn_layer_surface_with_zone(
 /// commit that maps it. No destroy is driven: the test compositor for this
 /// leg never destroys, and the run ends when the client disconnects.
 ///
-/// Returns the observed [`ClientEvents`] via the `JoinHandle`.
-pub fn spawn_layer_surface_mapped(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+/// Returns the observed [`ClientEvents`] via the [`ClientThread`].
+pub fn spawn_layer_surface_mapped(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     // Built before the thread starts: `socket` is a borrow that cannot cross
     // into the `'static` thread, and the closure needs an owned path anyway.
     let shm_path = crate::common::shm_path_for(&format!("{socket}-layer-mapped"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1473,14 +1592,12 @@ pub fn spawn_layer_surface_mapped(socket: &str) -> std::thread::JoinHandle<Clien
 /// `wl_subsurface` role at `(10, 20)`, mapped with its own buffer, then a
 /// parent commit folds it into the parent's current state and a final
 /// child-plus-parent commit pair runs the server's handlers against the live
-/// role. Returns the observed [`ClientEvents`] via the `JoinHandle`.
-pub fn spawn_layer_surface_mapped_with_subsurface(
-    socket: &str,
-) -> std::thread::JoinHandle<ClientEvents> {
+/// role. Returns the observed [`ClientEvents`] via the [`ClientThread`].
+pub fn spawn_layer_surface_mapped_with_subsurface(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-layer-subsurface"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1604,11 +1721,11 @@ pub fn spawn_layer_surface_mapped_with_subsurface(
 /// A final bufferless commit, round-tripped, guarantees the mode is current
 /// even if wlroots applies the ack on a later commit rather than
 /// synchronously. Returns the observed [`ClientEvents`] via the
-/// `JoinHandle`.
-pub fn spawn_decoration_client(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+/// [`ClientThread`].
+pub fn spawn_decoration_client(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1677,11 +1794,11 @@ pub fn spawn_decoration_client(socket: &str) -> std::thread::JoinHandle<ClientEv
 ///
 /// The proxy handles are held until after the second round-trip, then dropped;
 /// the connection closing on the thread's return destroys both surfaces.
-/// Returns the observed [`ClientEvents`] via the `JoinHandle`.
-pub fn spawn_subsurface(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+/// Returns the observed [`ClientEvents`] via the [`ClientThread`].
+pub fn spawn_subsurface(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1748,11 +1865,11 @@ pub fn spawn_subsurface(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
 /// its buffer re-attached so it stays mapped: the server's `surface_committed`
 /// handler then runs against a live role, which the commit-time accessor test
 /// in `tests/subsurfaces.rs` asserts on.
-pub fn spawn_subsurface_mapped(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_subsurface_mapped(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-child"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1852,10 +1969,10 @@ pub fn spawn_subsurface_mapped(socket: &str) -> std::thread::JoinHandle<ClientEv
 /// that runs *after* the role object has been freed, so a trailing
 /// `subsurface_parent_id`/`subsurface_parent_state` call there must miss rather
 /// than dereference freed memory.
-pub fn spawn_subsurface_then_destroy_parent(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_subsurface_then_destroy_parent(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1918,10 +2035,10 @@ pub fn spawn_subsurface_then_destroy_parent(socket: &str) -> std::thread::JoinHa
 /// handler, is unexpressible: any child the server can hand a handler
 /// necessarily descends from an installed parent, and installation always
 /// attaches the addon — see that test.)
-pub fn spawn_subsurface_on_roleless_parent(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_subsurface_on_roleless_parent(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -1969,10 +2086,10 @@ pub fn spawn_subsurface_on_roleless_parent(socket: &str) -> std::thread::JoinHan
 /// connection with `activate`. The server's `request_activate` handler firing
 /// is the proof the round trip completed; [`ClientEvents`] records both client
 /// halves.
-pub fn spawn_activation_round_trip(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_activation_round_trip(socket: &str) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -2031,7 +2148,7 @@ pub fn spawn_activation_round_trip(socket: &str) -> std::thread::JoinHandle<Clie
 /// This is [`spawn_toplevel_meta_with`] with the tag phases on; the icon-only
 /// form exists so a test can cover the icon clear path without creating a tag
 /// manager at all.
-pub fn spawn_toplevel_meta(socket: &str) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_toplevel_meta(socket: &str) -> ClientThread<ClientEvents> {
     spawn_toplevel_meta_with(socket, true)
 }
 
@@ -2039,14 +2156,11 @@ pub fn spawn_toplevel_meta(socket: &str) -> std::thread::JoinHandle<ClientEvents
 /// bind they need — run only when `with_tag` is set. With `false` the driver
 /// is the shared icon set/reset flow on its own: the clearing leg reuses it
 /// instead of forking a second driver for the same phases.
-pub fn spawn_toplevel_meta_with(
-    socket: &str,
-    with_tag: bool,
-) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_toplevel_meta_with(socket: &str, with_tag: bool) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-meta"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 
@@ -2169,14 +2283,11 @@ pub enum IconForm {
 /// announced it), then the icon is assigned and applied by a second commit.
 /// Each phase is round-tripped; the server-side handler assertions are the
 /// proof, as for [`spawn_toplevel_meta`].
-pub fn spawn_toplevel_icon_form(
-    socket: &str,
-    form: IconForm,
-) -> std::thread::JoinHandle<ClientEvents> {
+pub fn spawn_toplevel_icon_form(socket: &str, form: IconForm) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let shm_path = crate::common::shm_path_for(&format!("{socket}-icon-form"));
     let stream = crate::common::connect_socket(&path);
-    std::thread::spawn(move || {
+    ClientThread::spawn(&path, move || {
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 

@@ -142,12 +142,21 @@ impl Runtime {
     /// [`crate::ToplevelHandler::toplevel_icon_changed`] once a
     /// [`crate::Backend::run_all`](crate::Backend::run_all) has linked the
     /// signal — create the manager before the run.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_xdg_toplevel_icon_manager(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.xdg_toplevel_icon_manager.borrow().is_some() {
             return Err(Error::Operation(
                 "Runtime::create_xdg_toplevel_icon_manager called twice",
             ));
         }
+        crate::runtime::check_version(
+            version,
+            1,
+            "Runtime::create_xdg_toplevel_icon_manager above version 1",
+        )?;
         // SAFETY: `display` is live for the call; the returned manager is owned
         // by the display and destroyed with it, so this crate never frees it.
         let raw =

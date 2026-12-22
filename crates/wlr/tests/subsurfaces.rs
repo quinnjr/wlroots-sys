@@ -18,9 +18,7 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
-use wlr::{Backend, Display, Runtime, SubsurfaceParentState, SurfaceId, Until};
+use wlr::{Backend, Band, Box2D, Display, Runtime, SubsurfaceParentState, SurfaceId, Until};
 
 /// One `new_subsurface` observation: the announced pair plus everything read
 /// through the transient accessors while the role was live.
@@ -43,6 +41,9 @@ struct NewSubsurface {
     /// `child.as_toplevel()` on the live child surface: must miss for the
     /// same role reason as `toplevel_of`.
     child_as_toplevel_missed: bool,
+    /// Clipping the band the parent's tree is in: the band is not a subsurface
+    /// tree itself, so this finds the one under it.
+    clipped: Option<()>,
 }
 
 /// One observed child commit: the committing child plus the accessor reads
@@ -71,7 +72,7 @@ struct App {
     parent_destroyed: bool,
     /// The client thread, owned here so [`LoopHandler::should_stop`] can end the
     /// single `Until::Stop` run once the client is done.
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl App {
@@ -109,6 +110,9 @@ impl wlr::ToplevelHandler for App {
             toplevel_of_child_missed: runtime.toplevel_of(child).is_none(),
             popup_of_parent_missed: runtime.popup_of(parent).is_none(),
             child_as_toplevel_missed: surface.as_toplevel().is_none(),
+            clipped: runtime.band_node(Band::Toplevel).and_then(|band| {
+                runtime.set_subsurface_tree_clip(band, Some(Box2D::new(0, 0, 4, 4)))
+            }),
         });
     }
 
@@ -212,6 +216,11 @@ fn a_real_client_subsurface_is_observed_and_reads_its_parent() {
     assert!(
         obs.popup_of_parent_missed,
         "popup_of on the live toplevel parent must miss (wrong role)"
+    );
+    assert_eq!(
+        obs.clipped,
+        Some(()),
+        "a client's surface under the band is something to clip"
     );
     assert!(
         obs.child_as_toplevel_missed,

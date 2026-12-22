@@ -141,7 +141,7 @@ struct LayerApp {
     runtime: wlr::Runtime,
     id: Option<wlr::LayerSurfaceId>,
     probe: LayerProbe,
-    client: Option<std::thread::JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     output: Option<wlr::OutputId>,
 }
 
@@ -243,7 +243,7 @@ impl wlr::LoopHandler for LayerApp {
 /// backend, graphics, layer shell, one client, run to the client's
 /// disconnect, join.
 fn run_layer_app(
-    spawn: impl FnOnce(&str) -> std::thread::JoinHandle<common::client::ClientEvents>,
+    spawn: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
 ) -> (LayerApp, common::client::ClientEvents) {
     let _serial = common::headless_guard();
     common::headless_env();
@@ -404,7 +404,7 @@ struct MappedLayerApp {
     runtime: wlr::Runtime,
     id: Option<wlr::LayerSurfaceId>,
     probe: MappedProbe,
-    client: Option<std::thread::JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl MappedLayerApp {
@@ -470,7 +470,7 @@ impl wlr::LoopHandler for MappedLayerApp {
 /// As [`run_layer_app`], but for the watching [`MappedLayerApp`]: same
 /// bootstrap, no destroy.
 fn run_mapped_layer_app(
-    spawn: impl FnOnce(&str) -> std::thread::JoinHandle<common::client::ClientEvents>,
+    spawn: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
 ) -> (MappedLayerApp, common::client::ClientEvents) {
     let _serial = common::headless_guard();
     common::headless_env();
@@ -611,7 +611,7 @@ fn destroy_layer_surface_from_inside_a_commit_handler_defers_to_the_drain() {
         /// was not freed synchronously mid-walk.
         still_live_after_call: Option<bool>,
         destroyed: Option<wlr::LayerSurfaceId>,
-        client: Option<std::thread::JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     }
     impl wlr::OutputHandler for App {
         fn new_output(&mut self, output: &wlr::Output<'_>) {

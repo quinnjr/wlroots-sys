@@ -681,12 +681,21 @@ impl Runtime {
     /// The teardown watch linked here clears the stored pointer when the
     /// display dies, so the double-create guard resets with it: a fresh
     /// display can install a new manager on the same runtime afterwards.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_ext_workspace_manager(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.ext_workspace_manager.borrow().is_some() {
             return Err(Error::Operation(
                 "Runtime::create_ext_workspace_manager called twice",
             ));
         }
+        crate::runtime::check_version(
+            version,
+            1,
+            "Runtime::create_ext_workspace_manager above version 1",
+        )?;
         // SAFETY: `display` is live for the call; wlroots owns the returned
         // manager and frees it with the display.
         let raw = unsafe { sys::wlr_ext_workspace_manager_v1_create(display.as_ptr(), version) };

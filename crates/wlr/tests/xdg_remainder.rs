@@ -8,8 +8,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -74,7 +72,7 @@ struct App {
     /// sub-surface child's commits land here, proving the downcast says no
     /// on a real non-toplevel surface.
     from_surface_misses: Vec<SurfaceRole>,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl App {
@@ -314,17 +312,17 @@ fn run_client_round_trip() -> (App, common::client::ClientEvents) {
 /// returns: every app holds it in a `client` slot for `should_stop` to poll
 /// while the run is live, and hands it back once the run has stopped.
 trait HasClient {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents>;
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents>;
 }
 
 impl HasClient for App {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
         self.client.take().expect("client handle")
     }
 }
 
 impl HasClient for GateApp {
-    fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+    fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
         self.client.take().expect("client handle")
     }
 }
@@ -339,8 +337,8 @@ impl HasClient for GateApp {
 fn run_with<A>(
     version: u32,
     seat: Option<&str>,
-    spawn: impl FnOnce(&str) -> JoinHandle<common::client::ClientEvents>,
-    make_app: impl FnOnce(Runtime, JoinHandle<common::client::ClientEvents>) -> A,
+    spawn: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
+    make_app: impl FnOnce(Runtime, common::client::ClientThread<common::client::ClientEvents>) -> A,
 ) -> (A, common::client::ClientEvents)
 where
     A: wlr::Handlers + HasClient,
@@ -372,7 +370,7 @@ where
 /// so legs that need a different client (mapped buffers, state requests)
 /// share the same server-side observation.
 fn run_client_round_trip_with(
-    spawn_client: impl FnOnce(&str) -> JoinHandle<common::client::ClientEvents>,
+    spawn_client: impl FnOnce(&str) -> common::client::ClientThread<common::client::ClientEvents>,
 ) -> (App, common::client::ClientEvents) {
     run_with(7, None, spawn_client, |runtime, client| App {
         client: Some(client),
@@ -459,7 +457,7 @@ fn requested_true_paths_read_back_client_requests() {
 fn staged_configure_state_reads_back_after_map() {
     struct ConfigureApp {
         runtime: Runtime,
-        client: Option<JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
         staged: Vec<Option<()>>,
         mapped_state: Option<ToplevelState>,
     }
@@ -504,7 +502,7 @@ fn staged_configure_state_reads_back_after_map() {
     }
 
     impl HasClient for ConfigureApp {
-        fn take_client(&mut self) -> JoinHandle<common::client::ClientEvents> {
+        fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
             self.client.take().expect("client handle")
         }
     }
@@ -685,7 +683,7 @@ struct GateApp {
     /// `set_toplevel_parent(live_id, Some(dangling))`: `None` for the unknown
     /// parent miss.
     parent_dangling: Option<Option<bool>>,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
 }
 
 impl GateApp {
@@ -892,7 +890,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for PopupState {
 /// bufferless toplevel commit, map the parent with a 64x64 shm buffer, then
 /// create the popup off the parent's `xdg_surface` with a 32x32 buffer and
 /// commit it. Each phase is round-tripped so the server has observed it.
-fn spawn_popup_client(socket: &str) -> JoinHandle<common::client::ClientEvents> {
+fn spawn_popup_client(socket: &str) -> common::client::ClientThread<common::client::ClientEvents> {
     use std::os::fd::AsFd as _;
     let path = common::isolated_runtime_dir().join(socket);
     let shm_path = common::isolated_runtime_dir().join(format!(
@@ -900,14 +898,14 @@ fn spawn_popup_client(socket: &str) -> JoinHandle<common::client::ClientEvents> 
         std::process::id(),
         socket
     ));
-    let stream = std::os::unix::net::UnixStream::connect(&path).expect("connect to wayland socket");
+    let stream = common::connect_socket(&path);
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set read timeout on wayland socket");
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("set write timeout on wayland socket");
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<PopupState>(&conn).expect("registry queue init");
@@ -1075,5 +1073,185 @@ fn popup_tree_is_walkable_and_hittable_on_a_live_toplevel() {
         app.popup_miss,
         Some(true),
         "popup_surface_at misses far outside the tree"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Setters on a live toplevel that cannot be configured
+// ---------------------------------------------------------------------------
+
+/// Drive a client that asks to be maximized before its first commit, maps,
+/// unmaps by committing a null buffer, and starts again with a first commit.
+fn spawn_remapping_client(
+    socket: &str,
+) -> common::client::ClientThread<common::client::ClientEvents> {
+    use std::os::fd::AsFd as _;
+    let path = common::isolated_runtime_dir().join(socket);
+    let shm_path = common::shm_path_for(&format!("{socket}-remap"));
+    let stream = common::connect_socket(&path);
+    common::client::ClientThread::spawn(&path, move || {
+        let conn = Connection::from_socket(stream).expect("wrap wayland socket");
+        let (globals, mut queue) =
+            registry_queue_init::<PopupState>(&conn).expect("registry queue init");
+        let qh = queue.handle();
+        let mut state = PopupState {
+            events: common::client::ClientEvents::default(),
+        };
+        let compositor: wl_compositor::WlCompositor =
+            globals.bind(&qh, 1..=6, ()).expect("bind wl_compositor");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            globals.bind(&qh, 1..=6, ()).expect("bind xdg_wm_base");
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).expect("bind wl_shm");
+
+        let surface = compositor.create_surface(&qh, ());
+        let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
+        toplevel.set_maximized();
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the first configure is acked");
+
+        const SIDE: i32 = 16;
+        const SIZE: i32 = SIDE * SIDE * 4;
+        let file = common::create_shm_backing(&shm_path, SIZE as u64);
+        let pool = shm.create_pool(file.as_fd(), SIZE, &qh, ());
+        let buffer = pool.create_buffer(0, SIDE, SIDE, SIDE * 4, wl_shm::Format::Argb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut state).expect("roundtrip to map");
+
+        surface.attach(None, 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut state).expect("roundtrip to unmap");
+
+        surface.commit();
+        queue
+            .roundtrip(&mut state)
+            .expect("roundtrip so the second first commit is answered");
+
+        let _ = std::fs::remove_file(&shm_path);
+        state.events
+    })
+}
+
+/// Every setter that ends in `wlr_xdg_surface_schedule_configure`, by name.
+fn every_configuring_setter(runtime: &Runtime, id: ToplevelId) -> Vec<(&'static str, Option<()>)> {
+    let edges = wlr::Edges::default();
+    vec![
+        ("size", runtime.set_toplevel_size(id, 10, 10)),
+        ("activated", runtime.set_toplevel_activated(id, true)),
+        ("maximized", runtime.set_toplevel_maximized(id, true)),
+        ("fullscreen", runtime.set_toplevel_fullscreen(id, false)),
+        ("bounds", runtime.set_toplevel_bounds(id, 10, 10)),
+        ("constrained", runtime.set_toplevel_constrained(id, edges)),
+        ("tiled", runtime.set_toplevel_tiled(id, edges)),
+        ("resizing", runtime.set_toplevel_resizing(id, false)),
+        ("suspended", runtime.set_toplevel_suspended(id, false)),
+        (
+            "wm_capabilities",
+            runtime.set_toplevel_wm_capabilities(id, WmCapabilities::MAXIMIZE),
+        ),
+    ]
+}
+
+/// A toplevel is live but not configurable before its first commit and after
+/// an unmap. wlroots asserts on a configure in both windows, so a setter that
+/// got through would abort this binary.
+#[test]
+fn setters_refuse_a_toplevel_that_cannot_be_configured() {
+    type Results = Vec<(&'static str, Option<()>)>;
+
+    struct RemapApp {
+        runtime: Runtime,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
+        was_unmapped: bool,
+        on_new: Results,
+        on_early_request: Results,
+        after_unmap: Results,
+        on_initial_commit: Vec<Results>,
+        requested_at_initial_commit: Option<bool>,
+    }
+
+    impl HasClient for RemapApp {
+        fn take_client(&mut self) -> common::client::ClientThread<common::client::ClientEvents> {
+            self.client.take().expect("client handle")
+        }
+    }
+    impl wlr::OutputHandler for RemapApp {}
+    impl wlr::SeatHandler for RemapApp {}
+    impl wlr::FdHandler for RemapApp {}
+    impl wlr::LoopHandler for RemapApp {
+        fn should_stop(&mut self) -> bool {
+            self.client.as_ref().is_some_and(|h| h.is_finished())
+        }
+    }
+    impl wlr::ToplevelHandler for RemapApp {
+        fn new_toplevel(&mut self, toplevel: &wlr::Toplevel<'_>) {
+            self.on_new = every_configuring_setter(&self.runtime, toplevel.id());
+        }
+
+        fn request_maximize(&mut self, toplevel: &wlr::Toplevel<'_>, _maximize: bool) {
+            self.on_early_request = every_configuring_setter(&self.runtime, toplevel.id());
+        }
+
+        fn initial_commit(&mut self, toplevel: &wlr::Toplevel<'_>) {
+            self.requested_at_initial_commit
+                .get_or_insert(toplevel.requested().maximized);
+            self.on_initial_commit
+                .push(every_configuring_setter(&self.runtime, toplevel.id()));
+        }
+
+        fn unmapped(&mut self, _id: ToplevelId) {
+            self.was_unmapped = true;
+        }
+
+        fn surface_committed(&mut self, surface: &wlr::Surface<'_>) {
+            // The commit that unmapped the surface, once wlroots is done with
+            // it: the flag is reset after the unmap event.
+            if self.was_unmapped
+                && self.after_unmap.is_empty()
+                && let Some(toplevel) = wlr::Toplevel::from_surface(surface)
+            {
+                self.after_unmap = every_configuring_setter(&self.runtime, toplevel.id());
+            }
+        }
+    }
+
+    let (app, events) = run_with(7, None, spawn_remapping_client, |runtime, client| {
+        RemapApp {
+            runtime,
+            client: Some(client),
+            was_unmapped: false,
+            on_new: Vec::new(),
+            on_early_request: Vec::new(),
+            after_unmap: Vec::new(),
+            on_initial_commit: Vec::new(),
+            requested_at_initial_commit: None,
+        }
+    });
+
+    for (when, results) in [
+        ("new_toplevel", &app.on_new),
+        ("a request before the first commit", &app.on_early_request),
+        ("the commit that unmapped it", &app.after_unmap),
+    ] {
+        assert_eq!(results.len(), 10, "the setters ran at {when}");
+        for (name, result) in results {
+            assert_eq!(*result, None, "{name} is refused at {when}");
+        }
+    }
+    assert_eq!(app.on_initial_commit.len(), 2, "one per map cycle");
+    for (name, result) in app.on_initial_commit.iter().flatten() {
+        assert_eq!(*result, Some(()), "{name} is accepted at initial_commit");
+    }
+    assert_eq!(
+        app.requested_at_initial_commit,
+        Some(true),
+        "a request made too early to grant can still be read at initial_commit"
+    );
+    assert!(
+        events.acked_configures >= 2,
+        "both first commits were answered"
     );
 }

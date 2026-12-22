@@ -12,8 +12,6 @@
 
 mod common;
 
-use std::thread::JoinHandle;
-
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_compositor, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -203,7 +201,7 @@ fn foreign_registry_and_managers_are_created_once() {
 /// Records what each handler call observed, and owns the client thread.
 struct App {
     runtime: Runtime,
-    client: Option<JoinHandle<common::client::ClientEvents>>,
+    client: Option<common::client::ClientThread<common::client::ClientEvents>>,
     /// Every `request_activate` delivery: the resolved target plus the token
     /// evidence snapshot. The token is stored (not just the target) so the
     /// serial/seat/requesting-surface snapshot gets asserted, not only the
@@ -378,7 +376,7 @@ fn activation_token_round_trips_from_a_client() {
 #[test]
 fn activation_token_names_a_tracked_requesting_toplevel() {
     struct TrackedApp {
-        client: Option<JoinHandle<()>>,
+        client: Option<common::client::ClientThread<()>>,
         activations: Vec<(Option<ToplevelId>, ActivationToken)>,
     }
     impl wlr::OutputHandler for TrackedApp {}
@@ -450,7 +448,7 @@ fn activation_token_names_a_tracked_requesting_toplevel() {
 #[test]
 fn activation_token_requesting_popup_resolves_to_none() {
     struct PopupApp {
-        client: Option<JoinHandle<()>>,
+        client: Option<common::client::ClientThread<()>>,
         activations: Vec<(Option<ToplevelId>, ActivationToken)>,
     }
     impl wlr::OutputHandler for PopupApp {}
@@ -566,7 +564,7 @@ fn foreign_export_round_trips_a_live_toplevel() {
 fn foreign_export_is_withdrawn_when_its_toplevel_dies() {
     struct DeathApp {
         runtime: Runtime,
-        client: Option<JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
         exported: Option<wlr::ForeignExported>,
         handle: Option<String>,
     }
@@ -665,7 +663,7 @@ fn dialog_downcast_misses_on_a_live_toplevel() {
 
     struct DialogApp {
         runtime: Runtime,
-        client: Option<JoinHandle<common::client::ClientEvents>>,
+        client: Option<common::client::ClientThread<common::client::ClientEvents>>,
         saw_toplevel: bool,
         dialog: Option<bool>,
         dialog_of: Option<bool>,
@@ -853,14 +851,14 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for LiveState {
 /// modal *before* its first commit (the role exists from `get_xdg_dialog`
 /// on), commit, then clear the flag with `unset_modal` and commit again so
 /// the server observes both edges.
-fn spawn_dialog_client(socket: &str) -> JoinHandle<()> {
+fn spawn_dialog_client(socket: &str) -> common::client::ClientThread<()> {
     let path = common::isolated_runtime_dir().join(socket);
     // `connect_socket` bounds the blocking waits inside the thread (see
     // `common::IO_TIMEOUT`): without them a stuck hop leaves `roundtrip`
     // blocked forever, the thread never finishes, and CI hangs where it should
     // fail.
     let stream = common::connect_socket(&path);
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<LiveState>(&conn).expect("registry queue init");
@@ -912,12 +910,12 @@ fn spawn_dialog_client(socket: &str) -> JoinHandle<()> {
 /// naming it and once naming nothing. A hand-rolled `Dispatch` for
 /// `xdg_system_bell_v1` (the `LiveState` impl above) is all the binding the
 /// generated `XdgSystemBellV1` type needs — no harness change.
-fn spawn_bell_client(socket: &str) -> JoinHandle<()> {
+fn spawn_bell_client(socket: &str) -> common::client::ClientThread<()> {
     let path = common::isolated_runtime_dir().join(socket);
     // Bounded waits, as for the dialog driver above (`common::IO_TIMEOUT` via
     // the helper).
     let stream = common::connect_socket(&path);
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<LiveState>(&conn).expect("registry queue init");
@@ -967,12 +965,12 @@ fn spawn_bell_client(socket: &str) -> JoinHandle<()> {
 /// real input device plus a mapped, focused surface — beyond what this
 /// harness drives. The token therefore carries the unset serial `0` and no
 /// seat, which the test pins alongside the tracked requesting toplevel.
-fn spawn_activation_tracked_client(socket: &str) -> JoinHandle<()> {
+fn spawn_activation_tracked_client(socket: &str) -> common::client::ClientThread<()> {
     let path = common::isolated_runtime_dir().join(socket);
     // Bounded waits, as for the dialog driver above (`common::IO_TIMEOUT` via
     // the helper).
     let stream = common::connect_socket(&path);
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<LiveState>(&conn).expect("registry queue init");
@@ -1039,12 +1037,12 @@ fn spawn_activation_tracked_client(socket: &str) -> JoinHandle<()> {
 /// target to the parent but must filter the requesting surface to `None`:
 /// since 0.20.28 a popup surface carries an id addon of its own, and without
 /// the popup check that id would mislabel as a toplevel.
-fn spawn_activation_popup_client(socket: &str) -> JoinHandle<()> {
+fn spawn_activation_popup_client(socket: &str) -> common::client::ClientThread<()> {
     let path = common::isolated_runtime_dir().join(socket);
     // Bounded waits, as for the dialog driver above (`common::IO_TIMEOUT` via
     // the helper).
     let stream = common::connect_socket(&path);
-    std::thread::spawn(move || {
+    common::client::ClientThread::spawn(&path, move || {
         let conn = Connection::from_socket(stream).expect("wrap wayland socket");
         let (globals, mut queue) =
             registry_queue_init::<LiveState>(&conn).expect("registry queue init");
@@ -1125,7 +1123,7 @@ fn spawn_activation_popup_client(socket: &str) -> JoinHandle<()> {
 
 struct DialogLiveApp {
     runtime: Runtime,
-    client: Option<JoinHandle<()>>,
+    client: Option<common::client::ClientThread<()>>,
     id: Option<ToplevelId>,
     surface_id: Option<wlr::SurfaceId>,
     /// `toplevel.dialog()` on the live toplevel at `initial_commit`.
@@ -1268,7 +1266,7 @@ fn dialog_round_trips_on_a_live_dialog() {
 
 struct BellApp {
     runtime: Runtime,
-    client: Option<JoinHandle<()>>,
+    client: Option<common::client::ClientThread<()>>,
     rings: Vec<Option<wlr::SurfaceId>>,
     /// Whether the surface the first ring named resolved through
     /// `Runtime::surface` while live (sampled in the handler: the surface is

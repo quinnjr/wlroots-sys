@@ -401,7 +401,10 @@ impl<'h> SceneNode<'h> {
     /// A node with a disabled ancestor is not drawn even though this reads
     /// `true` — wlroots keeps each node's own flag and composes them at draw
     /// time. [`coords`](Self::coords) is the query that answers "is this
-    /// actually visible".
+    /// actually visible". While the session is locked, this is `false` for
+    /// every child of the scene root but [`Band::Lock`](crate::Band::Lock);
+    /// [`Runtime::node_enabled`](crate::Runtime::node_enabled) then still
+    /// answers with what the compositor asked for.
     pub fn enabled(&self) -> bool {
         // SAFETY: the handle's lifetime guarantees the node is live.
         unsafe { (*self.raw.as_ptr()).enabled }

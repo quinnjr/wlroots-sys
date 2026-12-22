@@ -234,45 +234,11 @@ impl<'h> Toplevel<'h> {
     /// inert resource — a toplevel whose client disconnected between wlroots
     /// queueing an event and this crate delivering it.
     pub fn pid(&self) -> Option<u32> {
-        use sys::wayland_sys::ffi_dispatch;
-        #[allow(unused_imports)]
-        use sys::wayland_sys::server::*;
-
-        // SAFETY: the handle's lifetime guarantees the toplevel is live, so
-        // its `resource` is a live `wl_resource`; both libwayland calls are
-        // reads, and the out-parameters are stack locals of the right types.
+        // SAFETY: the handle's lifetime guarantees the toplevel is live, so its
+        // `resource` is null or a live `wl_resource`.
         unsafe {
-            let resource = (*self.raw.as_ptr()).resource;
-            if resource.is_null() {
-                return None;
-            }
-            let client = ffi_dispatch!(
-                sys::wayland_sys::server::wayland_server_handle(),
-                wl_resource_get_client,
-                resource
-            );
-            if client.is_null() {
-                return None;
-            }
-            // The three out-parameters are `wayland-sys`' own types, not
-            // bindgen's look-alikes: `wl_client_get_credentials` is
-            // libwayland's, so the identity that has to match is the one the
-            // `ffi_dispatch!` function pointer was declared with. bindgen's
-            // `sys::pid_t` also only exists when some *gated* wlroots header
-            // happens to pull in `<sys/types.h>`, which made this line fail to
-            // compile with `--no-default-features`.
-            let mut pid: sys::wayland_sys::pid_t = 0;
-            let mut uid: sys::wayland_sys::uid_t = 0;
-            let mut gid: sys::wayland_sys::gid_t = 0;
-            ffi_dispatch!(
-                sys::wayland_sys::server::wayland_server_handle(),
-                wl_client_get_credentials,
-                client,
-                &raw mut pid,
-                &raw mut uid,
-                &raw mut gid
-            );
-            u32::try_from(pid).ok()
+            let client = crate::security_context::client_of((*self.raw.as_ptr()).resource)?;
+            crate::security_context::credentials(client).0
         }
     }
 
