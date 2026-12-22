@@ -205,7 +205,7 @@ pub use xdg_dialog::Dialog;
 pub use xdg_foreign::{ForeignExportInfo, ForeignExported};
 pub use xdg_toplevel_icon::ToplevelIcon;
 #[cfg(wlr_has_xwayland)]
-pub use xwayland::{XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
+pub use xwayland::{XwaylandRequested, XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
 
 /// The wlroots version this build of `wlr` binds, as `(major, minor)`.
 ///

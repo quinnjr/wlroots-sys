@@ -216,6 +216,39 @@ impl<'h> XwaylandSurface<'h> {
         unsafe { (*self.raw.as_ptr()).modal }
     }
 
+    /// The state the client asked for with `_NET_WM_STATE`, copied out. The X11
+    /// counterpart of [`Toplevel::requested`](crate::Toplevel::requested).
+    ///
+    /// A client asks before its window is mapped by setting that property,
+    /// which wlroots reads just before
+    /// [`xwayland_surface_associate`](crate::ToplevelHandler::xwayland_surface_associate).
+    /// No `xwayland_request_*` callback is made for that. So look here from then
+    /// on, at the latest in
+    /// [`xwayland_surface_mapped`](crate::ToplevelHandler::xwayland_surface_mapped),
+    /// and answer with [`Runtime::set_xwayland_surface_maximized`] and the like.
+    /// In
+    /// [`new_xwayland_surface`](crate::ToplevelHandler::new_xwayland_surface)
+    /// it is too early.
+    ///
+    /// X11 has one state for what is asked for and what is, unlike xdg-shell. So
+    /// this is also what the compositor last set by those methods, and a window
+    /// that is mapped again may still have the state that it had before.
+    ///
+    /// [`Runtime::set_xwayland_surface_maximized`]: crate::Runtime::set_xwayland_surface_maximized
+    #[must_use]
+    pub fn requested(&self) -> XwaylandRequested {
+        // SAFETY: the handle's lifetime guarantees the surface is live, and
+        // these are plain `bool` fields.
+        unsafe {
+            let raw = self.raw.as_ptr();
+            XwaylandRequested {
+                maximized: (*raw).maximized_horz || (*raw).maximized_vert,
+                minimized: (*raw).minimized,
+                fullscreen: (*raw).fullscreen,
+            }
+        }
+    }
+
     /// The window's `_NET_WM_WINDOW_TYPE`, resolved to the single most specific
     /// [`XwaylandWindowType`] this crate recognises.
     ///
@@ -318,6 +351,19 @@ impl<'h> XwaylandSurface<'h> {
     }
 }
 
+/// The state an X11 window asks for, from [`XwaylandSurface::requested`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct XwaylandRequested {
+    /// Maximized, in either direction or both, as for
+    /// [`xwayland_request_maximize`](crate::ToplevelHandler::xwayland_request_maximize).
+    pub maximized: bool,
+    /// Minimized.
+    pub minimized: bool,
+    /// Fullscreen.
+    pub fullscreen: bool,
+}
+
 /// Copy a wlroots-owned C string field out, or `None` if it is null.
 ///
 /// # Safety
@@ -383,6 +429,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn requested_reads_each_state_and_either_direction() {
+        let scratch = ScratchSurface::new();
+        let id = XwaylandSurfaceId(1);
+        let asked = |horz, vert, minimized, fullscreen| {
+            // SAFETY: `scratch` outlives the handle, and the fields are plain
+            // scalars in bounds of the allocation.
+            unsafe {
+                (*scratch.surface).maximized_horz = horz;
+                (*scratch.surface).maximized_vert = vert;
+                (*scratch.surface).minimized = minimized;
+                (*scratch.surface).fullscreen = fullscreen;
+                let asked = scratch.handle(id).requested();
+                (asked.maximized, asked.minimized, asked.fullscreen)
+            }
+        };
+        assert_eq!(asked(false, false, false, false), (false, false, false));
+        assert_eq!(asked(true, false, false, false), (true, false, false));
+        assert_eq!(asked(false, true, false, false), (true, false, false));
+        assert_eq!(asked(false, false, true, false), (false, true, false));
+        assert_eq!(asked(false, false, false, true), (false, false, true));
     }
 
     #[test]
