@@ -24,12 +24,21 @@ impl Runtime {
     /// [`crate::ToplevelHandler::system_bell_ring`] once a
     /// [`crate::Backend::run_all`](crate::Backend::run_all) has linked the
     /// signal — create the manager before the run.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_xdg_system_bell(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.xdg_system_bell.borrow().is_some() {
             return Err(Error::Operation(
                 "Runtime::create_xdg_system_bell called twice",
             ));
         }
+        crate::runtime::check_version(
+            version,
+            1,
+            "Runtime::create_xdg_system_bell above version 1",
+        )?;
         // SAFETY: `display` is live for the call; the returned manager is owned
         // by the display and destroyed with it, so this crate never frees it.
         let raw = unsafe { sys::wlr_xdg_system_bell_v1_create(display.as_ptr(), version) };

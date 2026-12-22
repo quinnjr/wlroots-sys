@@ -27,10 +27,15 @@ impl Runtime {
     /// `version` is the protocol version to advertise. The global lives and
     /// dies with `display`; this crate never frees it, and there is no other
     /// call against it — advertising it is the whole API.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_fixes(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.fixes.borrow().is_some() {
             return Err(Error::Operation("Runtime::create_fixes called twice"));
         }
+        crate::runtime::check_version(version, 1, "Runtime::create_fixes above version 1")?;
         // SAFETY: `display` is live for the call; wlroots owns the returned
         // global and its display-destroy listener frees it with the display.
         let raw = unsafe { sys::wlr_fixes_create(display.as_ptr(), version) };

@@ -116,12 +116,21 @@ impl Runtime {
     ///
     /// `version` is the protocol version to advertise; the interface currently
     /// has one version.
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_xdg_dialog_manager(&self, display: &crate::Display, version: u32) -> Result<()> {
         if self.inner.xdg_dialog_manager.borrow().is_some() {
             return Err(crate::Error::Operation(
                 "Runtime::create_xdg_dialog_manager called twice",
             ));
         }
+        crate::runtime::check_version(
+            version,
+            1,
+            "Runtime::create_xdg_dialog_manager above version 1",
+        )?;
         // SAFETY: `display` is live for the call; the returned manager is owned
         // by the display and destroyed with it, so this crate never frees it.
         let raw = unsafe { sys::wlr_xdg_wm_dialog_v1_create(display.as_ptr(), version) };

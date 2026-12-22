@@ -3887,6 +3887,41 @@ pub struct Runtime {
     pub(crate) inner: Rc<RuntimeInner>,
 }
 
+/// Refuse a protocol version newer than the `max` wlroots implements, which
+/// its constructor asserts on. `max` is a private `#define` in each protocol's
+/// C file, so it is repeated at each call.
+pub(crate) fn check_version(version: u32, max: u32, refusal: &'static str) -> Result<()> {
+    if version > max {
+        return Err(Error::Operation(refusal));
+    }
+    Ok(())
+}
+
+/// How many outputs one scene can hold. `wlr_scene_output_create` gives each
+/// the lowest free index and asserts it is below this, because an index is a
+/// bit in a `uint64_t`.
+const MAX_SCENE_OUTPUTS: usize = 64;
+
+/// Whether `scene` holds as many outputs as it can.
+///
+/// # Safety
+///
+/// `scene` must be a live scene.
+unsafe fn scene_is_full(scene: NonNull<sys::wlr_scene>) -> bool {
+    // SAFETY: the list head lives in the scene, and every link in it in a live
+    // scene output, which unlinks itself before it is freed. Only read.
+    unsafe {
+        let head = &raw const (*scene.as_ptr()).outputs;
+        let mut count = 0;
+        let mut link: *const sys::wl_list = (*head).next;
+        while !std::ptr::eq(link, head) {
+            count += 1;
+            link = (*link).next;
+        }
+        count >= MAX_SCENE_OUTPUTS
+    }
+}
+
 impl Runtime {
     /// Create an empty runtime.
     ///
@@ -4543,7 +4578,8 @@ impl Runtime {
     /// # Errors
     ///
     /// [`Error::Operation`] if [`init_graphics`](Runtime::init_graphics) has
-    /// not run, or if `wlr_output_init_render` failed;
+    /// not run, if the scene already has 64 outputs, which is all it can
+    /// hold, or if `wlr_output_init_render` failed;
     /// [`Error::Create`] if wlroots could not place the output in the layout
     /// or the scene.
     pub fn init_output(&self, output: &Output<'_>) -> Result<()> {
@@ -4582,6 +4618,12 @@ impl Runtime {
         // scene is this runtime's own.
         if !unsafe { sys::wlr_scene_get_scene_output(scene.as_ptr(), output.as_ptr()) }.is_null() {
             return Err(Error::Operation("Runtime::init_output called twice"));
+        }
+        // Before the output is given a renderer or a place in the layout, so a
+        // refusal leaves nothing half done.
+        // SAFETY: the scene is this runtime's own.
+        if unsafe { scene_is_full(scene) } {
+            return Err(Error::Operation("Runtime::init_output past 64 outputs"));
         }
 
         // SAFETY: the handle's lifetime guarantees the output is live; the
@@ -4889,11 +4931,8 @@ impl Runtime {
     /// call rather than a C function, since none ran; match on the variant,
     /// as this doc already tells you to).
     ///
-    /// **Known hole, kept for compatibility:** `width`/`height` are not
-    /// checked non-negative — see [`set_rect_size`](Runtime::set_rect_size)'s
-    /// doc, which documents the identical assert on the sibling C call this
-    /// one shares it with (`wlr_scene_rect_create` versus
-    /// `wlr_scene_rect_set_size`).
+    /// [`Error::Operation`] for a negative `width` or `height`, which
+    /// `wlr_scene_rect_create` asserts against.
     pub fn add_rect(&self, width: i32, height: i32, color: [f32; 4]) -> Result<RectId> {
         // Refused while a node borrow or a scene walk is live.
         //
@@ -4912,6 +4951,9 @@ impl Runtime {
         // one that gets relied on.
         if self.scene_is_being_walked() {
             return Err(Error::Reentrant("scene insertion during a walk"));
+        }
+        if !Self::non_negative_extent(width, height) {
+            return Err(Error::Operation("Runtime::add_rect with a negative size"));
         }
         let scene = {
             let g = self.inner.graphics.borrow();
@@ -4988,7 +5030,8 @@ impl Runtime {
     ///
     /// `None` if this runtime has no live toplevel with that id (including
     /// a stale one — see [`set_toplevel_size`](Runtime::set_toplevel_size)'s
-    /// doc), or if wlroots could not create the node.
+    /// doc), for a negative `width` or `height`, or if wlroots could not
+    /// create the node.
     pub fn add_rect_in_toplevel(
         &self,
         toplevel: ToplevelId,
@@ -5012,6 +5055,9 @@ impl Runtime {
         // knowable from here — and a rule that holds only sometimes is the
         // one that gets relied on.
         if self.scene_is_being_walked() {
+            return None;
+        }
+        if !Self::non_negative_extent(width, height) {
             return None;
         }
         let entry = self.toplevel_entry(toplevel)?;
@@ -5073,9 +5119,8 @@ impl Runtime {
     /// identical shape [`add_rect`](Runtime::add_rect)'s own doc describes
     /// for the same case.
     ///
-    /// **Known hole, shared with [`add_rect`](Runtime::add_rect):**
-    /// `width`/`height` are not checked non-negative — see
-    /// [`set_rect_size`](Runtime::set_rect_size)'s doc.
+    /// [`Error::Operation`] for a negative `width` or `height`, as for
+    /// [`add_rect`](Runtime::add_rect).
     pub fn add_rect_in_band(
         &self,
         band: Band,
@@ -5100,6 +5145,11 @@ impl Runtime {
         // one that gets relied on.
         if self.scene_is_being_walked() {
             return Err(Error::Reentrant("scene insertion during a walk"));
+        }
+        if !Self::non_negative_extent(width, height) {
+            return Err(Error::Operation(
+                "Runtime::add_rect_in_band with a negative size",
+            ));
         }
         // Same reasoning as `add_rect`'s identical branch: no
         // `wlr_scene_rect_create` ran, so the payload names this Rust entry
@@ -5210,17 +5260,13 @@ impl Runtime {
         Some(())
     }
 
-    /// Resize a rect. `None` if this runtime never issued `rect`.
-    ///
-    /// **Known hole, kept for compatibility:** unlike
-    /// [`set_buffer_dest_size`](Runtime::set_buffer_dest_size), this does
-    /// **not** guard against a negative `width`/`height` — this signature
-    /// was already published (0.20.1) before that asymmetry was noticed, and
-    /// adding the guard now would silently change already-published
-    /// behaviour (an abort becoming a `None`) rather than a memory-safety
-    /// fix, so it is documented instead. `wlr_scene_rect_set_size` asserts
-    /// both are non-negative; passing a negative one aborts the process.
+    /// Resize a rect. `None` if this runtime never issued `rect`, or for a
+    /// negative `width` or `height`, which `wlr_scene_rect_set_size` asserts
+    /// against; the rect then keeps its size.
     pub fn set_rect_size(&self, rect: RectId, width: i32, height: i32) -> Option<()> {
+        if !Self::non_negative_extent(width, height) {
+            return None;
+        }
         let raw = self.rect_ptr(rect)?;
         // SAFETY: as for `set_rect_position` — see that call's own comment
         // for the current (post-`remove_rect`) argument.
@@ -5608,12 +5654,6 @@ impl Runtime {
     /// process, so this is checked first rather than handed through. (Zero
     /// is accepted and passed on: wlroots documents zero as "use the
     /// buffer's own size", not as an error.)
-    ///
-    /// [`set_rect_size`](Runtime::set_rect_size) has the identical C-side
-    /// assert on `wlr_scene_rect_set_size` and is **not** guarded — that
-    /// method was already published before this one existed, so adding the
-    /// guard there now would be an observable behaviour change to a frozen
-    /// signature. Noted here rather than silently left inconsistent.
     pub fn set_buffer_dest_size(&self, buffer: BufferId, width: i32, height: i32) -> Option<()> {
         if width < 0 || height < 0 {
             return None;
@@ -6770,13 +6810,6 @@ impl Runtime {
     /// Create a solid-colour rect under `parent`, in the **premultiplied**
     /// RGBA [`add_rect`](Runtime::add_rect) takes.
     ///
-    /// Unlike [`add_rect`](Runtime::add_rect), a negative dimension is refused
-    /// rather than handed to wlroots, which asserts on one. That asymmetry is
-    /// deliberate: `add_rect`'s signature was published in 0.20.1 without the
-    /// guard and cannot gain one within this wlroots minor (see
-    /// [`set_rect_size`](Runtime::set_rect_size)'s own doc); this method is new
-    /// and starts out right.
-    ///
     /// `None` if `parent` is unknown, stale or not a tree, if either dimension
     /// is negative, or if wlroots could not create the node.
     pub fn create_rect(
@@ -7406,6 +7439,7 @@ impl Runtime {
     /// added only once, and wlroots asserts it, which on this distribution's
     /// build is a process abort rather than an error. Use
     /// [`scene_output`](Runtime::scene_output) to ask for the existing one.
+    /// `None` as well once the scene has 64 outputs, which is all it can hold.
     pub fn add_scene_output(&self, output: OutputId) -> Option<SceneOutputId> {
         let raw = self.output_ptr(output)?;
         let scene = self.scene_ptr()?;
@@ -7414,8 +7448,12 @@ impl Runtime {
         if !existing.is_null() {
             return None;
         }
-        // SAFETY: as above; the check just made is `wlr_scene_output_create`'s
-        // own "only once" precondition.
+        // SAFETY: the scene is this runtime's own.
+        if unsafe { scene_is_full(scene) } {
+            return None;
+        }
+        // SAFETY: as above; the checks just made are `wlr_scene_output_create`'s
+        // own preconditions, "only once" and room for one more.
         let so = unsafe { sys::wlr_scene_output_create(scene.as_ptr(), raw.as_ptr()) };
         let so = NonNull::new(so)?;
         // SAFETY: wlroots just created this scene output in this runtime's
@@ -7882,6 +7920,10 @@ impl Runtime {
     /// [`Error::Operation`] if a shell already exists on this runtime, or if
     /// [`init_graphics`](Runtime::init_graphics) has not run yet;
     /// [`Error::Create`] if wlroots could not create the shell.
+    ///
+    /// A `version` above 7, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_xdg_shell(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.xdg_shell.borrow().is_some() {
             return Err(Error::Operation("Runtime::create_xdg_shell called twice"));
@@ -7891,6 +7933,7 @@ impl Runtime {
                 "Runtime::create_xdg_shell before init_graphics",
             ));
         }
+        check_version(version, 7, "Runtime::create_xdg_shell above version 7")?;
         // SAFETY: `display` is live for the call; the returned shell is owned
         // by the display and destroyed with it, so this crate never frees it.
         let raw = unsafe { sys::wlr_xdg_shell_create(display.as_ptr(), version) };
@@ -8196,12 +8239,21 @@ impl Runtime {
     ///
     /// Once created, a surface's effective hint is readable through
     /// [`Surface::tearing_hint`] (and its by-id form [`Runtime::tearing_hint`]).
+    ///
+    /// A `version` above 1, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_tearing_control_manager(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.tearing_control_manager.borrow().is_some() {
             return Err(Error::Operation(
                 "Runtime::create_tearing_control_manager called twice",
             ));
         }
+        check_version(
+            version,
+            1,
+            "Runtime::create_tearing_control_manager above version 1",
+        )?;
         // SAFETY: `display` is live for the call; the returned manager is
         // owned by the display and destroyed with it, so this crate never
         // frees it.
@@ -10168,9 +10220,14 @@ impl Runtime {
     /// unknown `sibling` id is treated as `None` (stack to the top/bottom),
     /// never as a dangling pointer.
     ///
-    /// Also a no-op for an override-redirect window, which the window manager
-    /// does not stack: wlroots asserts the window is a managed one. A window
-    /// can become override-redirect while it is live, so check
+    /// Also a no-op when the window, or a known `sibling`, is not in wlroots'
+    /// stack: an override-redirect window, which the window manager does not
+    /// stack, or one the X server has not mapped, which wlroots puts at the
+    /// bottom of the stack when it is. wlroots asserts the first for the
+    /// window. The rest it takes, and then drops the window from the
+    /// `_NET_CLIENT_LIST_STACKING` it publishes, or names a window that does
+    /// not exist to the X server. A window can become override-redirect while
+    /// it is live, so check
     /// [`override_redirect`](crate::XwaylandSurface::override_redirect) when
     /// it matters whether the call took effect.
     #[cfg(wlr_has_xwayland)]
@@ -10184,23 +10241,47 @@ impl Runtime {
             return;
         };
         // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`).
-        if unsafe { (*raw.as_ptr()).override_redirect } {
+        if !unsafe { Self::xwayland_surface_is_stacked(raw) } {
             return;
         }
         // A sibling we no longer know is resolved to null rather than a stale
         // pointer, so restack degrades to a plain top/bottom move.
-        let sibling_ptr = sibling
-            .and_then(|s| self.xwayland_surface_ptr(s))
-            .map_or(std::ptr::null_mut(), |s| s.as_ptr());
+        let sibling = sibling.and_then(|s| self.xwayland_surface_ptr(s));
+        // SAFETY: as for `raw`.
+        if sibling.is_some_and(|s| !unsafe { Self::xwayland_surface_is_stacked(s) }) {
+            return;
+        }
+        let sibling_ptr = sibling.map_or(std::ptr::null_mut(), |s| s.as_ptr());
         let mode = if above {
             sys::xcb_stack_mode_t::XCB_STACK_MODE_ABOVE
         } else {
             sys::xcb_stack_mode_t::XCB_STACK_MODE_BELOW
         };
         // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`)
-        // and managed, which wlroots asserts; `sibling_ptr` is either null or another live surface from this same
+        // and stacked, so managed, which wlroots asserts; `sibling_ptr` is either null or another live surface from this same
         // table, and wlroots accepts null to mean "top/bottom of the stack".
         unsafe { sys::wlr_xwayland_surface_restack(raw.as_ptr(), sibling_ptr, mode) };
+    }
+
+    /// Whether wlroots has `raw` in its stacking order, which holds managed
+    /// windows from when the X server maps them until it unmaps them.
+    ///
+    /// Outside it a window's `stack_link` points at itself, and
+    /// `wlr_xwayland_surface_restack` does not look: a window put next to such
+    /// a sibling leaves the stack to join it, and one raised while the stack is
+    /// empty is put above whatever the list head's neighbouring bytes are.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live surface.
+    #[cfg(wlr_has_xwayland)]
+    unsafe fn xwayland_surface_is_stacked(raw: NonNull<sys::wlr_xwayland_surface>) -> bool {
+        // SAFETY: plain field reads on a live surface; the link is only
+        // compared with its own address.
+        unsafe {
+            let link = &raw const (*raw.as_ptr()).stack_link;
+            !(*raw.as_ptr()).override_redirect && !std::ptr::eq((*link).next, link)
+        }
     }
 
     /// The scene tree the Xwayland surface `id` renders through, or `None` if
@@ -12970,10 +13051,15 @@ impl Runtime {
     ///
     /// [`Error::Operation`] if a layer shell already exists on this runtime;
     /// [`Error::Create`] if wlroots could not create it.
+    ///
+    /// A `version` above 5, the newest this wlroots implements, is
+    /// [`Error::Operation`](crate::Error::Operation), with nothing created:
+    /// wlroots asserts on it.
     pub fn create_layer_shell(&self, display: &Display, version: u32) -> Result<()> {
         if self.inner.layer_shell.borrow().is_some() {
             return Err(Error::Operation("Runtime::create_layer_shell called twice"));
         }
+        check_version(version, 5, "Runtime::create_layer_shell above version 5")?;
         // SAFETY: `display` is live for the call; the returned shell is
         // owned by the display and destroyed with it, so this crate never
         // frees it.
@@ -16540,6 +16626,69 @@ mod tests {
 
         rt.restack_xwayland_surface(id, None, true);
         rt.restack_xwayland_surface(id, None, false);
+    }
+
+    /// The same assert through the toplevel form. The tree is never reached.
+    #[test]
+    fn a_rect_in_a_toplevel_with_a_negative_size_is_refused() {
+        let rt = Runtime::new().expect("runtime");
+        let id = record_toplevel_with_surface(&rt, true);
+        assert_eq!(rt.add_rect_in_toplevel(id, -1, 4, [0.0; 4]), None);
+        assert_eq!(rt.add_rect_in_toplevel(id, 4, -1, [0.0; 4]), None);
+    }
+
+    /// A blank window whose `stack_link` is either in a list of its own, as
+    /// wlroots leaves one it is not stacking, or in one with a second link.
+    /// Leaked, like every fabricated object here.
+    #[cfg(wlr_has_xwayland)]
+    fn record_xwayland_window(rt: &Runtime, stacked: bool) -> XwaylandSurfaceId {
+        use std::alloc::{Layout, alloc_zeroed};
+
+        // SAFETY: both layouts are non-zero-sized, so `alloc_zeroed` returns
+        // null (checked) or a suitably aligned, zeroed allocation, which stays
+        // exclusively owned; the links written are in bounds.
+        unsafe {
+            let window = alloc_zeroed(Layout::new::<sys::wlr_xwayland_surface>())
+                .cast::<sys::wlr_xwayland_surface>();
+            let head = alloc_zeroed(Layout::new::<sys::wl_list>()).cast::<sys::wl_list>();
+            assert!(!window.is_null() && !head.is_null(), "allocation failed");
+            let link = &raw mut (*window).stack_link;
+            let neighbour = if stacked { head } else { link };
+            (*link).next = neighbour;
+            (*link).prev = neighbour;
+            (*head).next = link;
+            (*head).prev = link;
+            let id = XwaylandSurfaceId(next_id());
+            rt.record_xwayland_surface(id, NonNull::new(window).expect("checked"));
+            id
+        }
+    }
+
+    /// wlroots does not check that either window is in its stack. These blank
+    /// ones have no X connection, so a call that got through would crash.
+    #[cfg(wlr_has_xwayland)]
+    #[test]
+    fn restacking_involving_a_window_outside_the_stack_is_a_no_op() {
+        let rt = Runtime::new().expect("runtime");
+        let stacked = record_xwayland_window(&rt, true);
+        let unmapped = record_xwayland_window(&rt, false);
+        let menu = record_xwayland_window(&rt, false);
+        let raw = rt.xwayland_surface_ptr(menu).expect("just recorded");
+        // SAFETY: the leaked allocation above.
+        unsafe { (*raw.as_ptr()).override_redirect = true };
+
+        for above in [true, false] {
+            rt.restack_xwayland_surface(unmapped, None, above);
+            rt.restack_xwayland_surface(unmapped, Some(stacked), above);
+            rt.restack_xwayland_surface(stacked, Some(unmapped), above);
+            rt.restack_xwayland_surface(stacked, Some(menu), above);
+        }
+        let predicate = |id| {
+            let raw = rt.xwayland_surface_ptr(id).expect("just recorded");
+            // SAFETY: as above.
+            unsafe { Runtime::xwayland_surface_is_stacked(raw) }
+        };
+        assert!(predicate(stacked), "or the guard would refuse everything");
     }
 
     /// H2, at the table level: a decision staged before the initial commit
