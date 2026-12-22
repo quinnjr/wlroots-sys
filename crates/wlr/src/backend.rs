@@ -2414,6 +2414,13 @@ impl<'d> Backend<'d> {
             let stop = session.dispatcher.in_handler_frame(|| unsafe {
                 (hooks.should_stop)(session.dispatcher.state_ptr())
             });
+            // What it caused, before the run can end.
+            //
+            // SAFETY: as above, and the frame is over.
+            unsafe {
+                let deliver = session.deliver;
+                session.dispatcher.deliver_deferred(&session, deliver);
+            }
             if stop {
                 return Ok(());
             }
@@ -2819,6 +2826,7 @@ impl<'d> Backend<'d> {
             // exactly as for the xdg shell above — null liveness is correct.
             // This is the `new_lock` signal a locker raises to lock the
             // session; `on_new_session_lock` enters the locked state.
+            runtime.inner.run_takes_locks.set(true);
             regs.push(unsafe {
                 Registration::link_bare(
                     &raw mut (*manager.as_ptr()).events.new_lock,
@@ -3599,7 +3607,10 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
         Event::TouchCancelled => state.touch_cancelled(),
         Event::GrabEnded => state.grab_ended(),
         Event::SwitchToggled(id, on) => state.switch_toggled(id, on),
-        Event::SessionLockChanged(locked) => state.session_lock_changed(locked),
+        Event::SessionLockChanged(locked) => {
+            session.runtime.inner.told_locked.set(locked);
+            state.session_lock_changed(locked);
+        }
         Event::RequestSetShape(device, serial, shape) => {
             state.request_set_shape(device, serial, shape)
         }
@@ -8227,23 +8238,6 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
             return;
         };
 
-        // Reject a second, concurrent lock. wlroots fires `new_lock` for EVERY
-        // lock request; refusing one while another is still live is the
-        // compositor's job. If we accepted it, a malicious client could take a
-        // second lock over the already-locked session, cover the outputs to
-        // drive `locked`, then `unlock_and_destroy` to unlock the session with
-        // no user authentication — a full lock-screen bypass. Per
-        // ext-session-lock, reject by destroying the new lock (this sends
-        // `finished` to that client) and leave the existing lock untouched.
-        // `session_lock_ptr()` is `None` both when never locked and when a
-        // previous locker DIED (its destroy cleared it), so the legitimate
-        // takeover-after-crash path is preserved; only a second lock over a
-        // still-live one is refused.
-        if runtime.session_lock_ptr().is_some() {
-            sys::wlr_session_lock_v1_destroy(lock.as_ptr());
-            return;
-        }
-
         // Enter the locked state synchronously — the security bit is set here,
         // before anything else runs.
         //
@@ -8258,23 +8252,9 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
         // `clear_keyboard_focus` API stays silent — there is no delivery path
         // outside a run, and the caller already knows focus moved.
         let ime_was_active = runtime.input_method_active();
-        release_input_method_keys(runtime);
-        let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
-        let watch = [
-            Registration::link_bare(
-                &raw mut (*lock.as_ptr()).events.unlock,
-                on_watched_session_unlock,
-                inner,
-                std::ptr::null(),
-            ),
-            Registration::link_bare(
-                &raw mut (*lock.as_ptr()).events.destroy,
-                on_watched_session_lock_destroy,
-                inner,
-                std::ptr::null(),
-            ),
-        ];
-        runtime.begin_session_lock(lock, watch);
+        if !take_session_lock(runtime, lock) {
+            return;
+        }
         let had_touch = runtime.cancel_all_touch();
         if let Some(seat) = runtime.seat_ptr() {
             // The pointer left its surface, and a constraint goes with it.
@@ -8299,6 +8279,120 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::SessionLockChanged(true), deliver);
+    }
+}
+
+/// Lock the session with `lock`, or refuse it. Returns whether it was taken.
+///
+/// # Safety
+///
+/// `lock` must be live, and is destroyed if it is refused.
+unsafe fn take_session_lock(runtime: &Runtime, lock: NonNull<sys::wlr_session_lock_v1>) -> bool {
+    // SAFETY: the lock is live, and the runtime outlives its own table, which
+    // holds the registrations.
+    unsafe {
+        // Reject a second, concurrent lock. wlroots fires `new_lock` for EVERY
+        // lock request; refusing one while another is still live is the
+        // compositor's job. If we accepted it, a malicious client could take a
+        // second lock over the already-locked session, cover the outputs to
+        // drive `locked`, then `unlock_and_destroy` to unlock the session with
+        // no user authentication — a full lock-screen bypass. Per
+        // ext-session-lock, reject by destroying the new lock (this sends
+        // `finished` to that client) and leave the existing lock untouched.
+        // `session_lock_ptr()` is `None` both when never locked and when a
+        // previous locker DIED (its destroy cleared it), so the legitimate
+        // takeover-after-crash path is preserved; only a second lock over a
+        // still-live one is refused.
+        if runtime.session_lock_ptr().is_some() {
+            sys::wlr_session_lock_v1_destroy(lock.as_ptr());
+            return false;
+        }
+        release_input_method_keys(runtime);
+        let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
+        let watch = [
+            Registration::link_bare(
+                &raw mut (*lock.as_ptr()).events.unlock,
+                on_watched_session_unlock,
+                inner,
+                std::ptr::null(),
+            ),
+            Registration::link_bare(
+                &raw mut (*lock.as_ptr()).events.destroy,
+                on_watched_session_lock_destroy,
+                inner,
+                std::ptr::null(),
+            ),
+        ];
+        runtime.begin_session_lock(lock, watch);
+        true
+    }
+}
+
+/// Have `runtime` hear of the locks that are asked for when no run does.
+///
+/// # Safety
+///
+/// `manager` must be live.
+pub(crate) unsafe fn watch_session_lock_manager(
+    runtime: &Runtime,
+    manager: NonNull<sys::wlr_session_lock_manager_v1>,
+) {
+    let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
+    // SAFETY: the manager is live, and the runtime outlives its own cell, which
+    // holds the registrations until the manager goes.
+    let watch = unsafe {
+        [
+            Registration::link_bare(
+                &raw mut (*manager.as_ptr()).events.new_lock,
+                on_watched_new_session_lock,
+                inner,
+                std::ptr::null(),
+            ),
+            Registration::link_bare(
+                &raw mut (*manager.as_ptr()).events.destroy,
+                on_watched_session_lock_manager_destroy,
+                inner,
+                std::ptr::null(),
+            ),
+        ]
+    };
+    *runtime.inner.session_lock_manager_watch.borrow_mut() = Some(watch);
+}
+
+/// The runtime's own listener on `new_lock`, for the time that no run has one.
+/// The next run goes on with the lock: see [`resume_session_lock`].
+unsafe extern "C" fn on_watched_new_session_lock(
+    l: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `watch_session_lock_manager`, whose `session` is the
+    // runtime that holds the registration, and so is live. The signal carries a
+    // live lock.
+    unsafe {
+        let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
+        let Some(lock) = NonNull::new(data.cast::<sys::wlr_session_lock_v1>()) else {
+            return;
+        };
+        if !runtime.inner.run_takes_locks.get() && take_session_lock(&runtime, lock) {
+            runtime.cancel_all_touch();
+        }
+    }
+}
+
+/// The lock manager goes with its display, and wlroots asserts that nobody
+/// listens to it any more.
+unsafe extern "C" fn on_watched_session_lock_manager_destroy(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as for `on_watched_new_session_lock`. Unlinking the firing
+    // listener is sound: libwayland's walk has moved past it.
+    unsafe {
+        let inner = (*bound_of(l))
+            .session
+            .cast::<crate::runtime::RuntimeInner>();
+        let watch = (*inner).session_lock_manager_watch.take();
+        drop(watch);
     }
 }
 
@@ -8352,9 +8446,9 @@ unsafe fn follow_session_lock<S: Handlers>(
     }
 }
 
-/// Catch up with a session lock that an earlier run left: tell the handler if
-/// it was unlocked since, or else go on with the lock that is still held, and
-/// with its surfaces, including those that came between the runs.
+/// Catch up with what became of the session lock since the last run: tell the
+/// handler if that is news to it, and go on with a lock that is held, and with
+/// its surfaces, including those that came between the runs.
 ///
 /// # Safety
 ///
@@ -8365,12 +8459,15 @@ unsafe fn resume_session_lock<S: Handlers>(session: *const Session<'_, S>) {
     // here changes; the list is read before anything else is called.
     unsafe {
         let runtime = (*session).runtime;
-        if runtime.take_untold_unlock() {
+        let locked = runtime.is_session_locked();
+        if runtime.inner.told_locked.get() != locked {
             let deliver = (*session).deliver;
             (*session)
                 .dispatcher
-                .emit(&*session, Event::SessionLockChanged(false), deliver);
-            refresh_pointer_focus(session);
+                .emit(&*session, Event::SessionLockChanged(locked), deliver);
+            if !locked {
+                refresh_pointer_focus(session);
+            }
         }
         let Some(lock) = runtime.session_lock_ptr() else {
             return;
@@ -8456,12 +8553,21 @@ pub(crate) unsafe fn watch_output(runtime: &Runtime, output: NonNull<sys::wlr_ou
     // SAFETY: the output is live, and the runtime outlives its own table, which
     // holds the registration.
     unsafe {
-        let watch = Registration::link_bare(
-            &raw mut (*output.as_ptr()).events.destroy,
-            on_known_output_destroy,
-            Rc::as_ptr(&runtime.inner).cast::<()>(),
-            std::ptr::null(),
-        );
+        let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
+        let watch = [
+            Registration::link_bare(
+                &raw mut (*output.as_ptr()).events.destroy,
+                on_known_output_destroy,
+                inner,
+                std::ptr::null(),
+            ),
+            Registration::link_bare(
+                &raw mut (*output.as_ptr()).events.commit,
+                on_known_output_commit,
+                inner,
+                std::ptr::null(),
+            ),
+        ];
         runtime.record_known_output(output, watch);
     }
 }
@@ -8475,10 +8581,23 @@ unsafe extern "C" fn on_known_output_destroy(
     // SAFETY: linked by `watch_output`, and otherwise as for
     // `on_watched_session_lock_destroy`.
     unsafe {
-        let inner = (*bound_of(l))
-            .session
-            .cast::<crate::runtime::RuntimeInner>();
-        (*inner).forget_known_output(l as usize);
+        let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
+        runtime.inner.forget_known_output(l as usize);
+        // It may have been the last one that a locker did not cover.
+        runtime.send_locked_if_covered();
+    }
+}
+
+/// The runtime's own listener on an output's `commit`, which hears it in a run
+/// or not. One that was turned off has no longer to be covered by a locker.
+unsafe extern "C" fn on_known_output_commit(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `watch_output`, whose `session` is the runtime that
+    // holds the registration, and so is live.
+    unsafe {
+        Runtime::from_inner((*bound_of(l)).session.cast()).send_locked_if_covered();
     }
 }
 
@@ -8694,12 +8813,10 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
             }
         }
 
-        if runtime.take_untold_unlock() {
-            let deliver = (*session).deliver;
-            (*session)
-                .dispatcher
-                .emit(&*session, Event::SessionLockChanged(false), deliver);
-        }
+        let deliver = (*session).deliver;
+        (*session)
+            .dispatcher
+            .emit(&*session, Event::SessionLockChanged(false), deliver);
     }
 }
 

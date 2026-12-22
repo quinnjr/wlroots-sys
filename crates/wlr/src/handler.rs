@@ -440,6 +440,10 @@ pub trait LoopHandler {
     /// [`JoinHandle::is_finished`](std::thread::JoinHandle::is_finished) turns
     /// true, so stopping on that alone can block forever. Set a flag and then
     /// write to a pipe registered with [`Runtime::add_fd`](crate::Runtime::add_fd).
+    ///
+    /// The events that something done in here causes are delivered after it
+    /// returns, also when it returns `true`: handlers can still be called
+    /// before the run ends.
     fn should_stop(&mut self) -> bool {
         false
     }
@@ -1439,8 +1443,10 @@ pub trait SeatHandler {
     /// lock (the compositor should suspend its own focus/layout work and stop
     /// painting normal chrome); `locked = false` **only** on a genuine
     /// `unlock` (never when a locker dies — the session stays locked then, so
-    /// this is not called on that path). An unlock between two runs is told at
-    /// the start of the next. Defaulted to a no-op.
+    /// this is not called on that path). A lock or an unlock between two runs
+    /// is told at the start of the next, unless the other followed it: what
+    /// counts is whether the state is another than was last told. Defaulted to
+    /// a no-op.
     ///
     /// The crate has already enforced the security half by the time this runs:
     /// while locked, no normal toplevel or layer surface can take keyboard or

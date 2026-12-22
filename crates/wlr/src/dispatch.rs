@@ -958,7 +958,29 @@ impl<S> Dispatcher<S> {
         // (no live aliasing `&mut S`), which `Backend::run`'s `ReentryGuard`
         // discharges by refusing a second concurrent `run`.
         unsafe { deliver(ctx, &mut *self.state, ev) };
+        // SAFETY: as above — still inside the guarded region.
+        unsafe { self.drain(ctx, deliver) };
+    }
 
+    /// Deliver what was queued in an [`in_handler_frame`] that is over, which
+    /// no [`emit`] may come after.
+    ///
+    /// # Safety
+    ///
+    /// As for [`emit`], and no handler may be running.
+    ///
+    /// [`in_handler_frame`]: Dispatcher::in_handler_frame
+    /// [`emit`]: Dispatcher::emit
+    pub(crate) unsafe fn deliver_deferred<C>(&self, ctx: &C, deliver: fn(&C, &mut S, Event)) {
+        let _handler = HandlerGuard::enter(&self.in_dispatch);
+        // SAFETY: the caller's.
+        unsafe { self.drain(ctx, deliver) };
+    }
+
+    /// # Safety
+    ///
+    /// As for [`emit`](Dispatcher::emit), with `in_dispatch` set.
+    unsafe fn drain<C>(&self, ctx: &C, deliver: fn(&C, &mut S, Event)) {
         // Drain whatever the handler queued. `pop_front` borrows only for the
         // statement, so a handler may queue more while we deliver.
         loop {

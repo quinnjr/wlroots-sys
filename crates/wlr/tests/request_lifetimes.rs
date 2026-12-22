@@ -8,7 +8,8 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -183,18 +184,34 @@ struct App {
     outputs: usize,
     /// Plug another output in when an fd is ready.
     hotplug: bool,
+    /// Plug another output in when asked whether to stop, and stop.
+    hotplug_and_stop: bool,
     /// Stop when this client is gone.
     until_gone: Option<Rc<Driven>>,
     /// What the handler was told of the session lock.
     locks: Vec<bool>,
+    /// Paints the outputs, and looks at what is painted.
+    painter: Option<Painter>,
 }
 
 impl wlr::OutputHandler for App {
     fn new_output(&mut self, output: &wlr::Output<'_>) {
-        output.enable_with_preferred_mode().expect("enable");
         let screen = self.screen.as_ref().expect("a runtime");
+        if let Some(painter) = &mut self.painter {
+            let known = screen.rt_debug_known_outputs();
+            let new = known.into_iter().find(|raw| !painter.watches(*raw));
+            painter.watch(new.expect("a new one"), output.id());
+        }
+        output.enable_with_preferred_mode().expect("enable");
         screen.init_output(output).expect("init_output");
         self.outputs += 1;
+    }
+
+    fn frame(&mut self, output: &wlr::Output<'_>) {
+        if self.painter.is_some() {
+            let screen = self.screen.as_ref().expect("a runtime");
+            screen.commit_output(output).expect("commit");
+        }
     }
 }
 impl wlr::ToplevelHandler for App {}
@@ -218,23 +235,192 @@ impl wlr::SeatHandler for App {
 impl wlr::FdHandler for App {
     fn fd_ready(&mut self, _: wlr::SourceId, _: BorrowedFd<'_>, _: wlr::Readiness) {
         if std::mem::take(&mut self.hotplug) {
-            let screen = self.screen.as_ref().expect("a runtime");
-            let output = screen.rt_debug_known_outputs()[0];
-            // SAFETY: the output is live, and so is its backend, which is a
-            // headless one if the output is.
-            unsafe {
-                assert!(wlr_sys::wlr_output_is_headless(output));
-                let new = wlr_sys::wlr_headless_add_output((*output).backend, 640, 480);
-                assert!(!new.is_null());
-            }
+            plug_in(
+                self.screen
+                    .as_ref()
+                    .expect("a runtime")
+                    .rt_debug_known_outputs()[0],
+            );
+        }
+        if let Some(painter) = &mut self.painter {
+            painter.turn(self.screen.as_ref().expect("a runtime"));
         }
     }
 }
 impl wlr::LoopHandler for App {
     fn should_stop(&mut self) -> bool {
-        self.until_gone
-            .as_ref()
-            .is_some_and(|driven| driven.client.has_ended())
+        if std::mem::take(&mut self.hotplug_and_stop) {
+            plug_in(
+                self.screen
+                    .as_ref()
+                    .expect("a runtime")
+                    .rt_debug_known_outputs()[0],
+            );
+            return true;
+        }
+        self.painter.as_ref().is_some_and(|p| p.script.is_empty())
+            || self
+                .until_gone
+                .as_ref()
+                .is_some_and(|driven| driven.client.has_ended())
+    }
+}
+
+/// What one output painted.
+#[derive(Debug, Clone, PartialEq)]
+struct Frame {
+    /// What the script had done last.
+    after: &'static str,
+    output: usize,
+    /// Whether anything of the desktop, which is red, is in it.
+    desktop: bool,
+}
+
+#[derive(Default)]
+struct Painted {
+    after: Cell<&'static str>,
+    frames: RefCell<Vec<Frame>>,
+}
+
+/// Hears an output's commits, and reads the pixels of each.
+#[repr(C)]
+struct FrameWatch {
+    listener: wlr_sys::wl_listener,
+    output: *mut wlr_sys::wlr_output,
+    id: wlr::OutputId,
+    number: usize,
+    painted: Rc<Painted>,
+}
+
+unsafe extern "C" fn on_painted(l: *mut wlr_sys::wl_listener, data: *mut std::ffi::c_void) {
+    // SAFETY: `l` is the first field of a live `FrameWatch`, and `data` the
+    // event of a commit, whose state holds its buffer if it has one.
+    unsafe {
+        let watch = &*l.cast::<FrameWatch>();
+        let state = (*data.cast::<wlr_sys::wlr_output_event_commit>()).state;
+        let buffer_bit = wlr_sys::wlr_output_state_field::WLR_OUTPUT_STATE_BUFFER.0;
+        if (*state).committed & buffer_bit == 0 || (*state).buffer.is_null() {
+            return;
+        }
+        let buffer = (*state).buffer;
+        let (mut pixels, mut format, mut stride) = (std::ptr::null_mut(), 0, 0);
+        assert!(wlr_sys::wlr_buffer_begin_data_ptr_access(
+            buffer,
+            wlr_sys::wlr_buffer_data_ptr_access_flag::WLR_BUFFER_DATA_PTR_ACCESS_READ.0,
+            &raw mut pixels,
+            &raw mut format,
+            &raw mut stride,
+        ));
+        let mut desktop = false;
+        for y in 0..(*buffer).height as usize {
+            let row = pixels.cast::<u8>().add(y * stride).cast::<u32>();
+            for x in 0..(*buffer).width as usize {
+                desktop |= row.add(x).read() & 0x00ff_ffff != 0;
+            }
+        }
+        wlr_sys::wlr_buffer_end_data_ptr_access(buffer);
+        watch.painted.frames.borrow_mut().push(Frame {
+            after: watch.painted.after.get(),
+            output: watch.number,
+            desktop,
+        });
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        // SAFETY: linked by `Painter::watch`, and dropped before the output.
+        unsafe {
+            let link = &self.listener.link;
+            (*link.prev).next = link.next;
+            (*link.next).prev = link.prev;
+        }
+    }
+}
+
+type Change = Box<dyn FnOnce(&Runtime, &[(*mut wlr_sys::wlr_output, wlr::OutputId)])>;
+
+enum Act {
+    /// Have the client go on to its next step, or its end.
+    Client(Rc<Driven>),
+    Do(Change),
+}
+
+/// Takes a script through one run, some turns for each act.
+struct Painter {
+    painted: Rc<Painted>,
+    /// Boxed, as each is linked to where it is.
+    #[allow(clippy::vec_box)]
+    watches: Vec<Box<FrameWatch>>,
+    script: VecDeque<(&'static str, Option<Act>)>,
+    turns: usize,
+}
+
+impl Painter {
+    fn watches(&self, output: *mut wlr_sys::wlr_output) -> bool {
+        self.watches.iter().any(|watch| watch.output == output)
+    }
+
+    fn watch(&mut self, output: *mut wlr_sys::wlr_output, id: wlr::OutputId) {
+        let listener = wlr_sys::wl_listener {
+            link: wlr_sys::wl_list {
+                prev: std::ptr::null_mut(),
+                next: std::ptr::null_mut(),
+            },
+            notify: on_painted,
+        };
+        self.watches.push(Box::new(FrameWatch {
+            listener,
+            output,
+            id,
+            number: self.watches.len(),
+            painted: self.painted.clone(),
+        }));
+        let watch = &raw mut **self.watches.last_mut().expect("just added");
+        // SAFETY: the output is live, and the watch stays where it is until it
+        // unlinks itself.
+        unsafe {
+            let head = &raw mut (*output).events.commit.listener_list;
+            let link = &raw mut (*watch).listener.link;
+            (*link).prev = (*head).prev;
+            (*link).next = head;
+            (*(*head).prev).next = link;
+            (*head).prev = link;
+        }
+    }
+
+    fn turn(&mut self, runtime: &Runtime) {
+        let Some((name, act)) = self.script.front_mut() else {
+            return;
+        };
+        self.painted.after.set(name);
+        let mut waits = false;
+        match act {
+            Some(Act::Client(driven)) => {
+                if self.turns == 0 && driven.waiting.replace(true) {
+                    driven.go.send(()).expect("the client waits");
+                }
+                if driven.done.try_recv().is_ok() || driven.client.has_ended() {
+                    *act = None;
+                } else {
+                    waits = true;
+                }
+            }
+            Some(Act::Do(_)) => {
+                if let Some(Act::Do(act)) = act.take() {
+                    let outputs: Vec<_> = self.watches.iter().map(|w| (w.output, w.id)).collect();
+                    act(runtime, &outputs);
+                }
+            }
+            None => {}
+        }
+        self.turns += 1;
+        if !waits && self.turns > 40 {
+            self.turns = 0;
+            self.script.pop_front();
+        }
+        // The frame timer of an output has its own time.
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -740,4 +926,354 @@ fn a_token_dropped_by_the_handler_told_of_its_redemption_is_destroyed_once() {
         server.until_next_step(&driven, Server::run);
         driven.client.join().expect("client");
     });
+}
+
+/// Commit a state of `output` that `set` fills in.
+fn change(output: *mut wlr_sys::wlr_output, set: impl FnOnce(*mut wlr_sys::wlr_output_state)) {
+    let mut state = std::mem::MaybeUninit::<wlr_sys::wlr_output_state>::uninit();
+    // SAFETY: the output is live, and the state is initialised before use.
+    unsafe {
+        wlr_sys::wlr_output_state_init(state.as_mut_ptr());
+        set(state.as_mut_ptr());
+        assert!(wlr_sys::wlr_output_commit_state(output, state.as_ptr()));
+        wlr_sys::wlr_output_state_finish(state.as_mut_ptr());
+    }
+}
+
+fn turn_on(output: *mut wlr_sys::wlr_output, on: bool) {
+    // SAFETY: `change` hands out an initialised state.
+    change(output, |state| unsafe {
+        wlr_sys::wlr_output_state_set_enabled(state, on);
+    });
+}
+
+/// Plug an output in beside `output`, which is a live one.
+fn plug_in(output: *mut wlr_sys::wlr_output) {
+    // SAFETY: the backend is live as the output is, and a headless one.
+    unsafe {
+        assert!(wlr_sys::wlr_output_is_headless(output));
+        assert!(!wlr_sys::wlr_headless_add_output((*output).backend, 1280, 720).is_null());
+    }
+}
+
+/// Everything that puts an output where none was, or makes it show more.
+fn change_outputs(script: &mut VecDeque<(&'static str, Option<Act>)>) {
+    let mut act = |name, act: Change| {
+        script.push_back((name, Some(Act::Do(act))));
+    };
+    act(
+        "resize",
+        Box::new(|_, outputs| {
+            change(outputs[0].0, |state| {
+                // SAFETY: `change` hands out an initialised state.
+                unsafe {
+                    let (width, height) = ((*outputs[0].0).width, (*outputs[0].0).height);
+                    wlr_sys::wlr_output_state_set_custom_mode(state, width + 64, height + 64, 0);
+                }
+            });
+        }),
+    );
+    act(
+        "rescale",
+        Box::new(|_, outputs| {
+            // SAFETY: as above.
+            change(outputs[0].0, |state| unsafe {
+                wlr_sys::wlr_output_state_set_scale(state, (*outputs[0].0).scale * 0.75);
+            });
+        }),
+    );
+    act(
+        "move",
+        Box::new(|runtime, outputs| {
+            let (x, y, ..) = runtime.output_layout_box(outputs[0].1).expect("shown");
+            runtime
+                .set_output_position(outputs[0].1, x + 3000, y + 500)
+                .expect("moved");
+        }),
+    );
+    act(
+        "disable",
+        Box::new(|_, outputs| turn_on(outputs[0].0, false)),
+    );
+    act("enable", Box::new(|_, outputs| turn_on(outputs[0].0, true)));
+    act("plug in", Box::new(|_, outputs| plug_in(outputs[0].0)));
+}
+
+/// The pixels that every output is given while the session is locked, from the
+/// first frame on, have nothing of the desktop: whether the locker has yet to
+/// show on them, shows on them, or is gone.
+#[test]
+fn no_output_paints_the_desktop_while_the_session_is_locked() {
+    for steps in [
+        &["lock"][..],
+        &["lock", "show", "paint"],
+        &["lock", "show", "paint", "die"],
+    ] {
+        with_server(|mut server| {
+            let red = [1.0, 0.0, 0.0, 1.0];
+            let desktop = server.runtime.add_rect(20_000, 20_000, red).expect("rect");
+            server
+                .runtime
+                .add_rect_in_band(wlr::Band::Toplevel, 20_000, 20_000, red)
+                .expect("rect");
+            let driven = Rc::new(server.spawn(|conn, steps| {
+                // The desktop is painted first.
+                steps.done.send(()).expect("the server is there");
+                steps.go.recv().expect("the server goes on");
+                lock_screen(conn, steps, false, true)
+            }));
+            let mut script = VecDeque::new();
+            script.push_back(("start", Some(Act::Client(driven.clone()))));
+            for step in steps {
+                script.push_back((*step, Some(Act::Client(driven.clone()))));
+            }
+            change_outputs(&mut script);
+            script.push_back((
+                "raise",
+                Some(Act::Do(Box::new(move |runtime, _| {
+                    let node = runtime.rect_node(desktop).expect("live");
+                    runtime.raise_node_to_top(node).expect("raised");
+                    runtime.set_node_enabled(node, true).expect("live");
+                    runtime.add_rect(20_000, 20_000, red).expect("rect");
+                }))),
+            ));
+            script.push_back(("end", None));
+            let (cue, mut end) = UnixStream::pair().expect("socket pair");
+            end.write_all(&[0]).expect("write");
+            server.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
+            let painted = Rc::new(Painted::default());
+            server.app.painter = Some(Painter {
+                painted: painted.clone(),
+                watches: Vec::new(),
+                script,
+                turns: 0,
+            });
+            server
+                .backend
+                .run_all(server.display, &mut server.app, server.runtime, Until::Stop)
+                .expect("run_all");
+            assert!(server.runtime.is_session_locked());
+            let frames = painted.frames.borrow();
+            let mut seen: Vec<Frame> = Vec::new();
+            for frame in frames.iter() {
+                if !seen.contains(frame) {
+                    seen.push(frame.clone());
+                }
+            }
+            let (before, locked): (Vec<_>, Vec<_>) =
+                seen.into_iter().partition(|frame| frame.after == "start");
+            assert!(before.iter().any(|frame| frame.desktop), "{before:?}");
+            let exposed: Vec<_> = locked.iter().filter(|frame| frame.desktop).collect();
+            assert!(exposed.is_empty(), "{steps:?}: {exposed:#?}");
+            for name in ["resize", "rescale", "move", "enable", "plug in", "raise"] {
+                assert!(locked.iter().any(|frame| frame.after == name), "{name}");
+            }
+        });
+    }
+}
+
+/// What was hidden for the lock is painted once it is over.
+#[test]
+fn the_desktop_is_painted_again_after_an_unlock() {
+    with_server(|mut server| {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        server.runtime.add_rect(20_000, 20_000, red).expect("rect");
+        let driven = Rc::new(server.spawn(|conn, steps| lock_screen(conn, steps, false, false)));
+        let mut script = VecDeque::new();
+        for step in ["lock", "show", "paint", "unlock"] {
+            script.push_back((step, Some(Act::Client(driven.clone()))));
+        }
+        let (cue, mut end) = UnixStream::pair().expect("socket pair");
+        end.write_all(&[0]).expect("write");
+        server.runtime.add_fd(cue.into(), wlr::Interest::READABLE);
+        let painted = Rc::new(Painted::default());
+        server.app.painter = Some(Painter {
+            painted: painted.clone(),
+            watches: Vec::new(),
+            script,
+            turns: 0,
+        });
+        server
+            .backend
+            .run_all(server.display, &mut server.app, server.runtime, Until::Stop)
+            .expect("run_all");
+        assert!(!server.runtime.is_session_locked());
+        let frames = painted.frames.borrow();
+        let last = frames.last().expect("painted");
+        assert!(last.after == "unlock" && last.desktop, "{last:?}");
+    });
+}
+
+/// The session is locked from the request on, whether or not a run is there to
+/// hear it, and the handler of the next one is told.
+#[test]
+fn a_lock_asked_for_between_runs_is_taken() {
+    with_server(|mut server| {
+        // Before the first run nothing is on, and nothing to be covered.
+        let driven = server.spawn(lock_and_wait);
+        server.until_next_step(&driven, Server::between_runs);
+        assert!(server.runtime.is_session_locked());
+        server.run();
+        assert_eq!(server.app.locks, [true]);
+        server.until_next_step(&driven, Server::run);
+        assert!(driven.client.join().expect("client").locked);
+
+        for _ in 0..2 {
+            server.app.locks.clear();
+            let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+            server.until_next_step(&driven, Server::between_runs);
+            assert!(server.runtime.is_session_locked());
+
+            // Only one is let in, there as in a run.
+            let second = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+            for _ in 0..4 {
+                server.until_next_step(&second, Server::between_runs);
+            }
+            let second = second.client.join().expect("client");
+            assert!(second.finished && !second.locked, "{second:?}");
+            assert!(server.runtime.is_session_locked());
+
+            assert_eq!(server.app.locks, []);
+            server.run();
+            assert_eq!(server.app.locks, [true]);
+            for _ in 0..3 {
+                server.until_next_step(&driven, Server::run);
+            }
+            assert!(driven.client.join().expect("client").locked);
+            assert!(!server.runtime.is_session_locked());
+            assert_eq!(server.app.locks, [true, false]);
+        }
+    });
+}
+
+/// wlroots asserts that nothing listens to the lock manager or an output when
+/// they go.
+#[test]
+fn a_runtime_may_outlive_the_display_of_its_lock_manager() {
+    let _serial = common::headless_guard();
+    common::headless_env();
+    common::isolated_runtime_dir();
+    let runtime = Runtime::new().expect("runtime");
+    let display = Display::new().expect("display");
+    runtime
+        .create_session_lock_manager(&display)
+        .expect("session lock");
+    drop(display);
+    assert!(!runtime.is_session_locked());
+}
+
+/// What `should_stop` causes is told, even if it ends the run.
+#[test]
+fn an_event_of_the_last_should_stop_is_delivered() {
+    with_server(|mut server| {
+        server.run();
+        let before = server.app.outputs;
+        server.app.hotplug_and_stop = true;
+        server.run();
+        assert_eq!(server.app.outputs, before + 1);
+    });
+}
+
+fn turn<'d>(between_runs: bool) -> fn(&mut Server<'d>) {
+    if between_runs {
+        Server::between_runs
+    } else {
+        Server::run
+    }
+}
+
+/// A client that locks the session, waits until it is told that it is locked
+/// without covering anything, and unlocks.
+fn lock_and_wait(conn: Connection, steps: &Steps) -> Client {
+    let (globals, mut queue) = registry_queue_init::<Client>(&conn).expect("registry");
+    let qh = queue.handle();
+    let mut state = Client::default();
+    let manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 =
+        globals.bind(&qh, 1..=1, ()).expect("session lock");
+    let lock = manager.lock(&qh, ());
+    steps.step(&mut queue, &mut state);
+    queue.roundtrip(&mut state).expect("roundtrip");
+    if state.locked {
+        lock.unlock_and_destroy();
+        queue.roundtrip(&mut state).expect("no protocol error");
+    }
+    state
+}
+
+/// A locker is told that the session is locked once it covers the outputs that
+/// are on. It could not cover the others, as it is not told of them.
+#[test]
+fn a_locker_does_not_wait_for_an_output_that_is_off_or_gone() {
+    for between_runs in [false, true] {
+        for case in ["off before", "off while waiting", "unplugged"] {
+            with_server(|mut server| {
+                server.run();
+                let first = server.runtime.rt_debug_known_outputs()[0];
+                let other = |server: &mut Server<'_>| {
+                    server.hotplug();
+                    let known = server.runtime.rt_debug_known_outputs();
+                    known.into_iter().find(|output| *output != first)
+                };
+                let mut off = None;
+                if case == "off before" {
+                    off = other(&mut server);
+                    turn_on(off.expect("plugged in"), false);
+                }
+                let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+                server.until_next_step(&driven, Server::run);
+                if case != "off before" {
+                    off = other(&mut server);
+                }
+                let off = off.expect("plugged in");
+                server.until_next_step(&driven, Server::run);
+                server.until_next_step(&driven, Server::run);
+                match case {
+                    "off while waiting" => turn_on(off, false),
+                    // SAFETY: live, and not used after this.
+                    "unplugged" => unsafe { wlr_sys::wlr_output_destroy(off) },
+                    _ => {}
+                }
+                if case != "unplugged" {
+                    turn_on(off, true);
+                }
+                assert!(server.runtime.is_session_locked());
+                server.until_next_step(&driven, turn(between_runs));
+                let client = driven.client.join().expect("client");
+                assert!(client.locked, "{case}");
+                assert!(!server.runtime.is_session_locked());
+            });
+        }
+    }
+}
+
+#[test]
+fn a_locker_does_not_wait_while_every_output_is_off() {
+    for between_runs in [false, true] {
+        for before in [true, false] {
+            with_server(|mut server| {
+                server.run();
+                let output = server.runtime.rt_debug_known_outputs()[0];
+                if before {
+                    turn_on(output, false);
+                }
+                let driven = server.spawn(lock_and_wait);
+                server.until_next_step(&driven, turn(between_runs));
+                if !before {
+                    turn_on(output, false);
+                }
+                assert!(server.runtime.is_session_locked());
+                server.until_next_step(&driven, turn(between_runs));
+                assert!(driven.client.join().expect("client").locked);
+                assert!(!server.runtime.is_session_locked());
+                server.run();
+                let told: &[bool] = if server.app.locks.is_empty() {
+                    // It was over before a run could tell of it.
+                    &[]
+                } else {
+                    &[true, false]
+                };
+                assert_eq!(server.app.locks, told);
+            });
+        }
+    }
 }
