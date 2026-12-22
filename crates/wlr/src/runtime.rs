@@ -7935,17 +7935,23 @@ impl Runtime {
         width >= 0 && height >= 0
     }
 
-    /// The version gate + entry lookup every toplevel staging setter shares.
+    /// The version gate, entry lookup and `initialized` check every toplevel
+    /// staging setter shares.
     ///
     /// Version table (each the `*_SINCE_VERSION` of the state the setter
     /// stages, matching wlroots' own asserts): tiled 2, bounds 4,
     /// wm_capabilities 5, suspended 6, constrained 7. Setters for older
     /// states pass `min_version: None`.
     ///
-    /// Checks run in wlroots order — version, then extent, then liveness —
-    /// so the `None` conditions match the previous per-setter guards
-    /// exactly: an old shell reports `None` without touching the extent,
-    /// a bad extent without touching the table.
+    /// Checks run version, then extent, then liveness, then `initialized`: an
+    /// old shell reports `None` without touching the extent, a bad extent
+    /// without touching the table.
+    ///
+    /// The last check is here because every `wlr_xdg_toplevel_set_*` ends in
+    /// `wlr_xdg_surface_schedule_configure`, which asserts
+    /// `surface->initialized`. That flag is false until the client's first
+    /// commit and again after an unmap, so without the check each setter
+    /// aborts the process on a toplevel that is live but not configurable.
     fn with_live_toplevel(
         &self,
         id: ToplevelId,
@@ -7964,10 +7970,12 @@ impl Runtime {
             return None;
         }
         let entry = self.toplevel_entry(id)?;
-        // The three guards above discharged wlroots' own asserts on this path
-        // (old shell / bad extent / unknown-or-stale id); by the time the
-        // live entry is used each has already refused its case, so these read
-        // as comments rather than re-checks.
+        // SAFETY: an entry is removed by the destroy callback, which wlroots
+        // runs before it frees the toplevel, so a present entry names a live
+        // one, whose `base` is non-null (see `configure_toplevel`).
+        if !unsafe { (*(*entry.raw.as_ptr()).base).initialized } {
+            return None;
+        }
         f(entry.raw);
         Some(())
     }
@@ -10159,6 +10167,12 @@ impl Runtime {
     /// managed window in the scene graph. A miss (unknown id) is a no-op; an
     /// unknown `sibling` id is treated as `None` (stack to the top/bottom),
     /// never as a dangling pointer.
+    ///
+    /// Also a no-op for an override-redirect window, which the window manager
+    /// does not stack: wlroots asserts the window is a managed one. A window
+    /// can become override-redirect while it is live, so check
+    /// [`override_redirect`](crate::XwaylandSurface::override_redirect) when
+    /// it matters whether the call took effect.
     #[cfg(wlr_has_xwayland)]
     pub fn restack_xwayland_surface(
         &self,
@@ -10169,6 +10183,10 @@ impl Runtime {
         let Some(raw) = self.xwayland_surface_ptr(id) else {
             return;
         };
+        // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`).
+        if unsafe { (*raw.as_ptr()).override_redirect } {
+            return;
+        }
         // A sibling we no longer know is resolved to null rather than a stale
         // pointer, so restack degrades to a plain top/bottom move.
         let sibling_ptr = sibling
@@ -10179,8 +10197,8 @@ impl Runtime {
         } else {
             sys::xcb_stack_mode_t::XCB_STACK_MODE_BELOW
         };
-        // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`);
-        // `sibling_ptr` is either null or another live surface from this same
+        // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`)
+        // and managed, which wlroots asserts; `sibling_ptr` is either null or another live surface from this same
         // table, and wlroots accepts null to mean "top/bottom of the stack".
         unsafe { sys::wlr_xwayland_surface_restack(raw.as_ptr(), sibling_ptr, mode) };
     }
@@ -12070,7 +12088,7 @@ impl Runtime {
     }
 
     /// This popup's position in its **parent surface's** coordinates, or `None`
-    /// if it is gone.
+    /// if it is gone. See [`Popup::position`].
     pub fn popup_position(&self, id: PopupId) -> Option<(f64, f64)> {
         Some(self.popup(id)?.position())
     }
@@ -12447,22 +12465,32 @@ impl Runtime {
     /// no-op. [`set_toplevel_bounds`](Runtime::set_toplevel_bounds) uses the
     /// same shared extent guard.
     ///
+    /// **Refused while the toplevel cannot be configured**: before the
+    /// client's first commit, and from an unmap until it commits again. It
+    /// returns `None` and stages nothing, so the state has to be set again
+    /// later; [`initial_commit`](crate::ToplevelHandler::initial_commit) is
+    /// the first point at which it can be, both times. wlroots asserts the
+    /// surface is initialized when it schedules the configure, which every
+    /// `set_toplevel_*` state setter does, so all of them share this rule.
+    ///
     /// `None` causes, in check order: (1) a negative `width` or `height`
-    /// (bad extent); (2) an unknown or stale id. No shell-version guard
-    /// applies to sizing — every xdg-shell version carries it.
+    /// (bad extent); (2) an unknown or stale id; (3) a toplevel that cannot
+    /// be configured yet. No shell-version guard applies to sizing — every
+    /// xdg-shell version carries it.
     pub fn set_toplevel_size(&self, id: ToplevelId, width: i32, height: i32) -> Option<()> {
         self.with_live_toplevel(id, None, Some((width, height)), |raw| {
             // SAFETY: an entry is removed by the destroy callback, which wlroots
             // runs before it frees the toplevel, so a present entry names a live
-            // one. `wlr_xdg_toplevel_set_size` only writes pending state.
+            // one. `with_live_toplevel` checked `initialized`, which the
+            // configure this schedules asserts.
             unsafe { sys::wlr_xdg_toplevel_set_size(raw.as_ptr(), width, height) };
         })
     }
 
     /// Stage the `activated` state — the one a client renders its own title
-    /// bar and focus ring from. `None` for an unknown id — including a stale
-    /// one; see `set_toplevel_size`'s doc. That is the only `None` cause
-    /// here: no shell-version or extent guard applies to this state.
+    /// bar and focus ring from. `None` for an unknown or stale id, or a
+    /// toplevel that cannot be configured yet; see `set_toplevel_size`'s doc.
+    /// No shell-version or extent guard applies to this state.
     pub fn set_toplevel_activated(&self, id: ToplevelId, activated: bool) -> Option<()> {
         self.with_live_toplevel(id, None, None, |raw| {
             // SAFETY: as for `set_toplevel_size`.
@@ -12470,9 +12498,9 @@ impl Runtime {
         })
     }
 
-    /// Stage the `maximized` state. `None` for an unknown or stale id; see
-    /// `set_toplevel_size`'s doc. That is the only `None` cause here: no
-    /// shell-version or extent guard applies to this state.
+    /// Stage the `maximized` state. `None` for an unknown or stale id, or a
+    /// toplevel that cannot be configured yet; see `set_toplevel_size`'s doc.
+    /// No shell-version or extent guard applies to this state.
     pub fn set_toplevel_maximized(&self, id: ToplevelId, maximized: bool) -> Option<()> {
         self.with_live_toplevel(id, None, None, |raw| {
             // SAFETY: as above.
@@ -12480,9 +12508,9 @@ impl Runtime {
         })
     }
 
-    /// Stage the `fullscreen` state. `None` for an unknown or stale id; see
-    /// `set_toplevel_size`'s doc. That is the only `None` cause here: no
-    /// shell-version or extent guard applies to this state.
+    /// Stage the `fullscreen` state. `None` for an unknown or stale id, or a
+    /// toplevel that cannot be configured yet; see `set_toplevel_size`'s doc.
+    /// No shell-version or extent guard applies to this state.
     pub fn set_toplevel_fullscreen(&self, id: ToplevelId, fullscreen: bool) -> Option<()> {
         self.with_live_toplevel(id, None, None, |raw| {
             // SAFETY: as above.
@@ -12504,10 +12532,11 @@ impl Runtime {
     /// stale id as well; see `set_toplevel_size`'s doc.
     ///
     /// `None` causes, in check order: (1) a shell older than version 4
-    /// (old shell); (2) a negative extent; (3) an unknown or stale id.
+    /// (old shell); (2) a negative extent; (3) an unknown or stale id; (4) a
+    /// toplevel that cannot be configured yet.
     pub fn set_toplevel_bounds(&self, id: ToplevelId, width: i32, height: i32) -> Option<()> {
         self.with_live_toplevel(id, Some(4), Some((width, height)), |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state.
+            // SAFETY: as for `set_toplevel_size`.
             unsafe { sys::wlr_xdg_toplevel_set_bounds(raw.as_ptr(), width, height) };
         })
     }
@@ -12524,12 +12553,12 @@ impl Runtime {
     /// `set_toplevel_size`'s doc.
     ///
     /// `None` causes, in check order: (1) a shell older than version 7
-    /// (old shell); (2) an unknown or stale id. No extent guard applies
-    /// to this state.
+    /// (old shell); (2) an unknown or stale id; (3) a toplevel that cannot
+    /// be configured yet. No extent guard applies to this state.
     pub fn set_toplevel_constrained(&self, id: ToplevelId, constrained_edges: Edges) -> Option<()> {
         self.with_live_toplevel(id, Some(7), None, |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state,
-            // and the version guard above discharged wlroots' own assert.
+            // SAFETY: as for `set_toplevel_size`, and the version guard above
+            // discharged wlroots' other assert.
             unsafe {
                 sys::wlr_xdg_toplevel_set_constrained(raw.as_ptr(), constrained_edges.to_xdg())
             };
@@ -12547,23 +12576,23 @@ impl Runtime {
     /// the 6 that the sibling suspended state needs.)
     ///
     /// `None` causes, in check order: (1) a shell older than version 2
-    /// (old shell); (2) an unknown or stale id. No extent guard applies
-    /// to this state.
+    /// (old shell); (2) an unknown or stale id; (3) a toplevel that cannot
+    /// be configured yet. No extent guard applies to this state.
     pub fn set_toplevel_tiled(&self, id: ToplevelId, tiled_edges: Edges) -> Option<()> {
         self.with_live_toplevel(id, Some(2), None, |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state,
-            // and the version guard above discharged wlroots' own assert.
+            // SAFETY: as for `set_toplevel_size`, and the version guard above
+            // discharged wlroots' other assert.
             unsafe { sys::wlr_xdg_toplevel_set_tiled(raw.as_ptr(), tiled_edges.to_xdg()) };
         })
     }
 
     /// Stage whether the client is being interactively resized. `None` for an
-    /// unknown or stale id; see `set_toplevel_size`'s doc. That is the only
-    /// `None` cause here: no shell-version or extent guard applies to this
-    /// state.
+    /// unknown or stale id, or a toplevel that cannot be configured yet; see
+    /// `set_toplevel_size`'s doc. No shell-version or extent guard applies to
+    /// this state.
     pub fn set_toplevel_resizing(&self, id: ToplevelId, resizing: bool) -> Option<()> {
         self.with_live_toplevel(id, None, None, |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state.
+            // SAFETY: as for `set_toplevel_size`.
             unsafe { sys::wlr_xdg_toplevel_set_resizing(raw.as_ptr(), resizing) };
         })
     }
@@ -12577,12 +12606,12 @@ impl Runtime {
     /// doc.
     ///
     /// `None` causes, in check order: (1) a shell older than version 6
-    /// (old shell); (2) an unknown or stale id. No extent guard applies
-    /// to this state.
+    /// (old shell); (2) an unknown or stale id; (3) a toplevel that cannot
+    /// be configured yet. No extent guard applies to this state.
     pub fn set_toplevel_suspended(&self, id: ToplevelId, suspended: bool) -> Option<()> {
         self.with_live_toplevel(id, Some(6), None, |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state,
-            // and the version guard above discharged wlroots' own assert.
+            // SAFETY: as for `set_toplevel_size`, and the version guard above
+            // discharged wlroots' other assert.
             unsafe { sys::wlr_xdg_toplevel_set_suspended(raw.as_ptr(), suspended) };
         })
     }
@@ -12598,12 +12627,12 @@ impl Runtime {
     /// doc.
     ///
     /// `None` causes, in check order: (1) a shell older than version 5
-    /// (old shell); (2) an unknown or stale id. No extent guard applies
-    /// to this state.
+    /// (old shell); (2) an unknown or stale id; (3) a toplevel that cannot
+    /// be configured yet. No extent guard applies to this state.
     pub fn set_toplevel_wm_capabilities(&self, id: ToplevelId, caps: WmCapabilities) -> Option<()> {
         self.with_live_toplevel(id, Some(5), None, |raw| {
-            // SAFETY: as for `set_toplevel_size`; this only writes pending state,
-            // and the version guard above discharged wlroots' own assert.
+            // SAFETY: as for `set_toplevel_size`, and the version guard above
+            // discharged wlroots' other assert.
             unsafe { sys::wlr_xdg_toplevel_set_wm_capabilities(raw.as_ptr(), caps.bits()) };
         })
     }
@@ -12770,10 +12799,8 @@ impl Runtime {
     /// abort wlroots on that (legal) client ordering. Nothing is lost by
     /// skipping instead: `backend.rs`'s `on_surface_commit` unconditionally
     /// schedules a configure of its own once that first commit lands, and
-    /// any state this call would have flushed — `set_toplevel_maximized`/
-    /// `set_toplevel_fullscreen` only ever write *pending* fields, with no
-    /// schedule of their own — rides that same configure regardless of
-    /// whether this method ran before it.
+    /// there is no staged state to flush, because `set_toplevel_*` refuses
+    /// until then too.
     pub fn configure_toplevel(&self, id: ToplevelId) -> Option<()> {
         let entry = self.toplevel_entry(id)?;
         // SAFETY: an entry is removed by the destroy callback, which
@@ -16471,6 +16498,48 @@ mod tests {
             NonNull::<sys::wlr_xdg_toplevel_decoration_v1>::dangling(),
         );
         id
+    }
+
+    /// Each setter would abort the test binary here if it reached wlroots:
+    /// `wlr_xdg_surface_schedule_configure` asserts `initialized`, and before
+    /// that reads a client this blank surface does not have.
+    #[test]
+    fn toplevel_setters_without_a_version_gate_refuse_an_uninitialized_surface() {
+        let rt = Runtime::new().expect("runtime");
+        let id = record_toplevel_with_surface(&rt, false);
+
+        assert_eq!(rt.set_toplevel_size(id, 100, 100), None);
+        assert_eq!(rt.set_toplevel_activated(id, true), None);
+        assert_eq!(rt.set_toplevel_maximized(id, true), None);
+        assert_eq!(rt.set_toplevel_fullscreen(id, true), None);
+        assert_eq!(rt.set_toplevel_resizing(id, true), None);
+        assert_eq!(
+            rt.configure_toplevel(id),
+            Some(()),
+            "the bare configure stays an accepted no-op"
+        );
+    }
+
+    /// wlroots asserts `!override_redirect` before it touches anything else,
+    /// so without the guard this aborts the test binary.
+    #[cfg(wlr_has_xwayland)]
+    #[test]
+    fn restacking_an_override_redirect_window_is_a_no_op() {
+        use std::alloc::{Layout, alloc_zeroed};
+
+        let rt = Runtime::new().expect("runtime");
+        let id = XwaylandSurfaceId(next_id());
+        // SAFETY: the layout is non-zero-sized, so `alloc_zeroed` returns
+        // null (checked below) or a suitably aligned, zeroed allocation,
+        // which is leaked. `override_redirect` is a `bool` in bounds.
+        let window = unsafe { alloc_zeroed(Layout::new::<sys::wlr_xwayland_surface>()) }
+            .cast::<sys::wlr_xwayland_surface>();
+        let window = NonNull::new(window).expect("allocation succeeded");
+        unsafe { (*window.as_ptr()).override_redirect = true };
+        rt.record_xwayland_surface(id, window);
+
+        rt.restack_xwayland_surface(id, None, true);
+        rt.restack_xwayland_surface(id, None, false);
     }
 
     /// H2, at the table level: a decision staged before the initial commit

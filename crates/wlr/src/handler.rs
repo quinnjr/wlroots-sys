@@ -480,6 +480,10 @@ pub trait ToplevelHandler {
     /// waiting for a configure.
     ///
     /// Record [`Toplevel::id`] here; the handle is valid only for this call.
+    /// It is too early to set any state:
+    /// [`Runtime::set_toplevel_size`](crate::Runtime::set_toplevel_size) and
+    /// its siblings return `None` until
+    /// [`initial_commit`](ToplevelHandler::initial_commit).
     fn new_toplevel(&mut self, toplevel: &Toplevel<'_>) {
         let _ = toplevel;
     }
@@ -566,6 +570,12 @@ pub trait ToplevelHandler {
     /// call already staged (`Runtime::set_toplevel_*`), so overriding this
     /// method to honour the request costs nothing extra: the dispatch
     /// layer's schedule after it returns is harmless, not a duplicate send.
+    ///
+    /// A client may ask before its first commit, when nothing can be
+    /// configured yet and `Runtime::set_toplevel_*` returns `None`. Grant
+    /// such a request from
+    /// [`initial_commit`](ToplevelHandler::initial_commit), where
+    /// [`Toplevel::requested`](crate::Toplevel::requested) still has it.
     fn request_maximize(&mut self, toplevel: &Toplevel<'_>, maximize: bool) {
         let _ = (toplevel, maximize);
     }
