@@ -1346,7 +1346,7 @@ struct Session<'r, S> {
     /// address (as `usize`) — NOT the lock-surface object's, because wlroots
     /// emits the `destroy` signal with a null `data`; the handler recovers its
     /// key from the firing `wl_listener`. The commit listener
-    /// drives the "all outputs covered → send `locked` once" decision; the
+    /// has the pointer enter what is under it; the
     /// surface's scene tree has a watch of the runtime's own. Removed — and so
     /// unlinked — from
     /// `on_session_lock_surface_destroy`, mirroring `drags`.
@@ -1597,7 +1597,7 @@ struct SessionLockListeners {
 }
 
 /// One live `wlr_session_lock_surface_v1`'s listeners: the base surface's
-/// `commit` (which drives the send-`locked` decision) and the lock surface's
+/// `commit` (upon which the pointer may enter it) and the lock surface's
 /// own `destroy`. Field order is not load-bearing, as for [`ToplevelListeners`].
 /// One live `wlr_pointer_constraint_v1`'s listeners: its own `set_region` and
 /// `destroy`. Field order is not load-bearing, as for [`ToplevelListeners`] —
@@ -8487,8 +8487,6 @@ unsafe fn resume_session_lock<S: Handlers>(session: *const Session<'_, S>) {
         for surface in surfaces {
             follow_lock_surface(session, surface);
         }
-        // One of them may have been painted between the runs.
-        runtime.send_locked_if_covered();
     }
 }
 
@@ -8629,6 +8627,12 @@ pub(crate) unsafe fn watch_output(runtime: &Runtime, output: NonNull<sys::wlr_ou
                 inner,
                 std::ptr::null(),
             ),
+            Registration::link_bare(
+                &raw mut (*output.as_ptr()).events.present,
+                on_known_output_present,
+                inner,
+                std::ptr::null(),
+            ),
         ];
         runtime.record_known_output(output, watch);
     }
@@ -8645,21 +8649,43 @@ unsafe extern "C" fn on_known_output_destroy(
     unsafe {
         let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
         runtime.inner.forget_known_output(l as usize);
-        // It may have been the last one that a locker did not cover.
-        runtime.send_locked_if_covered();
+        // It may have been the last one that a locker waited for.
+        runtime.send_locked_if_presented();
+        runtime.ask_for_locked_frames();
     }
 }
 
 /// The runtime's own listener on an output's `commit`, which hears it in a run
-/// or not. One that was turned off has no longer to be covered by a locker.
-unsafe extern "C" fn on_known_output_commit(
-    l: *mut sys::wl_listener,
-    _data: *mut std::ffi::c_void,
-) {
+/// or not: a locker waits for a frame that shows the session locked.
+unsafe extern "C" fn on_known_output_commit(l: *mut sys::wl_listener, data: *mut std::ffi::c_void) {
     // SAFETY: linked by `watch_output`, whose `session` is the runtime that
-    // holds the registration, and so is live.
+    // holds the registration, and so is live. The signal carries a live
+    // `*mut wlr_output_event_commit`, with its output and state set.
     unsafe {
-        Runtime::from_inner((*bound_of(l)).session.cast()).send_locked_if_covered();
+        let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
+        let event = data.cast::<sys::wlr_output_event_commit>();
+        let buffer = sys::wlr_output_state_field::WLR_OUTPUT_STATE_BUFFER.0;
+        let new_frame = (*(*event).state).committed & buffer != 0;
+        if let Some(output) = NonNull::new((*event).output) {
+            runtime.output_committed(output, new_frame);
+        }
+    }
+}
+
+/// The runtime's own listener on an output's `present`, which hears it in a run
+/// or not.
+unsafe extern "C" fn on_known_output_present(
+    l: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as for `on_known_output_commit`. The signal carries a live
+    // `*mut wlr_output_event_present`, with its output set.
+    unsafe {
+        let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
+        let event = data.cast::<sys::wlr_output_event_present>();
+        if let Some(output) = NonNull::new((*event).output) {
+            runtime.output_presented(output, (*event).commit_seq, (*event).presented);
+        }
     }
 }
 
@@ -8686,8 +8712,7 @@ unsafe extern "C" fn on_session_lock_new_surface<S: Handlers>(
 
 /// Shows a lock surface on its output, in [`Band::Lock`], unless an earlier run
 /// has done that, and links this run's commit/destroy listeners. The commit
-/// listener is what eventually sends the protocol's `locked` event once every
-/// output is covered.
+/// listener has the pointer enter what is under it.
 ///
 /// # Safety
 ///
@@ -8742,7 +8767,7 @@ unsafe fn follow_lock_surface<S: Handlers>(
         }
         let surface = surface.as_ptr();
 
-        // Commit drives the send-`locked` decision; destroy unlinks both. Both
+        // Destroy unlinks both. Both
         // null-liveness, both dropped from `on_session_lock_surface_destroy`.
         let commit = Registration::link_bare(
             &raw mut (*surface).events.commit,
@@ -8777,11 +8802,8 @@ unsafe fn follow_lock_surface<S: Handlers>(
     }
 }
 
-/// A lock surface committed. Once every live output is covered by a committed,
-/// mapped lock surface — and it has not already been sent — this sends the
-/// protocol's `locked` event exactly once ([`Runtime::send_locked_if_covered`]
-/// carries the coverage check and the send-once guard). `data` (the surface)
-/// is unused: the decision is global, not per-surface.
+/// A lock surface committed, and may have been mapped with that. `data` (the
+/// surface) is unused.
 unsafe extern "C" fn on_session_lock_surface_commit<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
@@ -8793,7 +8815,6 @@ unsafe extern "C" fn on_session_lock_surface_commit<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
-        runtime.send_locked_if_covered();
         // The pointer lost its focus to the lock, and may well rest here.
         let unfocused = runtime
             .seat_ptr()
@@ -14028,6 +14049,7 @@ mod tests {
                 sys::wl_signal_init(&raw mut (*ptr).events.damage);
                 sys::wl_signal_init(&raw mut (*ptr).events.precommit);
                 sys::wl_signal_init(&raw mut (*ptr).events.bind);
+                sys::wl_signal_init(&raw mut (*ptr).events.present);
                 sys::wl_signal_init(&raw mut (*ptr).events.request_state);
             }
             Self(ptr)

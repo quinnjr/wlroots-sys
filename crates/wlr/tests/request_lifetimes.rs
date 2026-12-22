@@ -187,6 +187,7 @@ struct App {
     /// Has the outputs shown.
     screen: Option<Runtime>,
     outputs: usize,
+    screens: Vec<wlr::SceneOutputId>,
     /// Plug another output in when an fd is ready.
     hotplug: bool,
     /// Plug another output in when asked whether to stop, and stop.
@@ -199,6 +200,43 @@ struct App {
     painter: Option<Painter>,
     /// Paint with the one call or the other.
     by_scene_output: bool,
+    /// Leave out as many frames, of any output.
+    skip_frames: usize,
+    /// Have the backend say that it did not present the first locked frame.
+    discard: bool,
+}
+
+impl App {
+    /// Paint the outputs that were announced to an earlier run, of whose frames
+    /// the later ones are not told.
+    fn paint(&mut self) {
+        for screen in self.screens.clone() {
+            if self.skip_frames > 0 {
+                self.skip_frames -= 1;
+                continue;
+            }
+            let runtime = self.screen.as_ref().expect("a runtime");
+            let options = wlr::SceneOutputStateOptions::new();
+            // It fails for one that is off, or gone.
+            if runtime.commit_scene_output(screen, &options) == Ok(true) {
+                self.painted();
+            }
+        }
+    }
+
+    fn painted(&mut self) {
+        let screen = self.screen.as_ref().expect("a runtime");
+        if screen.is_session_locked() && std::mem::take(&mut self.discard) {
+            // SAFETY: the one output is live, and the event is copied. The
+            // backend's own report comes later, and is for the same commit.
+            unsafe {
+                let raw = screen.rt_debug_known_outputs()[0];
+                let mut event: wlr_sys::wlr_output_event_present = std::mem::zeroed();
+                event.commit_seq = (*raw).commit_seq;
+                wlr_sys::wlr_output_send_present(raw, &raw mut event);
+            }
+        }
+    }
 }
 
 impl wlr::OutputHandler for App {
@@ -211,11 +249,15 @@ impl wlr::OutputHandler for App {
         }
         output.enable_with_preferred_mode().expect("enable");
         screen.init_output(output).expect("init_output");
+        let scene_output = screen.scene_output(output.id()).expect("in the scene");
+        self.screens.push(scene_output);
         self.outputs += 1;
     }
 
     fn frame(&mut self, output: &wlr::Output<'_>) {
-        if self.painter.is_some() {
+        if self.skip_frames > 0 {
+            self.skip_frames -= 1;
+        } else {
             let screen = self.screen.as_ref().expect("a runtime");
             if self.by_scene_output {
                 let scene_output = screen.scene_output(output.id()).expect("in the scene");
@@ -225,6 +267,7 @@ impl wlr::OutputHandler for App {
             } else {
                 screen.commit_output(output).expect("commit");
             }
+            self.painted();
         }
     }
 }
@@ -521,6 +564,16 @@ impl Server<'_> {
         self.backend
             .run_all(self.display, &mut self.app, self.runtime, Until::Turns(5))
             .expect("run_all");
+        self.app.paint();
+    }
+
+    /// Run until the locker was told that the session is locked.
+    fn until_locked(&mut self) {
+        let deadline = std::time::Instant::now() + common::IO_TIMEOUT;
+        while !self.runtime.rt_debug_locked_sent() {
+            assert!(std::time::Instant::now() < deadline, "never told");
+            self.run();
+        }
     }
 
     /// Plug another output in, during a run.
@@ -773,6 +826,7 @@ impl Server<'_> {
         self.app.locks.clear();
         let driven = self.spawn(|conn, steps| lock_screen(conn, steps, false, false));
         self.until_next_step(&driven, Server::run);
+        self.until_locked();
         self.until_next_step(&driven, turn);
         self.run();
         self.until_next_step(&driven, turn);
@@ -808,6 +862,7 @@ fn one_later_run_takes_a_session_lock_to_its_end() {
         server.run();
         let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
         server.until_next_step(&driven, Server::run);
+        server.until_locked();
         for _ in 0..3 {
             driven.go.send(()).expect("the client waits");
         }
@@ -841,6 +896,7 @@ fn a_session_lock_gone_between_runs_lets_the_next_one_in() {
             for _ in 0..3 {
                 server.until_next_step(&driven, Server::run);
             }
+            server.until_locked();
             server.until_next_step(&driven, turn);
             assert!(driven.client.join().expect("client").locked);
             server.run();
@@ -862,6 +918,7 @@ fn no_other_locker_is_let_in_while_the_first_one_lives() {
             for _ in 0..3 {
                 server.until_next_step(&first, Server::run);
             }
+            server.until_locked();
             if hotplug {
                 server.hotplug();
             }
@@ -883,21 +940,68 @@ fn no_other_locker_is_let_in_while_the_first_one_lives() {
     }
 }
 
-/// An output that came after the first locker is gone has to be covered too.
+/// Take turns with no frame painted for longer than another one is asked for.
+fn without_a_frame(server: &mut Server<'_>) {
+    server.app.skip_frames = usize::MAX;
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < end {
+        server.run();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The locker is told as soon as a frame was presented on every output that is
+/// on, whatever the run it is from, and not before. It need not show anything.
 #[test]
-fn the_next_locker_has_to_cover_the_outputs_of_every_run() {
+fn a_locker_waits_until_every_output_has_presented_the_lock() {
     with_server(|mut server| {
         server.run();
-        let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+        server.app.skip_frames = usize::MAX;
+        let driven = server.spawn(lock_and_wait);
         server.until_next_step(&driven, Server::run);
-        server.hotplug();
-        // It knows only the output that was there when it began.
-        for _ in 0..3 {
-            server.until_next_step(&driven, Server::run);
-        }
-        assert!(!driven.client.join().expect("client").locked);
+        without_a_frame(&mut server);
         assert!(server.runtime.is_session_locked());
+        assert!(
+            !server.runtime.rt_debug_locked_sent(),
+            "nothing was painted"
+        );
+
+        // One that comes meanwhile counts, though nothing asks it for a frame
+        // but the wait for it.
+        let first = server.runtime.rt_debug_known_outputs()[0];
+        server.hotplug();
+        let known = server.runtime.rt_debug_known_outputs();
+        let other = *known.iter().find(|output| **output != first).expect("two");
+        turn_on(first, false);
+        without_a_frame(&mut server);
+        assert!(!server.runtime.rt_debug_locked_sent(), "the new one");
+        turn_on(first, true);
+        turn_on(other, false);
+        without_a_frame(&mut server);
+        assert!(!server.runtime.rt_debug_locked_sent(), "the old one");
+
+        // The last one was left out as well, and nothing has changed since.
         assert_eq!(server.app.locks, [true]);
+        server.app.skip_frames = 0;
+        server.until_locked();
+        server.until_next_step(&driven, Server::run);
+        assert!(driven.client.join().expect("client").locked);
+        assert!(!server.runtime.is_session_locked());
+    });
+}
+
+/// A frame that the backend discards is followed by another one.
+#[test]
+fn a_locker_is_told_after_a_frame_that_was_discarded() {
+    with_server(|mut server| {
+        server.run();
+        server.app.discard = true;
+        let driven = server.spawn(lock_and_wait);
+        server.until_next_step(&driven, Server::run);
+        server.until_locked();
+        assert!(!server.app.discard);
+        server.until_next_step(&driven, Server::run);
+        assert!(driven.client.join().expect("client").locked);
     });
 }
 
@@ -906,11 +1010,17 @@ fn a_lock_surface_replaced_between_runs_is_shown() {
     with_server(|mut server| {
         server.run();
         let driven = server.spawn(|conn, steps| lock_screen(conn, steps, true, false));
+        server.app.skip_frames = usize::MAX;
         server.until_next_step(&driven, Server::run);
         server.until_next_step(&driven, Server::run);
         server.until_next_step(&driven, Server::between_runs);
         server.run();
         server.until_next_step(&driven, Server::run);
+        // It covers the output, but only in the scene so far.
+        without_a_frame(&mut server);
+        assert!(!server.runtime.rt_debug_locked_sent());
+        server.app.skip_frames = 0;
+        server.until_locked();
         server.until_next_step(&driven, Server::run);
         assert!(driven.client.join().expect("client").locked);
         assert!(!server.runtime.is_session_locked());
@@ -1182,6 +1292,7 @@ fn a_lock_asked_for_between_runs_is_taken() {
             assert_eq!(server.app.locks, []);
             server.run();
             assert_eq!(server.app.locks, [true]);
+            server.until_locked();
             for _ in 0..3 {
                 server.until_next_step(&driven, Server::run);
             }
@@ -1249,8 +1360,8 @@ fn lock_and_wait(conn: Connection, steps: &Steps) -> Client {
     state
 }
 
-/// A locker is told that the session is locked once it covers the outputs that
-/// are on. It could not cover the others, as it is not told of them.
+/// A locker does not wait for a frame on an output that shows nothing, whether
+/// that is so from the start or comes while it waits, in a run or not.
 #[test]
 fn a_locker_does_not_wait_for_an_output_that_is_off_or_gone() {
     for between_runs in [false, true] {
@@ -1258,33 +1369,33 @@ fn a_locker_does_not_wait_for_an_output_that_is_off_or_gone() {
             with_server(|mut server| {
                 server.run();
                 let first = server.runtime.rt_debug_known_outputs()[0];
-                let other = |server: &mut Server<'_>| {
-                    server.hotplug();
-                    let known = server.runtime.rt_debug_known_outputs();
-                    known.into_iter().find(|output| *output != first)
-                };
-                let mut off = None;
+                server.hotplug();
+                // Not painted from here on.
+                server.app.screens.pop();
+                let known = server.runtime.rt_debug_known_outputs();
+                let off = *known.iter().find(|output| **output != first).expect("two");
                 if case == "off before" {
-                    off = other(&mut server);
-                    turn_on(off.expect("plugged in"), false);
+                    turn_on(off, false);
                 }
-                let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+                let driven = server.spawn(lock_and_wait);
                 server.until_next_step(&driven, Server::run);
                 if case != "off before" {
-                    off = other(&mut server);
+                    let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                    while std::time::Instant::now() < end {
+                        server.run();
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert!(!server.runtime.rt_debug_locked_sent(), "{case}");
+                    match case {
+                        "unplugged" => {
+                            // SAFETY: live, and not used after this.
+                            unsafe { wlr_sys::wlr_output_destroy(off) };
+                        }
+                        _ => turn_on(off, false),
+                    }
+                    assert!(server.runtime.rt_debug_locked_sent(), "{case}");
                 }
-                let off = off.expect("plugged in");
-                server.until_next_step(&driven, Server::run);
-                server.until_next_step(&driven, Server::run);
-                match case {
-                    "off while waiting" => turn_on(off, false),
-                    // SAFETY: live, and not used after this.
-                    "unplugged" => unsafe { wlr_sys::wlr_output_destroy(off) },
-                    _ => {}
-                }
-                if case != "unplugged" {
-                    turn_on(off, true);
-                }
+                server.until_locked();
                 assert!(server.runtime.is_session_locked());
                 server.until_next_step(&driven, turn(between_runs));
                 let client = driven.client.join().expect("client");

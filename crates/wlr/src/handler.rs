@@ -1453,7 +1453,10 @@ pub trait SeatHandler {
     /// pointer focus regardless of what a handler does here (see
     /// [`Runtime::is_session_locked`](crate::Runtime::is_session_locked)). This
     /// callback is the compositor's cue to stop *its own* bookkeeping, not the
-    /// thing that makes the lock safe.
+    /// thing that makes the lock safe. It comes before anything of the lock is
+    /// on a screen, so it is no cue to suspend the system. The protocol's
+    /// `locked` event is, which the locker gets: see
+    /// [`create_session_lock_manager`](crate::Runtime::create_session_lock_manager).
     fn session_lock_changed(&mut self, locked: bool) {
         let _ = locked;
     }

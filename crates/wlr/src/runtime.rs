@@ -2446,11 +2446,13 @@ pub(crate) struct RuntimeInner {
     pub(crate) scene_outputs: RefCell<HashMap<SceneOutputId, SceneOutputEntry>>,
 
     /// Every live output that was announced to this runtime, whatever the run,
-    /// with the watches that remove it when it goes and hear of its commits.
-    /// Unlike `outputs`, which is for ids and cleared per run: a session lock
-    /// has to cover all of these that are on.
-    pub(crate) known_outputs:
-        RefCell<HashMap<NonNull<sys::wlr_output>, [crate::backend::Registration; 2]>>,
+    /// and what it shows while the session is locked. Unlike `outputs`, which is
+    /// for ids and cleared per run: `locked` waits for all of these that are on.
+    pub(crate) known_outputs: RefCell<HashMap<NonNull<sys::wlr_output>, KnownOutput>>,
+
+    /// The output that is given a frame of the scene right now, while the
+    /// session is locked. It tells such a commit from any other.
+    painting_locked: std::cell::Cell<Option<NonNull<sys::wlr_output>>>,
 
     /// Every fd source currently registered with the event loop, keyed by
     /// the id its declaration in `sources` carries.
@@ -3050,7 +3052,7 @@ pub(crate) struct RuntimeInner {
 
     /// Whether `wlr_session_lock_v1_send_locked` has already been sent for the
     /// active lock. The protocol's `locked` event is sent exactly once per
-    /// lock, only after every output is covered by a committed lock surface;
+    /// lock, only after every output has presented a frame of the locked scene;
     /// this guards that "once". Reset when a fresh lock is taken and when a
     /// lock is destroyed. Init `false`.
     pub(crate) session_locked_sent: std::cell::Cell<bool>,
@@ -3462,12 +3464,105 @@ pub(crate) struct XwaylandSurfaceEntry {
     pub(crate) tree: std::cell::Cell<Option<NonNull<sys::wlr_scene_tree>>>,
 }
 
+/// How far an output has got with showing the locked session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LockedFrame {
+    /// The last frame that it was given may show the desktop.
+    Missing,
+    /// It was given frames of the locked scene only since the commit of this
+    /// number, of which none was reported as presented yet.
+    Committed(u32),
+    /// One of them was on the screen, and no other frame was given since.
+    Presented,
+}
+
+/// An output that was announced to this runtime and is live.
+pub(crate) struct KnownOutput {
+    /// Its `destroy`, `commit` and `present`. The runtime's, not a run's.
+    watch: [crate::backend::Registration; 3],
+    frame: std::cell::Cell<LockedFrame>,
+    /// Has it asked for another frame, while a locker waits for one.
+    retry: std::cell::OnceCell<RetryTimer>,
+}
+
+/// How long to wait for a frame of the locked scene to be presented before
+/// asking for another one, in milliseconds.
+const LOCKED_FRAME_RETRY: std::ffi::c_int = 100;
+
+/// A timer on an output's event loop. Destroyed with the output, and so before
+/// the loop, at whose end wlroots destroys the backend.
+struct RetryTimer(NonNull<sys::wayland_sys::server::wl_event_source>);
+
+impl RetryTimer {
+    /// `None` without a loop, or without memory.
+    ///
+    /// # Safety
+    ///
+    /// `output` must be live, and one of `inner`'s, which must own the timer.
+    unsafe fn new(output: NonNull<sys::wlr_output>, inner: *const RuntimeInner) -> Option<Self> {
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+        // SAFETY: a live output's loop is live.
+        let source = unsafe {
+            let event_loop = (*output.as_ptr()).event_loop;
+            if event_loop.is_null() {
+                return None;
+            }
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_event_loop_add_timer,
+                event_loop.cast(),
+                on_locked_frame_overdue,
+                inner.cast_mut().cast()
+            )
+        };
+        NonNull::new(source).map(Self)
+    }
+
+    fn arm(&self) {
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+        // SAFETY: the source is live until `self` is dropped.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_event_source_timer_update,
+                self.0.as_ptr(),
+                LOCKED_FRAME_RETRY
+            );
+        }
+    }
+}
+
+impl Drop for RetryTimer {
+    fn drop(&mut self) {
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+        // SAFETY: this is the one removal, and the loop is live: see the type.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_event_source_remove,
+                self.0.as_ptr()
+            );
+        }
+    }
+}
+
+unsafe extern "C" fn on_locked_frame_overdue(inner: *mut std::ffi::c_void) -> std::ffi::c_int {
+    // SAFETY: the timer is owned by this runtime, which so is live.
+    unsafe { Runtime::from_inner(inner.cast()) }.ask_for_locked_frames();
+    0
+}
+
 /// One lock surface, and so the output that it covers. See
 /// [`RuntimeInner::lock_surfaces`].
 pub(crate) struct LockSurfaceEntry {
     pub(crate) raw: NonNull<sys::wlr_session_lock_surface_v1>,
     pub(crate) output: NonNull<sys::wlr_output>,
-    /// Its `mapped` flag says whether it covers the output.
     pub(crate) surface: NonNull<sys::wlr_surface>,
     /// What it is shown with, a child of [`Band::Lock`]. wlroots owns it, and
     /// frees it together with the surface.
@@ -3946,7 +4041,7 @@ impl RuntimeInner {
     pub(crate) fn forget_known_output(&self, watch: usize) {
         self.known_outputs
             .borrow_mut()
-            .retain(|_, [destroy, _]| destroy.listener_addr() != watch);
+            .retain(|_, known| known.watch[0].listener_addr() != watch);
     }
 
     /// Forget the lock surface that the listener at `watch` is for, which is
@@ -4117,6 +4212,7 @@ impl Runtime {
                 scene_buffer_outputs: RefCell::new(HashMap::new()),
                 scene_outputs: RefCell::new(HashMap::new()),
                 known_outputs: RefCell::new(HashMap::new()),
+                painting_locked: std::cell::Cell::new(None),
                 live_sources: RefCell::new(HashMap::new()),
                 pending_close: RefCell::new(Vec::new()),
                 pending_foreign_toplevel_destroys: RefCell::new(Vec::new()),
@@ -4935,7 +5031,7 @@ impl Runtime {
             {
                 return Err(Error::Operation("Runtime::commit_output"));
             }
-            if !sys::wlr_scene_output_commit(scene_output, std::ptr::null()) {
+            if !self.commit_scene(scene_output, std::ptr::null()) {
                 return Err(Error::Operation("wlr_scene_output_commit"));
             }
             // `SystemTime` rather than `clock_gettime`: `wlr-sys`'s bindings
@@ -7784,7 +7880,7 @@ impl Runtime {
             {
                 return Err(Error::Operation("Runtime::commit_scene_output"));
             }
-            if !sys::wlr_scene_output_commit(raw.as_ptr(), &raw const opts) {
+            if !self.commit_scene(raw.as_ptr(), &raw const opts) {
                 return Err(Error::Operation("wlr_scene_output_commit"));
             }
             Ok(needed)
@@ -10210,9 +10306,27 @@ impl Runtime {
     ///
     /// While the session is locked, nothing of the scene is painted but
     /// [`Band::Lock`], on any output, whenever that was plugged in or enabled:
-    /// it is black where no lock surface is. The locker is told that the
-    /// session is locked once it shows on every enabled output, which is at
-    /// once if there is none.
+    /// it is black where no lock surface is.
+    ///
+    /// The locker is told that the session is locked once every enabled output
+    /// has presented a frame of that, as the protocol demands: it may suspend
+    /// the system then, and nothing else must be on a screen or come back with
+    /// it. That is at once if no output is enabled. It does not wait for the
+    /// lock surfaces, for which the protocol gives no other reason than not to
+    /// show a blank frame, and that has been shown by then.
+    ///
+    /// Only a frame painted by [`commit_output`](Runtime::commit_output) or
+    /// [`commit_scene_output`](Runtime::commit_scene_output) after the lock
+    /// counts, once the backend reports it as presented, as each of wlroots'
+    /// does. [`OutputHandler::frame`](crate::OutputHandler::frame) is called
+    /// again, about ten times a second, until there is one. A run does not call
+    /// it for an output that an earlier one announced: paint that by its
+    /// [`SceneOutputId`], which lasts. So **a locker waits
+    /// for as long as an enabled output is not painted by one of the two**, as
+    /// this crate cannot tell what is on it: because the compositor renders it
+    /// itself or not at all, or because every commit fails, as they do while
+    /// another virtual terminal is shown. The session is locked meanwhile, as
+    /// [`is_session_locked`](Runtime::is_session_locked) says.
     ///
     /// Each lock surface is kept at the place of its output in the layout, and
     /// is asked for the logical size of that again whenever it changes. The
@@ -10223,7 +10337,7 @@ impl Runtime {
     /// no other is let in, and an unlock counts whenever it comes. So does a
     /// lock that a client asks for between two runs: the session is locked from
     /// then on, though its surfaces are only shown, and the locker told that it
-    /// is locked if there is any output to cover, by the next
+    /// is locked if there is any output that is on, by the next
     /// [`Backend::run_all`](crate::Backend::run_all). A run whose handler was
     /// last told otherwise calls
     /// [`session_lock_changed`](crate::SeatHandler::session_lock_changed) as it
@@ -11336,8 +11450,10 @@ impl Runtime {
         GesturePhase::cancel_all(self);
         PointerFrame::of(self).clear_focus();
         self.hide_desktop();
-        // There may be no output to cover.
-        self.send_locked_if_covered();
+        // There may be no output that is on, and none that was painted since an
+        // earlier lock.
+        self.send_locked_if_presented();
+        self.ask_for_locked_frames();
     }
 
     /// While the session is locked, hide every child of the scene root but
@@ -11370,6 +11486,31 @@ impl Runtime {
                 }
                 sys::wlr_scene_node_set_enabled(raw.as_ptr(), shown);
             }
+        }
+    }
+
+    /// `wlr_scene_output_commit`, whose frame counts as one of the locked
+    /// session if that is what it is. Call [`hide_desktop`](Runtime::hide_desktop)
+    /// first.
+    ///
+    /// # Safety
+    ///
+    /// As for `wlr_scene_output_commit`.
+    unsafe fn commit_scene(
+        &self,
+        scene_output: *mut sys::wlr_scene_output,
+        options: *const sys::wlr_scene_output_state_options,
+    ) -> bool {
+        // SAFETY: by this function's contract; a live scene output has a live
+        // output.
+        unsafe {
+            if self.is_session_locked() {
+                let output = NonNull::new((*scene_output).output);
+                self.inner.painting_locked.set(output);
+            }
+            let committed = sys::wlr_scene_output_commit(scene_output, options);
+            self.inner.painting_locked.set(None);
+            committed
         }
     }
 
@@ -11488,62 +11629,144 @@ impl Runtime {
         }
     }
 
-    /// Whether every live output that shows something, and that a client can
-    /// know of, is covered by a lock surface whose underlying `wlr_surface` is
-    /// mapped (has committed a buffer). This is the precondition for sending
-    /// the protocol's `locked` event.
+    /// Whether every live output that is on has presented a frame of the locked
+    /// scene, and was given no other since. This is the precondition for
+    /// sending the protocol's `locked` event.
     ///
-    /// Not a disabled output, nor one outside the layout: no client is told of
-    /// those, so none could cover them. With no other there is nothing left to
-    /// cover, and the answer is `true`. A locker would else wait for as long as
-    /// the screens are off. That is no promise too much, as the desktop is not
-    /// painted while the session is locked, by
-    /// [`hide_desktop`](Runtime::hide_desktop): an output that is enabled or
-    /// plugged in later is black until the locker shows on it.
+    /// With no output on, nothing is on any screen, and the answer is `true`. A
+    /// locker would else wait for as long as the screens are off. That is no
+    /// promise too much, as the desktop is not painted while the session is
+    /// locked, by [`hide_desktop`](Runtime::hide_desktop): an output that is
+    /// enabled or plugged in later is black until the locker shows on it.
     ///
     /// The outputs are those of every run so far, as each announces only the
-    /// new ones. One that comes between two runs is announced to nobody, so it
-    /// shows nothing that would have to be covered.
-    pub(crate) fn all_outputs_lock_covered(&self) -> bool {
+    /// new ones. One that comes between two runs is announced to nobody, so
+    /// nothing was painted on it.
+    pub(crate) fn all_outputs_show_the_lock(&self) -> bool {
         let outputs = self.inner.known_outputs.borrow();
-        let surfaces = self.inner.lock_surfaces.borrow();
-        outputs.keys().all(|output| {
+        outputs.iter().all(|(output, known)| {
             // SAFETY: a known output is live, by its own watch.
-            unsafe {
-                if !(*output.as_ptr()).enabled || (*output.as_ptr()).global.is_null() {
-                    return true;
-                }
-            }
-            let entry = surfaces.iter().find(|entry| entry.output == *output);
-            // SAFETY: the surface is live while its lock surface is — the
-            // entry's own watch removes it before wlroots frees the surface, in
-            // a run or not. `mapped` is wlroots' own flag, true once the client
-            // has committed a buffer.
-            entry.is_some_and(|entry| unsafe { (*entry.surface.as_ptr()).mapped })
+            let on = unsafe { (*output.as_ptr()).enabled };
+            !on || known.frame.get() == LockedFrame::Presented
         })
     }
 
-    /// Send the protocol's `locked` event exactly once, if every output is now
-    /// covered and it has not already been sent. Called whenever that may have
-    /// come true: as the session is locked, on every commit of a lock surface
-    /// or an output, and as an output goes. The `session_locked_sent` guard
-    /// makes the repeated calls idempotent.
-    pub(crate) fn send_locked_if_covered(&self) {
-        if self.inner.session_locked_sent.get() {
-            return;
-        }
+    /// Whether there is a locker that was not told yet that it has locked the
+    /// session.
+    fn locker_waits(&self) -> bool {
+        self.session_lock_ptr().is_some() && !self.inner.session_locked_sent.get()
+    }
+
+    /// Send the protocol's `locked` event exactly once, if every output now
+    /// shows it and it has not already been sent. Called whenever that may have
+    /// come true: as the session is locked, and as an output commits, presents
+    /// or goes. The `session_locked_sent` guard makes the repeated calls
+    /// idempotent.
+    pub(crate) fn send_locked_if_presented(&self) {
         let Some(lock) = self.session_lock_ptr() else {
             return;
         };
-        if !self.all_outputs_lock_covered() {
+        if !self.locker_waits() || !self.all_outputs_show_the_lock() {
             return;
         }
         // SAFETY: `lock` is the active lock recorded by `begin_session_lock`
         // and cleared by its own watch before wlroots frees it, so
         // it is live here. `wlr_session_lock_v1_send_locked` is exactly the
-        // call the protocol requires once every output is covered.
+        // call the protocol requires once every output is locked.
         unsafe { sys::wlr_session_lock_v1_send_locked(lock.as_ptr()) };
         self.inner.session_locked_sent.set(true);
+    }
+
+    /// Ask every output that a locker still waits for to be given a frame, even
+    /// if nothing changed, and do so again in a while.
+    ///
+    /// Called as the session is locked, by each of the timers, and as an output
+    /// goes, which takes its timer along. So one of them runs for as long as a
+    /// locker waits, and finds those that were turned on or discarded a frame
+    /// meanwhile.
+    pub(crate) fn ask_for_locked_frames(&self) {
+        let outputs: Vec<_> = self.inner.known_outputs.borrow().keys().copied().collect();
+        for output in outputs {
+            // The one before may have called a handler, and this one be gone.
+            if !self.locker_waits() {
+                return;
+            }
+            {
+                let outputs = self.inner.known_outputs.borrow();
+                let Some(known) = outputs.get(&output) else {
+                    continue;
+                };
+                // SAFETY: a known output is live, by its own watch.
+                let on = unsafe { (*output.as_ptr()).enabled };
+                if !on || known.frame.get() == LockedFrame::Presented {
+                    continue;
+                }
+                if known.retry.get().is_none() {
+                    // SAFETY: the output is live and this runtime's, as is its
+                    // entry.
+                    let timer = unsafe { RetryTimer::new(output, Rc::as_ptr(&self.inner)) };
+                    if let Some(timer) = timer {
+                        let _ = known.retry.set(timer);
+                    }
+                }
+                if let Some(retry) = known.retry.get() {
+                    retry.arm();
+                }
+            }
+            // SAFETY: live, as it is known still.
+            unsafe { sys::wlr_output_schedule_frame(output.as_ptr()) };
+        }
+    }
+
+    /// `output` committed a state, with a `new_frame` or without one. Called
+    /// from the runtime's own watch, in a run or not.
+    pub(crate) fn output_committed(&self, output: NonNull<sys::wlr_output>, new_frame: bool) {
+        // Taken, as a listener after this one could commit something else.
+        let locked = self.inner.painting_locked.take() == Some(output);
+        {
+            let outputs = self.inner.known_outputs.borrow();
+            let Some(known) = outputs.get(&output) else {
+                return;
+            };
+            // SAFETY: a known output is live, by its own watch.
+            let (on, seq) = unsafe { ((*output.as_ptr()).enabled, (*output.as_ptr()).commit_seq) };
+            if !on || (new_frame && !locked) {
+                known.frame.set(LockedFrame::Missing);
+            } else if new_frame && known.frame.get() == LockedFrame::Missing {
+                known.frame.set(LockedFrame::Committed(seq));
+            }
+        }
+        // It may have been turned off.
+        self.send_locked_if_presented();
+    }
+
+    /// `output` reported on its commit number `seq`: whether it was `presented`.
+    /// Called from the runtime's own watch, in a run or not.
+    pub(crate) fn output_presented(
+        &self,
+        output: NonNull<sys::wlr_output>,
+        seq: u32,
+        presented: bool,
+    ) {
+        {
+            let outputs = self.inner.known_outputs.borrow();
+            let Some(known) = outputs.get(&output) else {
+                return;
+            };
+            let LockedFrame::Committed(first) = known.frame.get() else {
+                return;
+            };
+            // The number wraps around. One before it is of the desktop.
+            if seq.wrapping_sub(first) > u32::MAX / 2 {
+                return;
+            }
+            known.frame.set(if presented {
+                LockedFrame::Presented
+            } else {
+                LockedFrame::Missing
+            });
+        }
+        self.send_locked_if_presented();
     }
 
     /// Handle a **genuine** unlock request from the active locker: drop the lock
@@ -12656,15 +12879,20 @@ impl Runtime {
         self.inner.outputs.borrow_mut().insert(id, raw);
     }
 
-    /// Count `raw` among the outputs that a session lock has to cover, until
-    /// the first of `watch` fires, the runtime's own listeners on its `destroy`
-    /// and its `commit`.
+    /// Count `raw` among the outputs that a session lock waits for, until the
+    /// first of `watch` fires, the runtime's own listeners on its `destroy`, its
+    /// `commit` and its `present`.
     pub(crate) fn record_known_output(
         &self,
         raw: NonNull<sys::wlr_output>,
-        watch: [crate::backend::Registration; 2],
+        watch: [crate::backend::Registration; 3],
     ) {
-        self.inner.known_outputs.borrow_mut().insert(raw, watch);
+        let known = KnownOutput {
+            watch,
+            frame: std::cell::Cell::new(LockedFrame::Missing),
+            retry: std::cell::OnceCell::new(),
+        };
+        self.inner.known_outputs.borrow_mut().insert(raw, known);
     }
 
     /// Debug accessor: the live outputs that were announced to this runtime.
@@ -12672,6 +12900,12 @@ impl Runtime {
     pub fn rt_debug_known_outputs(&self) -> Vec<*mut sys::wlr_output> {
         let known = self.inner.known_outputs.borrow();
         known.keys().map(|output| output.as_ptr()).collect()
+    }
+
+    /// Debug accessor: whether the locker was told that the session is locked.
+    #[doc(hidden)]
+    pub fn rt_debug_locked_sent(&self) -> bool {
+        self.inner.session_locked_sent.get()
     }
 
     /// Remove `id` from the output table. Called from `on_output_destroy`
@@ -16456,6 +16690,7 @@ mod tests {
     /// since the lock, so that the next one gets the keys.
     #[test]
     fn a_grab_ends_with_the_locker_it_was_behind() {
+        let _serialised = crate::id::id_test_lock();
         struct App;
         impl crate::OutputHandler for App {}
         impl crate::ToplevelHandler for App {}
@@ -16524,6 +16759,7 @@ mod tests {
     fn the_input_method_is_let_go_of_with_its_run() {
         use crate::test_support::Scratch;
 
+        let _serialised = crate::id::id_test_lock();
         /// Holds a key for the grab, and has a text input active, at the end.
         struct App(Runtime);
         impl crate::OutputHandler for App {}
@@ -16710,42 +16946,239 @@ mod tests {
         assert_eq!(sent.len(), 8, "one event without arguments: denied");
     }
 
-    /// The runtime's own watches hear of what goes when no run is there.
+    /// Only a frame of the locked scene that was presented tells a locker that
+    /// an output shows it, and only an output that is there and on has to. The
+    /// runtime's own watches hear of that when no run is there.
     #[test]
-    fn an_output_that_is_gone_has_not_to_be_covered_by_a_lock() {
+    fn only_a_presented_frame_of_the_locked_scene_counts() {
         use crate::test_support::Scratch;
 
         let rt = Runtime::new().expect("runtime");
-        let outputs = [(); 2].map(|()| Scratch::<sys::wlr_output>::new(|_| {}, |_| {}));
-        assert!(rt.all_outputs_lock_covered(), "none is known");
+        assert!(rt.all_outputs_show_the_lock(), "none is known");
+        let scratch = [(); 2].map(|()| Scratch::<sys::wlr_output>::new(|_| {}, |_| {}));
+        let [one, other] = [0, 1].map(|n| NonNull::new(scratch[n].ptr).expect("allocated"));
         // SAFETY: zeroed scratch objects, whose signals are initialised before
-        // they are linked to, and which outlive the listeners. The global is
-        // compared with null and no more.
+        // they are linked to, and which outlive the listeners.
         unsafe {
-            for output in &outputs {
-                let destroy = &raw mut (*output.ptr).events.destroy;
-                sys::wl_signal_init(destroy);
-                sys::wl_signal_init(&raw mut (*output.ptr).events.commit);
-                (*output.ptr).enabled = true;
-                (*output.ptr).global = NonNull::dangling().as_ptr();
-                crate::backend::watch_output(&rt, NonNull::new(output.ptr).expect("allocated"));
+            for output in [one.as_ptr(), other.as_ptr()] {
+                sys::wl_signal_init(&raw mut (*output).events.destroy);
+                sys::wl_signal_init(&raw mut (*output).events.commit);
+                sys::wl_signal_init(&raw mut (*output).events.present);
             }
-            assert_eq!(rt.inner.known_outputs.borrow().len(), 2);
-            let gone = &raw mut (*outputs[0].ptr).events.destroy;
-            sys::wl_signal_emit_mutable(gone, std::ptr::null_mut());
+            (*one.as_ptr()).enabled = true;
+            crate::backend::watch_output(&rt, one);
+            crate::backend::watch_output(&rt, other);
         }
-        let known: Vec<_> = rt.inner.known_outputs.borrow().keys().copied().collect();
-        assert_eq!(known, [NonNull::new(outputs[1].ptr).expect("allocated")]);
-        assert!(!rt.all_outputs_lock_covered());
+        let commit = |output: NonNull<sys::wlr_output>, locked: bool, new_frame: bool| {
+            // SAFETY: as above, with an event such as wlroots sends.
+            unsafe {
+                let mut state: sys::wlr_output_state = std::mem::zeroed();
+                if new_frame {
+                    state.committed = sys::wlr_output_state_field::WLR_OUTPUT_STATE_BUFFER.0;
+                }
+                let mut event: sys::wlr_output_event_commit = std::mem::zeroed();
+                event.output = output.as_ptr();
+                event.state = &raw const state;
+                let seq = &raw mut (*output.as_ptr()).commit_seq;
+                *seq = (*seq).wrapping_add(1);
+                if locked {
+                    rt.inner.painting_locked.set(Some(output));
+                }
+                let signal = &raw mut (*output.as_ptr()).events.commit;
+                sys::wl_signal_emit_mutable(signal, (&raw mut event).cast());
+                *seq
+            }
+        };
+        let present = |output: NonNull<sys::wlr_output>, seq: u32, presented: bool| {
+            // SAFETY: as above.
+            unsafe {
+                let mut event: sys::wlr_output_event_present = std::mem::zeroed();
+                event.output = output.as_ptr();
+                event.commit_seq = seq;
+                event.presented = presented;
+                let signal = &raw mut (*output.as_ptr()).events.present;
+                sys::wl_signal_emit_mutable(signal, (&raw mut event).cast());
+            }
+        };
+        let turn = |output: NonNull<sys::wlr_output>, on: bool| {
+            // SAFETY: as above.
+            unsafe { (*output.as_ptr()).enabled = on };
+            commit(output, false, false);
+        };
+        let locked = || rt.all_outputs_show_the_lock();
+
+        // The number of the commit wraps around on the way.
+        // SAFETY: as above.
+        unsafe { (*one.as_ptr()).commit_seq = u32::MAX - 1 };
+        let desktop = commit(one, false, true);
+        let first = commit(one, true, true);
+        assert_eq!((desktop, first), (u32::MAX, 0));
+        assert!(!locked(), "not presented");
+        present(one, desktop, true);
+        assert!(!locked(), "that was the desktop");
+        present(one, desktop, false);
+        present(one, first, true);
+        assert!(locked());
+
+        // Not if there was nothing to paint, and something else paints next.
+        // SAFETY: as above. Of the scene output, wlroots reads whether there is
+        // any damage, which an empty region says there is not, and its output.
+        unsafe {
+            let scene_output = Scratch::<sys::wlr_scene_output>::new(|_| {}, |_| {});
+            let mut nothing: sys::pixman_region32_data_t = std::mem::zeroed();
+            (*scene_output.ptr).WLR_PRIVATE.pending_commit_damage.data = &raw mut nothing;
+            (*scene_output.ptr).output = one.as_ptr();
+            rt.inner.session_locked.set(true);
+            assert!(rt.commit_scene(scene_output.ptr, std::ptr::null()));
+        }
+        let foreign = commit(one, false, true);
+        present(one, foreign, true);
+        assert!(!locked(), "it may show anything");
+        let seq = commit(one, true, true);
+        let foreign = commit(one, false, true);
+        present(one, seq, true);
+        present(one, foreign, true);
+        assert!(!locked(), "it was painted over");
+        let seq = commit(one, true, true);
+        present(one, seq, true);
+        assert!(locked());
+
+        // Another frame of the scene or a commit without one changes nothing,
+        // but one that something else painted does.
+        commit(one, true, true);
+        commit(one, false, false);
+        assert!(locked());
+        let foreign = commit(one, false, true);
+        present(one, foreign, true);
+        assert!(!locked(), "it may show anything");
+
+        // One that was not presented is of no use, and asks for another one.
+        let discarded = commit(one, true, true);
+        present(one, discarded, false);
+        assert!(!locked());
+        present(one, discarded, true);
+        assert!(!locked());
+        // A later one will do.
+        commit(one, true, true);
+        let later = commit(one, true, true);
+        present(one, later, true);
+        assert!(locked());
+
+        // Only what is on counts, and that anew.
+        turn(other, true);
+        assert!(!locked());
+        turn(other, false);
+        assert!(locked());
+        turn(one, false);
+        turn(one, true);
+        assert!(!locked(), "nothing was painted since");
         // SAFETY: as above.
         unsafe {
-            (*outputs[1].ptr).enabled = false;
-            assert!(rt.all_outputs_lock_covered(), "it is off");
-            (*outputs[1].ptr).enabled = true;
-            (*outputs[1].ptr).global = std::ptr::null_mut();
-            assert!(rt.all_outputs_lock_covered(), "no client knows of it");
+            let gone = &raw mut (*one.as_ptr()).events.destroy;
+            sys::wl_signal_emit_mutable(gone, one.as_ptr().cast());
         }
+        let known: Vec<_> = rt.inner.known_outputs.borrow().keys().copied().collect();
+        assert_eq!(known, [other]);
+        assert!(locked());
         drop(rt);
+    }
+
+    /// While a locker waits, every output that it waits for is asked for a frame
+    /// again and again, though nothing changes on it.
+    #[test]
+    fn outputs_are_asked_for_a_locked_frame_until_there_is_one() {
+        use crate::test_support::Scratch;
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        unsafe extern "C" fn ignore(_: *mut sys::wl_listener, _: *mut std::ffi::c_void) {}
+
+        let display = crate::Display::new().expect("display");
+        let rt = Runtime::new().expect("runtime");
+        let scratch = [(); 2].map(|()| Scratch::<sys::wlr_output>::new(|_| {}, |_| {}));
+        let lock = Scratch::<sys::wlr_session_lock_v1>::new(|_| {}, |_| {});
+        let [one, other] = [0, 1].map(|n| NonNull::new(scratch[n].ptr).expect("allocated"));
+        // SAFETY: zeroed scratch objects, whose signals are initialised before
+        // they are linked to, and which outlive the listeners. With a frame
+        // pending wlroots does no more than note that one is needed.
+        unsafe {
+            let event_loop = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_get_event_loop,
+                display.as_ptr().cast()
+            );
+            for output in [one, other] {
+                let output = output.as_ptr();
+                sys::wl_signal_init(&raw mut (*output).events.destroy);
+                sys::wl_signal_init(&raw mut (*output).events.commit);
+                sys::wl_signal_init(&raw mut (*output).events.present);
+                sys::wl_signal_init(&raw mut (*output).events.needs_frame);
+                (*output).event_loop = event_loop.cast();
+                (*output).frame_pending = true;
+            }
+            (*one.as_ptr()).enabled = true;
+            crate::backend::watch_output(&rt, one);
+            crate::backend::watch_output(&rt, other);
+        }
+        // SAFETY: as above.
+        let asked = |output: NonNull<sys::wlr_output>| unsafe {
+            std::mem::take(&mut (*output.as_ptr()).needs_frame)
+        };
+        let wait = || {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < end {
+                display.event_loop().dispatch(10).expect("dispatch");
+            }
+        };
+        rt.ask_for_locked_frames();
+        wait();
+        assert!(!asked(one), "no locker waits");
+
+        // SAFETY: as above.
+        unsafe {
+            let events = &raw mut (*lock.ptr).events;
+            sys::wl_signal_init(&raw mut (*events).unlock);
+            sys::wl_signal_init(&raw mut (*events).destroy);
+            let watch = [&raw mut (*events).unlock, &raw mut (*events).destroy].map(|signal| {
+                crate::backend::Registration::link_bare(
+                    signal,
+                    ignore,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            });
+            rt.begin_session_lock(NonNull::new(lock.ptr).expect("allocated"), watch);
+        }
+        assert!(asked(one), "at once");
+        for _ in 0..2 {
+            wait();
+            assert!(asked(one) && !asked(other));
+        }
+        // SAFETY: as above.
+        unsafe { (*other.as_ptr()).enabled = true };
+        rt.inner.known_outputs.borrow()[&one]
+            .frame
+            .set(LockedFrame::Presented);
+        wait();
+        assert!(!asked(one) && asked(other));
+        // Whichever goes, there is still a timer for the one that is left.
+        // SAFETY: as above.
+        unsafe {
+            (*one.as_ptr()).enabled = true;
+            rt.inner.known_outputs.borrow()[&one]
+                .frame
+                .set(LockedFrame::Missing);
+            let gone = &raw mut (*other.as_ptr()).events.destroy;
+            sys::wl_signal_emit_mutable(gone, other.as_ptr().cast());
+        }
+        assert!(asked(one));
+        wait();
+        assert!(asked(one));
+        // And none for a runtime that is gone.
+        drop(rt);
+        wait();
+        assert!(!asked(one));
     }
 
     /// A scene output needs a renderer, a size and a swapchain of that size.

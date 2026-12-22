@@ -823,8 +823,17 @@ pub fn spawn_session_lock(socket: &str) -> ClientThread<SessionLockEvents> {
         queue
             .roundtrip(&mut state)
             .expect("roundtrip so the server applies the ack and maps");
+        // `locked` comes once the server has presented a frame of that, which
+        // the caller checks.
+        let deadline = std::time::Instant::now() + crate::common::IO_TIMEOUT;
+        while !state.session_lock.saw_locked && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            queue
+                .roundtrip(&mut state)
+                .expect("roundtrip while waiting for locked");
+        }
 
-        // Held until the round-trip above was answered, then dropped here —
+        // Held until the round-trips above were answered, then dropped here —
         // after the map, not before it. The session stays locked after the
         // locker goes away (the crash-stays-locked rule); the test tears the
         // whole compositor down afterwards.
