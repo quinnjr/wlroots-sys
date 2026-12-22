@@ -8339,11 +8339,57 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
     unsafe {
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
-        let runtime = (*session).runtime;
         let lock = data.cast::<sys::wlr_session_lock_v1>();
         let Some(lock) = NonNull::new(lock) else {
             return;
         };
+
+        if !accept_session_lock(session, lock) {
+            return;
+        }
+        follow_session_lock(session, lock);
+
+        let deliver = (*session).deliver;
+        (*session)
+            .dispatcher
+            .emit(&*session, Event::SessionLockChanged(true), deliver);
+    }
+}
+
+/// Lock the session with `lock` if no other is live and the handler lets its
+/// client, or refuse it. Returns whether it was taken.
+///
+/// # Safety
+///
+/// `session` must be this run's, and `lock` live. It is destroyed if it is
+/// refused, which tells its client `finished`.
+unsafe fn accept_session_lock<S: Handlers>(
+    session: *const Session<'_, S>,
+    lock: NonNull<sys::wlr_session_lock_v1>,
+) -> bool {
+    // SAFETY: the runtime outlives the session. The lock is live, and stays so
+    // while the handler is asked: only its client ends it, by a request or by
+    // going, and no handler can have the clients' requests read, or flush.
+    unsafe {
+        let runtime = (*session).runtime;
+        let deliver = (*session).deliver;
+        // Only one lives at a time, whatever the handler says.
+        let accepted = runtime.session_lock_ptr().is_none()
+            && crate::SessionLockRequest::of(runtime, lock).is_some_and(|request| {
+                // Without an answer it is a no.
+                (*session)
+                    .dispatcher
+                    .ask(
+                        &*session,
+                        |state| state.session_lock_requested(&request),
+                        deliver,
+                    )
+                    .unwrap_or(false)
+            });
+        if !accepted {
+            sys::wlr_session_lock_v1_destroy(lock.as_ptr());
+            return false;
+        }
 
         // Enter the locked state synchronously — the security bit is set here,
         // before anything else runs.
@@ -8360,7 +8406,7 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
         // outside a run, and the caller already knows focus moved.
         let ime_was_active = runtime.input_method_active();
         if !take_session_lock(runtime, lock) {
-            return;
+            return false;
         }
         let had_touch = runtime.cancel_all_touch();
         if let Some(seat) = runtime.seat_ptr() {
@@ -8379,13 +8425,7 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
                 .dispatcher
                 .emit(&*session, Event::InputMethodDeactivated, deliver);
         }
-
-        follow_session_lock(session, lock);
-
-        let deliver = (*session).deliver;
-        (*session)
-            .dispatcher
-            .emit(&*session, Event::SessionLockChanged(true), deliver);
+        true
     }
 }
 
@@ -8466,8 +8506,25 @@ pub(crate) unsafe fn watch_session_lock_manager(
     *runtime.inner.session_lock_manager_watch.borrow_mut() = Some(watch);
 }
 
+/// The runtime's own listener on a waiting lock's `destroy`.
+unsafe extern "C" fn on_waiting_session_lock_destroy(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_watched_new_session_lock`, and otherwise as for
+    // `on_watched_session_lock_destroy`.
+    unsafe {
+        let inner = (*bound_of(l))
+            .session
+            .cast::<crate::runtime::RuntimeInner>();
+        let mut waiting = (*inner).waiting_locks.borrow_mut();
+        waiting.retain(|(_, watch)| watch.listener_addr() != l as usize);
+    }
+}
+
 /// The runtime's own listener on `new_lock`, for the time that no run has one.
-/// The next run goes on with the lock: see [`resume_session_lock`].
+/// There is no handler to ask, so the lock waits for the next run: see
+/// [`resume_session_lock`].
 unsafe extern "C" fn on_watched_new_session_lock(
     l: *mut sys::wl_listener,
     data: *mut std::ffi::c_void,
@@ -8480,9 +8537,16 @@ unsafe extern "C" fn on_watched_new_session_lock(
         let Some(lock) = NonNull::new(data.cast::<sys::wlr_session_lock_v1>()) else {
             return;
         };
-        if !runtime.inner.run_takes_locks.get() && take_session_lock(&runtime, lock) {
-            runtime.cancel_all_touch();
+        if runtime.inner.run_takes_locks.get() {
+            return;
         }
+        let watch = Registration::link_bare(
+            &raw mut (*lock.as_ptr()).events.destroy,
+            on_waiting_session_lock_destroy,
+            Rc::as_ptr(&runtime.inner).cast(),
+            std::ptr::null(),
+        );
+        runtime.inner.waiting_locks.borrow_mut().push((lock, watch));
     }
 }
 
@@ -8553,9 +8617,10 @@ unsafe fn follow_session_lock<S: Handlers>(
     }
 }
 
-/// Catch up with what became of the session lock since the last run: tell the
-/// handler if that is news to it, and go on with a lock that is held, and with
-/// its surfaces, including those that came between the runs.
+/// Catch up with what became of the session lock since the last run: take a lock
+/// that was asked for if the handler lets its client, tell the handler of a
+/// change, and go on with a lock that is held, and with its surfaces, including
+/// those that came between the runs.
 ///
 /// # Safety
 ///
@@ -8566,6 +8631,19 @@ unsafe fn resume_session_lock<S: Handlers>(session: *const Session<'_, S>) {
     // here changes; the list is read before anything else is called.
     unsafe {
         let runtime = (*session).runtime;
+        loop {
+            // None is added any more. The first stays in its place as long as it
+            // may go, so that its going is heard of.
+            let first = runtime.inner.waiting_locks.borrow().first().map(|w| w.0);
+            let Some(lock) = first else {
+                break;
+            };
+            let taken = accept_session_lock(session, lock);
+            if taken {
+                let watch = runtime.inner.waiting_locks.borrow_mut().remove(0);
+                drop(watch);
+            }
+        }
         let locked = runtime.is_session_locked();
         if runtime.inner.told_locked.get() != locked {
             let deliver = (*session).deliver;

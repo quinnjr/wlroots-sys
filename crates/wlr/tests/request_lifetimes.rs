@@ -32,6 +32,9 @@ use wayland_protocols::ext::session_lock::v1::client::{
 use wayland_protocols::ext::transient_seat::v1::client::{
     ext_transient_seat_manager_v1, ext_transient_seat_v1,
 };
+use wayland_protocols::wp::security_context::v1::client::{
+    wp_security_context_manager_v1, wp_security_context_v1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
@@ -40,8 +43,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use wlr::{
-    ActivationToken, ActivationTokenHandle, Backend, Display, Runtime, ToplevelId,
-    TransientSeatAnswer, TransientSeatId, Until,
+    ActivationToken, ActivationTokenHandle, Backend, Display, Runtime, SessionLockRequest,
+    ToplevelId, TransientSeatAnswer, TransientSeatId, Until,
 };
 
 /// The client's side: what the protocol objects told it.
@@ -147,6 +150,8 @@ delegate_noop!(Client: ext_transient_seat_manager_v1::ExtTransientSeatManagerV1)
 delegate_noop!(Client: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(Client: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(Client: ignore zwp_text_input_v3::ZwpTextInputV3);
+delegate_noop!(Client: wp_security_context_manager_v1::WpSecurityContextManagerV1);
+delegate_noop!(Client: wp_security_context_v1::WpSecurityContextV1);
 delegate_noop!(Client: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(Client: wl_compositor::WlCompositor);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
@@ -213,6 +218,10 @@ struct App {
     until_gone: Option<Rc<Driven>>,
     /// What the handler was told of the session lock.
     locks: Vec<bool>,
+    /// Whether to let a client lock the session, and every one that was asked
+    /// about.
+    let_in: Option<fn(&SessionLockRequest) -> bool>,
+    lockers: Vec<SessionLockRequest>,
     /// What the handler was told of its being on the screens.
     presented: Vec<bool>,
     /// Paints the outputs, and looks at what is painted.
@@ -303,6 +312,11 @@ impl wlr::SeatHandler for App {
     fn request_activate(&mut self, _target: Option<ToplevelId>, _token: ActivationToken) {
         self.redeemed += 1;
         drop(self.token.take());
+    }
+
+    fn session_lock_requested(&mut self, request: &SessionLockRequest) -> bool {
+        self.lockers.push(request.clone());
+        self.let_in.is_none_or(|let_in| let_in(request))
     }
 
     fn session_lock_changed(&mut self, locked: bool) {
@@ -1594,15 +1608,15 @@ fn the_desktop_is_painted_again_after_an_unlock() {
     });
 }
 
-/// The session is locked from the request on, whether or not a run is there to
-/// hear it, and the handler of the next one is told.
+/// A lock that is asked for while there is no run, and so no handler to say who
+/// may, is taken by the next.
 #[test]
 fn a_lock_asked_for_between_runs_is_taken() {
     with_server(|mut server| {
         // Before the first run nothing is on, and nothing to be covered.
         let driven = server.spawn(lock_and_wait);
         server.until_next_step(&driven, Server::between_runs);
-        assert!(server.runtime.is_session_locked());
+        assert!(!server.runtime.is_session_locked());
         server.run();
         assert_eq!(server.app.locks, [true]);
         server.until_next_step(&driven, Server::run);
@@ -1611,29 +1625,193 @@ fn a_lock_asked_for_between_runs_is_taken() {
         for _ in 0..2 {
             server.app.locks.clear();
             let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
+            // With its surfaces.
             server.until_next_step(&driven, Server::between_runs);
-            assert!(server.runtime.is_session_locked());
+            server.until_next_step(&driven, Server::between_runs);
+            assert!(!server.runtime.is_session_locked());
 
-            // Only one is let in, there as in a run.
+            // Only the first is let in, there as in a run.
             let second = server.spawn(|conn, steps| lock_screen(conn, steps, false, false));
-            for _ in 0..4 {
+            server.until_next_step(&second, Server::between_runs);
+            assert_eq!(server.app.locks, []);
+            server.app.lockers.clear();
+            server.run();
+            assert_eq!(server.app.lockers.len(), 1);
+            for _ in 0..3 {
                 server.until_next_step(&second, Server::between_runs);
             }
             let second = second.client.join().expect("client");
             assert!(second.finished && !second.locked, "{second:?}");
             assert!(server.runtime.is_session_locked());
 
-            assert_eq!(server.app.locks, []);
-            server.run();
             assert_eq!(server.app.locks, [true]);
             server.until_locked();
-            for _ in 0..3 {
+            for _ in 0..2 {
                 server.until_next_step(&driven, Server::run);
             }
             assert!(driven.client.join().expect("client").locked);
             assert!(!server.runtime.is_session_locked());
             assert_eq!(server.app.locks, [true, false]);
         }
+    });
+}
+
+/// Lock the session if let, and see what comes of it, unlock if that is allowed,
+/// and go.
+fn try_to_lock(conn: Connection, steps: &Steps) -> Client {
+    let client = lock_and_wait(conn, steps);
+    assert!(client.locked != client.finished, "{client:?}");
+    client
+}
+
+impl Server<'_> {
+    /// Have a client try to lock the session, by `turn`, and see whether it may.
+    fn is_let_in(&mut self, turn: fn(&mut Self)) -> bool {
+        let driven = self.spawn(try_to_lock);
+        self.until_next_step(&driven, turn);
+        let deadline = Instant::now() + std::time::Duration::from_millis(300);
+        while !self.runtime.rt_debug_locked_sent() && Instant::now() < deadline {
+            self.run();
+        }
+        self.until_next_step(&driven, Server::run);
+        driven.client.join().expect("client").locked
+    }
+}
+
+/// The handler says who may lock the session, in a run or between two, and what
+/// it is told is true. For one that may not nothing changes.
+#[test]
+fn a_locker_that_the_handler_refuses_is_finished() {
+    use std::os::unix::fs::MetadataExt;
+    with_server(|mut server| {
+        server.run();
+        let own = std::fs::metadata("/proc/self").expect("proc");
+        for turn in [Server::run, Server::between_runs] {
+            server.app.let_in = Some(|_| false);
+            assert!(!server.is_let_in(turn));
+            assert!(!server.runtime.is_session_locked());
+            assert_eq!(server.app.locks, []);
+            let request = server.app.lockers.pop().expect("asked");
+            assert_eq!(server.app.lockers, [], "once");
+            assert_eq!(request.pid(), Some(std::process::id()));
+            assert_eq!((request.uid(), request.gid()), (own.uid(), own.gid()));
+            assert_eq!(request.security_context(), None);
+            assert!(!request.replaces_dead_locker());
+
+            server.app.let_in = Some(|_| true);
+            assert!(server.is_let_in(turn));
+            server.run();
+            assert_eq!(std::mem::take(&mut server.app.locks), [true, false]);
+            server.app.lockers.clear();
+        }
+    });
+}
+
+/// Once its locker is dead, no other client unlocks the session unless the
+/// handler lets it.
+#[test]
+fn a_dead_lockers_place_is_not_for_everyone() {
+    with_server(|mut server| {
+        server.run();
+        for turn in [Server::run, Server::between_runs] {
+            let driven = server.spawn(|conn, steps| lock_screen(conn, steps, false, true));
+            for _ in 0..3 {
+                server.until_next_step(&driven, Server::run);
+            }
+            server.until_locked();
+            server.until_next_step(&driven, turn);
+            assert!(driven.client.join().expect("client").locked);
+
+            server.app.let_in = Some(|request| !request.replaces_dead_locker());
+            assert!(!server.is_let_in(turn));
+            assert!(server.runtime.is_session_locked());
+            server.app.let_in = Some(SessionLockRequest::replaces_dead_locker);
+            assert!(server.is_let_in(turn));
+            assert!(!server.runtime.is_session_locked());
+            server.app.let_in = None;
+        }
+    });
+}
+
+/// Every lock that waits for a run is asked about, in order, but for those whose
+/// client is gone. One that is refused does not keep the next out.
+#[test]
+fn the_locks_that_wait_for_a_run_are_each_asked_about() {
+    with_server(|mut server| {
+        server.run();
+        let mut lockers = Vec::new();
+        for _ in 0..3 {
+            let locker = server.spawn(try_to_lock);
+            server.until_next_step(&locker, Server::between_runs);
+            lockers.push(locker);
+        }
+        let gone = server.spawn(|conn, steps| {
+            // A disconnect in place of the second step.
+            let (globals, mut queue) = registry_queue_init::<Client>(&conn).expect("registry");
+            let mut state = Client::default();
+            let manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 =
+                globals.bind(&queue.handle(), 1..=1, ()).expect("lock");
+            manager.lock(&queue.handle(), ());
+            steps.step(&mut queue, &mut state);
+            state
+        });
+        server.until_next_step(&gone, Server::between_runs);
+        server.until_next_step(&gone, Server::between_runs);
+        gone.client.join().expect("client");
+
+        thread_local!(static ASKED: Cell<usize> = const { Cell::new(0) });
+        server.app.let_in = Some(|_| ASKED.replace(ASKED.get() + 1) > 0);
+        server.run();
+        // The third is not asked about, as the second is let in.
+        assert_eq!(ASKED.get(), 2);
+        assert_eq!(server.app.locks, [true]);
+        server.until_locked();
+        let locked: Vec<bool> = lockers
+            .into_iter()
+            .map(|locker| {
+                server.until_next_step(&locker, Server::run);
+                locker.client.join().expect("client").locked
+            })
+            .collect();
+        assert_eq!(locked, [false, true, false]);
+        assert_eq!(server.app.locks, [true, false]);
+    });
+}
+
+/// The handler can tell a sandboxed client.
+#[test]
+fn a_lockers_security_context_is_told() {
+    with_server(|mut server| {
+        server
+            .runtime
+            .create_security_context_manager(server.display)
+            .expect("security context");
+        server.run();
+        let driven = server.spawn(|conn, steps| {
+            let (globals, mut queue) = registry_queue_init::<Client>(&conn).expect("registry");
+            let qh = queue.handle();
+            let manager: wp_security_context_manager_v1::WpSecurityContextManagerV1 =
+                globals.bind(&qh, 1..=1, ()).expect("security context");
+            let path = common::shm_path_for("lock-sandbox");
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).expect("listen");
+            let (_open, close) = UnixStream::pair().expect("socket pair");
+            let context = manager.create_listener(listener.as_fd(), close.as_fd(), &qh, ());
+            context.set_app_id("org.wlr.jailed".to_owned());
+            context.commit();
+            queue.roundtrip(&mut Client::default()).expect("roundtrip");
+            let inside = UnixStream::connect(&path).expect("connect");
+            let _ = std::fs::remove_file(&path);
+            try_to_lock(Connection::from_socket(inside).expect("wrap"), steps)
+        });
+        server.app.let_in = Some(|request| request.security_context().is_none());
+        server.until_next_step(&driven, Server::run);
+        server.until_next_step(&driven, Server::run);
+        assert!(driven.client.join().expect("client").finished);
+        let request = server.app.lockers.pop().expect("asked");
+        let context = request.security_context().expect("one");
+        assert_eq!(context.app_id(), Some("org.wlr.jailed"));
+        assert!(server.is_let_in(Server::run), "one that is outside");
     });
 }
 
@@ -1755,6 +1933,10 @@ fn a_locker_does_not_wait_while_every_output_is_off() {
                 if !before {
                     turn_on(output, false);
                 }
+                if between_runs {
+                    // Which takes the lock.
+                    server.run();
+                }
                 assert!(server.runtime.is_session_locked());
                 server.until_next_step(&driven, turn(between_runs));
                 assert!(driven.client.join().expect("client").locked);
@@ -1783,6 +1965,8 @@ struct Shared {
     pressed: Option<usize>,
     /// Have the locker do nothing.
     stuck: bool,
+    /// Destroy the lock surface on this output, and put another one there.
+    replace: Option<usize>,
 }
 
 /// A lock screen that shows on every output there is, in another colour each,
@@ -1802,7 +1986,7 @@ struct Locker {
 
 struct LockedScreen {
     global: u32,
-    _output: wl_output::WlOutput,
+    output: wl_output::WlOutput,
     surface: wl_surface::WlSurface,
     role: ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
 }
@@ -1821,10 +2005,21 @@ impl Locker {
         let role = lock.get_lock_surface(&surface, &output, &self.qh, number);
         self.screens.push(LockedScreen {
             global,
-            _output: output,
+            output,
             surface,
             role,
         });
+    }
+
+    /// It is there again only once the server knows that the first is gone.
+    fn replace(&mut self, number: usize) {
+        let screen = &mut self.screens[number];
+        screen.role.destroy();
+        screen.surface.destroy();
+        let compositor = self.compositor.as_ref().expect("bound");
+        let lock = self.lock.as_ref().expect("locked");
+        screen.surface = compositor.create_surface(&self.qh, ());
+        screen.role = lock.get_lock_surface(&screen.surface, &screen.output, &self.qh, number);
     }
 
     fn paint(&self, number: usize, width: i32, height: i32) {
@@ -2004,6 +2199,10 @@ fn run_locker(conn: Connection, steps: &Steps, shared: Arc<Mutex<Shared>>) -> Cl
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
         }
+        let replace = state.shared.lock().expect("sound").replace.take();
+        if let Some(number) = replace {
+            state.replace(number);
+        }
         let press = state.shared.lock().expect("sound").press.take();
         if let Some((x, y, width, height)) = press {
             mouse.motion_absolute(0, x, y, width, height);
@@ -2081,6 +2280,73 @@ fn the_topmost_lock_surface_has_the_keyboard() {
         act("pressed", Act::Until(keys_at(2)));
         act("unplug", Act::Unplug(2));
         act("the second is over the first still", Act::Until(keys_at(1)));
+        act("unlock", Act::Client(driven.clone()));
+        server.paint(script);
+        assert!(!server.runtime.is_session_locked());
+    });
+}
+
+/// The user can always type a password: whenever the lock surface that has the
+/// keyboard goes, another one gets it, or the next one that comes.
+#[test]
+fn the_keyboard_does_not_go_with_a_lock_surface() {
+    with_server(|mut server| {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let theirs = shared.clone();
+        let driven = Rc::new(server.spawn(|conn, steps| run_locker(conn, steps, theirs)));
+        let mut script = VecDeque::new();
+        let mut act = |name, act| script.push_back((name, Some(act)));
+        // For when no output is left to plug another in beside.
+        let backend = Rc::new(Cell::new(std::ptr::null_mut::<wlr_sys::wlr_backend>()));
+        let plug_in = || {
+            let backend = backend.clone();
+            Act::Do(Box::new(move |_: &Runtime, outputs: Outputs<'_>| {
+                if backend.get().is_null() {
+                    // SAFETY: no output is unplugged yet, so this one is live.
+                    backend.set(unsafe { (*outputs[0].0).backend });
+                }
+                // SAFETY: the backend is a headless one, and outlives the run.
+                unsafe { wlr_sys::wlr_headless_add_output(backend.get(), 1280, 720) };
+            }))
+        };
+        let replace = |number| {
+            let shared = shared.clone();
+            Act::Do(Box::new(move |_: &Runtime, _: Outputs<'_>| {
+                shared.lock().expect("sound").replace = Some(number);
+            }))
+        };
+        let nowhere = || -> Condition {
+            Box::new(|runtime, _| {
+                let keys = runtime.keyboard_focus_position();
+                expect(keys.is_none(), || format!("the keys go to {keys:?}"))
+            })
+        };
+        act("start", Act::Client(driven.clone()));
+        act("plug in", plug_in());
+        act("lock", Act::Client(driven.clone()));
+        act("the first", Act::Until(keys_at(0)));
+
+        // Destroyed by the client.
+        act("replace the first", replace(0));
+        act("the second has it", Act::Until(keys_at(1)));
+        act("replace the second", replace(1));
+        act("the first has it again", Act::Until(keys_at(0)));
+
+        // Unplugged.
+        act("unplug the first", Act::Unplug(0));
+        act("the second has it then", Act::Until(keys_at(1)));
+        act("plug the first in again", plug_in());
+        act("the second keeps it", Act::Until(keys_at(1)));
+        act("unplug the second", Act::Unplug(1));
+        act("the new one has it", Act::Until(keys_at(2)));
+
+        // The only one there is.
+        act("replace the only one", replace(2));
+        act("so has the one in its place", Act::Until(keys_at(2)));
+        act("unplug the last", Act::Unplug(2));
+        act("none has it", Act::Until(nowhere()));
+        act("plug one in", plug_in());
+        act("the last one has it", Act::Until(keys_at(3)));
         act("unlock", Act::Client(driven.clone()));
         server.paint(script);
         assert!(!server.runtime.is_session_locked());

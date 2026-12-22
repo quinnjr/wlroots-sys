@@ -1444,12 +1444,39 @@ pub trait SeatHandler {
         let _ = (x, y, axis, delta, delta_discrete, source, time_msec);
     }
 
+    /// A client asks to lock the session. Return whether to let it: a client
+    /// that is refused is told `finished`, and everything stays as it was.
+    ///
+    /// Whoever may lock the session **may also unlock it**, without a password:
+    /// what asks the user for one is the client. Without an answer of its own a
+    /// compositor lets everyone, so if the locker dies, any client can take its
+    /// place and unlock. The global cannot be hidden from a client, as this
+    /// crate has no way to filter globals, and need not be, given this.
+    ///
+    /// Start the locker yourself, and accept none but that process, by
+    /// [`pid`](crate::SessionLockRequest::pid): a child that has not been waited
+    /// for keeps its number, though a client that connected before it was started
+    /// can have had the same. Refuse a client with a
+    /// [`security_context`](crate::SessionLockRequest::security_context) in any
+    /// case. If the locker dies, start it again, and do not wait for whoever
+    /// comes: the session stays locked meanwhile.
+    ///
+    /// Asked before anything of the lock takes effect, and so before
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed). A lock that
+    /// is asked for while no run is there waits for the next, which asks as it
+    /// begins. Not asked while another locker lives, as the protocol lets nobody
+    /// in then. Defaulted to `true`.
+    fn session_lock_requested(&mut self, request: &crate::SessionLockRequest) -> bool {
+        let _ = request;
+        true
+    }
+
     /// The session's lock state changed. `locked = true` when a locker takes a
     /// lock (the compositor should suspend its own focus/layout work and stop
     /// painting normal chrome); `locked = false` **only** on a genuine
     /// `unlock` (never when a locker dies — the session stays locked then, so
-    /// this is not called on that path). A lock or an unlock between two runs
-    /// is told at the start of the next, unless the other followed it: what
+    /// this is not called on that path). An unlock between two runs, and a lock
+    /// that was asked for then, is told at the start of the next, unless the other followed it: what
     /// counts is whether the state is another than was last told. Defaulted to
     /// a no-op.
     ///

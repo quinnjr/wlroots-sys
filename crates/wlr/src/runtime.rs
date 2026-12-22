@@ -3038,8 +3038,18 @@ pub(crate) struct RuntimeInner {
     pub(crate) told_presented: std::cell::Cell<bool>,
 
     /// Whether a run takes the locks that clients ask for. The runtime itself
-    /// does when none is there.
+    /// has them wait when none is there.
     pub(crate) run_takes_locks: std::cell::Cell<bool>,
+
+    /// The locks that were asked for while no run was there, in that order. The
+    /// next one asks its handler about them. Each goes with its lock, by the
+    /// runtime's own listener on its `destroy`.
+    pub(crate) waiting_locks: RefCell<
+        Vec<(
+            NonNull<sys::wlr_session_lock_v1>,
+            crate::backend::Registration,
+        )>,
+    >,
 
     /// The runtime's own listeners on the lock manager's `new_lock` and
     /// `destroy`.
@@ -4322,6 +4332,7 @@ impl Runtime {
                 told_locked: std::cell::Cell::new(false),
                 told_presented: std::cell::Cell::new(false),
                 run_takes_locks: std::cell::Cell::new(false),
+                waiting_locks: RefCell::new(Vec::new()),
                 session_lock_manager_watch: RefCell::new(None),
                 last_input_client: RefCell::new(None),
                 focus_before_popup: std::cell::Cell::new(None),
@@ -10381,14 +10392,15 @@ impl Runtime {
     /// has it instead.
     ///
     /// A lock lasts for as long as its locker, not for a run: until it is gone
-    /// no other is let in, and an unlock counts whenever it comes. So does a
-    /// lock that a client asks for between two runs: the session is locked from
-    /// then on, though its surfaces are only shown, and the locker told that it
-    /// is locked if there is any output that is on, by the next
-    /// [`Backend::run_all`](crate::Backend::run_all). A run whose handler was
-    /// last told otherwise calls
-    /// [`session_lock_changed`](crate::SeatHandler::session_lock_changed) as it
-    /// begins.
+    /// no other is let in, and an unlock counts whenever it comes. A lock that
+    /// a client asks for between two runs waits for the next
+    /// [`Backend::run_all`](crate::Backend::run_all), which takes it as it
+    /// begins. A run whose handler was last told otherwise calls
+    /// [`session_lock_changed`](crate::SeatHandler::session_lock_changed) then.
+    ///
+    /// **Any client may lock the session, and so unlock it once the first locker
+    /// is dead**, unless the handler says who may: see
+    /// [`session_lock_requested`](crate::SeatHandler::session_lock_requested).
     pub fn create_session_lock_manager(&self, display: &Display) -> Result<()> {
         if self.inner.session_lock_manager.borrow().is_some() {
             return Err(Error::Operation(

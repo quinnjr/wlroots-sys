@@ -183,6 +183,64 @@ pub(crate) unsafe fn snapshot(
     SecurityContext { state, committer }
 }
 
+/// The client that `resource` is of, or `None` for null.
+///
+/// # Safety
+///
+/// `resource` must be null or a live `wl_resource`.
+pub(crate) unsafe fn client_of(resource: *mut sys::wl_resource) -> Option<NonNull<sys::wl_client>> {
+    use sys::wayland_sys::ffi_dispatch;
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+
+    if resource.is_null() {
+        return None;
+    }
+    // SAFETY: the resource is live, and this only reads it.
+    NonNull::new(unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_resource_get_client,
+            resource
+        )
+    })
+}
+
+/// The process, user and group that connected `client`, as the kernel noted them
+/// then. The process is 0 if it has no number here, being of another pid
+/// namespace.
+///
+/// # Safety
+///
+/// `client` must be live.
+pub(crate) unsafe fn credentials(client: NonNull<sys::wl_client>) -> (Option<u32>, u32, u32) {
+    use sys::wayland_sys::ffi_dispatch;
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+
+    // `wayland-sys`' own types, not bindgen's look-alikes: the function is
+    // libwayland's, so the types have to match the ones that the `ffi_dispatch!`
+    // function pointer was declared with. bindgen's `sys::pid_t` also only
+    // exists when some *gated* wlroots header happens to pull in
+    // `<sys/types.h>`, and so not with `--no-default-features`.
+    let mut pid: sys::wayland_sys::pid_t = 0;
+    let mut uid: sys::wayland_sys::uid_t = 0;
+    let mut gid: sys::wayland_sys::gid_t = 0;
+    // SAFETY: the client is live, and the out-parameters are stack locals of the
+    // right types.
+    unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_client_get_credentials,
+            client.as_ptr(),
+            &raw mut pid,
+            &raw mut uid,
+            &raw mut gid
+        );
+    }
+    (u32::try_from(pid).ok(), uid, gid)
+}
+
 impl Runtime {
     /// Create the `wp_security_context_v1` global, letting a sandbox engine
     /// attach security metadata to the connections it spawns. Errors if called

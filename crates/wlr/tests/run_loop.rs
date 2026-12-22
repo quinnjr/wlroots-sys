@@ -234,7 +234,7 @@ fn a_lock_or_an_unlock_between_runs_is_told_at_once() {
         requests.push(wire(3, 1, &[4]));
         client.send(&requests);
         server.between_runs();
-        assert!(server.app.runtime.session_lock_is_presented());
+        assert!(!server.app.runtime.is_session_locked());
         server.run_until(|app| app.told == [("locked", true), ("presented", true)]);
 
         client.send(&[wire(4, 2, &[])]);

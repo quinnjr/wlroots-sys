@@ -979,6 +979,31 @@ impl<S> Dispatcher<S> {
         unsafe { self.drain(ctx, deliver) };
     }
 
+    /// Have the handler answer a question that cannot wait, and then deliver what
+    /// that caused. `None`, without asking, if a handler is running.
+    ///
+    /// # Safety
+    ///
+    /// As for [`emit`](Dispatcher::emit).
+    pub(crate) unsafe fn ask<C, R>(
+        &self,
+        ctx: &C,
+        question: impl FnOnce(&mut S) -> R,
+        deliver: fn(&C, &mut S, Event),
+    ) -> Option<R> {
+        if self.in_dispatch.get() {
+            return None;
+        }
+        let _handler = HandlerGuard::enter(&self.in_dispatch);
+        self.count_delivery();
+        // SAFETY: as in `emit`: no other `&mut S` is live, by the flag above, and
+        // the pointer is valid, by the caller.
+        let answer = question(unsafe { &mut *self.state });
+        // SAFETY: as above, still in the guarded region.
+        unsafe { self.drain(ctx, deliver) };
+        Some(answer)
+    }
+
     /// Deliver what was queued in an [`in_handler_frame`] that is over, which
     /// no [`emit`] may come after.
     ///
@@ -1118,6 +1143,40 @@ mod tests {
             ],
             "the inner event must arrive after the outer handler returns, not during it"
         );
+    }
+
+    /// What the answer to a question causes comes after it, and no question comes
+    /// while a handler runs.
+    #[test]
+    fn a_question_is_asked_like_an_event() {
+        let caused = Event::OutputDestroyed(OutputId(2));
+        let mut state = Recorder {
+            seen: Vec::new(),
+            reenter_with: Cell::new(None),
+            dispatcher: std::ptr::null(),
+        };
+        // One provenance throughout, as in the tests above.
+        let p = &raw mut state;
+        let d = Dispatcher::new(p);
+        let before = d.delivered();
+
+        // SAFETY: as in the tests above.
+        let answer = unsafe {
+            d.ask(
+                &(),
+                |state| {
+                    // Another `emit` only defers, and so makes no second borrow.
+                    d.emit(&(), caused.clone(), deliver);
+                    assert_eq!(state.seen, []);
+                    assert_eq!(d.ask(&(), |_| (), deliver), None);
+                    7
+                },
+                deliver,
+            )
+        };
+        assert_eq!(answer, Some(7));
+        assert_ne!(d.delivered(), before);
+        assert_eq!(state.seen, [caused]);
     }
 
     /// A scroll deferred behind another handler must arrive with every one

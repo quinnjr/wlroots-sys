@@ -25,8 +25,84 @@ use std::ptr::NonNull;
 
 use crate::id::find_id;
 use crate::output::Output;
+use crate::security_context::{SecurityContext, client_of, credentials};
 use crate::surface::{Surface, SurfaceId};
 use crate::{OutputId, Runtime, sys};
+
+/// A client's request to lock the session, as
+/// [`SeatHandler::session_lock_requested`](crate::SeatHandler::session_lock_requested)
+/// is asked about it.
+///
+/// The credentials are those of the process that connected the client, from the
+/// time that it did. It may have exited since or handed the connection on, and
+/// the number of a process that is gone is given to another one in the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionLockRequest {
+    pid: Option<u32>,
+    uid: u32,
+    gid: u32,
+    security_context: Option<SecurityContext>,
+    replaces_dead_locker: bool,
+}
+
+impl SessionLockRequest {
+    /// # Safety
+    ///
+    /// `lock` must be live. `None` if it is of no client.
+    pub(crate) unsafe fn of(
+        runtime: &Runtime,
+        lock: NonNull<sys::wlr_session_lock_v1>,
+    ) -> Option<Self> {
+        // SAFETY: a live lock has a live resource, and that a live client.
+        unsafe {
+            let client = client_of((*lock.as_ptr()).resource)?;
+            let (pid, uid, gid) = credentials(client);
+            Some(Self {
+                pid: pid.filter(|pid| *pid != 0),
+                uid,
+                gid,
+                security_context: runtime.lookup_security_context(client.as_ptr()),
+                replaces_dead_locker: runtime.is_session_locked(),
+            })
+        }
+    }
+
+    /// The process that connected the client, unless it has no number in the
+    /// compositor's pid namespace.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The user that the process ran as.
+    #[must_use]
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// The group that the process ran as.
+    #[must_use]
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
+
+    /// The security context that a sandbox attached to the client's connection.
+    /// Never one without
+    /// [`create_security_context_manager`](Runtime::create_security_context_manager),
+    /// so `None` does not show that the client is outside of any sandbox.
+    #[must_use]
+    pub fn security_context(&self) -> Option<&SecurityContext> {
+        self.security_context.as_ref()
+    }
+
+    /// Whether the session is locked already, by a locker that is gone. To
+    /// accept this one lets it unlock what the user locked with the other.
+    #[must_use]
+    pub fn replaces_dead_locker(&self) -> bool {
+        self.replaces_dead_locker
+    }
+}
 
 /// The size wlroots last configured a lock surface to, plus the serial of that
 /// configure.

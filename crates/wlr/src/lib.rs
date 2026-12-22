@@ -197,7 +197,7 @@ pub use seat::{
     Modifiers, PointerAxis, SwitchType,
 };
 pub use security_context::{SecurityContext, SecurityContextState};
-pub use session_lock::{LockSurface, LockSurfaceState};
+pub use session_lock::{LockSurface, LockSurfaceState, SessionLockRequest};
 pub use subsurface::SubsurfaceParentState;
 pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
 pub use tearing::{TearingControl, TearingHint};
