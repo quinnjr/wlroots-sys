@@ -1290,6 +1290,10 @@ impl<'a, 'b> OutputState<'a, 'b> {
 
     /// Commit the staged fields atomically.
     ///
+    /// Not tested: an output that has no mode and so no size yet, which is how
+    /// a DRM one with real hardware can start and a headless one never does.
+    /// Stage a mode in the commit that enables it.
+    ///
     /// # Errors
     ///
     /// [`Error::Operation`] if wlroots rejected the commit, or, without

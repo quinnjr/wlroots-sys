@@ -1095,21 +1095,21 @@ impl Registration {
     /// as `on_new_text_input` reaches `wl_resource_get_client`.
     ///
     /// `alive` is null — the **stronger** claim (see [`Registration::drop`]):
-    /// this is dropped from inside the resource's own destroy emission or
-    /// while the run still stands, and sound for the same reason as the
-    /// tablet-tool listener: libwayland emits the destroy listeners before
-    /// it frees the resource, so reaching `Drop` at all proves a live
-    /// owner.
+    /// libwayland emits the destroy listeners before it frees the resource,
+    /// and this one drops itself from there, so reaching `Drop` at all proves
+    /// a live owner.
+    ///
+    /// It belongs to the request's entry in the runtime, not to a run: the
+    /// entry may be answered after the run that recorded it, and the event
+    /// loop can free the request in between.
     ///
     /// # Safety
     ///
-    /// `resource` must be a live `wl_resource`; `session` must be a
-    /// `*const Session<S>` for the `S` `notify` casts it back to, valid for
-    /// as long as the registration lives.
-    unsafe fn link_transient_seat(
+    /// `resource` must be a live `wl_resource`, and `runtime` must outlive the
+    /// registration.
+    pub(crate) unsafe fn link_transient_seat(
         resource: NonNull<sys::wl_resource>,
-        notify: sys::wl_notify_func_t,
-        session: *const (),
+        runtime: *const crate::runtime::RuntimeInner,
         transient_seat: NonNull<sys::wlr_transient_seat_v1>,
     ) -> Self {
         use sys::wayland_sys::ffi_dispatch;
@@ -1122,9 +1122,9 @@ impl Registration {
                     prev: std::ptr::null_mut(),
                     next: std::ptr::null_mut(),
                 },
-                notify,
+                notify: on_transient_seat_resource_destroy,
             },
-            session,
+            session: runtime.cast::<()>(),
             alive: std::ptr::null(),
             flag: std::ptr::null(),
             kind: BoundKind::TransientSeat(transient_seat),
@@ -1327,19 +1327,6 @@ struct Session<'r, S> {
     /// `on_input_destroy` — before wlroots frees the tool, mirroring
     /// `shortcuts_inhibitors` above.
     tablet_tools: RefCell<HashMap<usize, Registration>>,
-
-    /// This run's resource-destroy listener on every pending transient-seat
-    /// request, keyed by the listener's own address (as `usize`) — NOT the
-    /// request object's, because libwayland emits the resource's destroy
-    /// with the resource as `data` (never the request), so the handler
-    /// recovers the request from the bound slot and its own key from the
-    /// firing `wl_listener` `l` instead. Removed, and so unlinked, from
-    /// `on_transient_seat_resource_destroy` before libwayland frees the
-    /// resource, mirroring `shortcuts_inhibitors` above. An answered
-    /// request keeps its entry here until the run ends — the answer paths
-    /// cannot reach this run-scoped map, so a late destroy emission evicts
-    /// an already-missing runtime entry as a harmless no-op instead.
-    transient_seats: RefCell<HashMap<usize, Registration>>,
 
     /// This run's `new_surface`/`unlock`/`destroy` listeners on every live
     /// `wlr_session_lock_v1`, keyed by the `destroy` listener's own address
@@ -1770,6 +1757,17 @@ struct OutputTableGuard<'r>(&'r Runtime);
 impl Drop for OutputTableGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_outputs();
+    }
+}
+
+/// Has `Runtime` forget the client objects that only this run's listeners
+/// watch, when the `run_inner` call holding this guard returns, on every exit
+/// path. See `Runtime::forget_run_objects`.
+struct RunObjectsGuard<'r>(&'r Runtime);
+
+impl Drop for RunObjectsGuard<'_> {
+    fn drop(&mut self) {
+        self.0.forget_run_objects();
     }
 }
 
@@ -2209,7 +2207,6 @@ impl<'d> Backend<'d> {
             idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
-            transient_seats: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
             lock_surfaces: RefCell::new(HashMap::new()),
             pointer_constraints: RefCell::new(HashMap::new()),
@@ -2256,6 +2253,10 @@ impl<'d> Backend<'d> {
 
         // Same reasoning, for `outputs`; see that guard's own doc.
         let _output_table_guard = OutputTableGuard(runtime);
+
+        // Same reasoning, for the lock, the active constraint and the input
+        // method's objects. After `session`, which their listeners name.
+        let _run_objects_guard = RunObjectsGuard(runtime);
 
         // Installs this call's `Session` as the runtime's scene-buffer
         // observer, and clears it again on every exit path. Declared *after*
@@ -7543,9 +7544,11 @@ unsafe extern "C" fn on_request_activate<S: Handlers>(
         };
 
         let deliver = (*session).deliver;
-        (*session)
-            .dispatcher
-            .emit(&*session, Event::RequestActivate(target, token), deliver);
+        crate::xdg_activation::while_redeeming(token_ptr, || {
+            (*session)
+                .dispatcher
+                .emit(&*session, Event::RequestActivate(target, token), deliver);
+        });
     }
 }
 
@@ -10766,7 +10769,8 @@ unsafe extern "C" fn on_new_virtual_pointer<S: Handlers>(
 /// resource-destroy listener (linked below into the request's own client
 /// resource) evicts the runtime entry when the client goes away — an
 /// ignored request, or a disconnect before the answer, must not leave a
-/// dead entry naming freed memory — and the manager-destroy listener (linked
+/// dead entry naming freed memory, in this run or after it — and the
+/// manager-destroy listener (linked
 /// once per run in `register_toplevel_and_input`) clears whatever is still
 /// pending when the manager itself dies. A transient seat exposes no public
 /// destroy signal of its own, so without these two there would be nothing
@@ -10805,21 +10809,10 @@ unsafe extern "C" fn on_new_transient_seat<S: Handlers>(
         let Some(resource) = NonNull::new(resource) else {
             return;
         };
-        let id = runtime.record_transient_seat(raw);
-        // Linked into the client's own resource destroy list, with no
-        // `alive` backstop: as for the tablet-tool listener this
-        // mirrors, the resource cannot be freed by anything other than
-        // the destroy this very listener watches or the run teardown
-        // whose drop unlinks it first — so there is no "owner died
-        // first" case to guard against.
-        let destroy = Registration::link_transient_seat(
-            resource,
-            on_transient_seat_resource_destroy::<S>,
-            (*bound).session,
-            raw,
-        );
-        let key = destroy.listener_addr();
-        (*session).transient_seats.borrow_mut().insert(key, destroy);
+        // SAFETY: the resource is the live request's, and the runtime's own
+        // table, which goes with it, holds the registration.
+        let watch = Registration::link_transient_seat(resource, Rc::as_ptr(&runtime.inner), raw);
+        let id = runtime.record_transient_seat(raw, Some(watch));
         // Copy out, drop every borrow, then emit: a handler that answers the
         // request on the event (consuming the entry just recorded) must not
         // deadlock on a still-held borrow — and no borrow crosses the emit.
@@ -10832,44 +10825,27 @@ unsafe extern "C" fn on_new_transient_seat<S: Handlers>(
     }
 }
 
-/// A pending transient-seat request's client resource is going away — the
-/// client disconnected, destroyed it, or was denied and torn down. Evict
-/// the request so no entry names freed memory afterwards.
+/// A pending transient-seat request's client resource is going away: the
+/// client disconnected, or destroyed it. Evict the request, which drops this
+/// very listener with it. An answered one is not watched any more.
 ///
-/// The runtime evict is unconditional and may miss: an answered request is
-/// already gone by the time its resource dies, and the answer paths cannot
-/// reach this run-scoped map — so the miss is the same harmless no-op
-/// `Runtime::forget_transient_seat` documents, not a state error.
-unsafe extern "C" fn on_transient_seat_resource_destroy<S: Handlers>(
+/// Not generic over the handlers, as it belongs to the runtime and not to a
+/// run: see [`Registration::link_transient_seat`].
+unsafe extern "C" fn on_transient_seat_resource_destroy(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: linked by `on_new_transient_seat` into one client resource's
-    // destroy listeners via `wl_resource_add_destroy_listener`; the resource
-    // is still live for this emission. `data` is intentionally unread
-    // (FIX-3): the request comes from the bound slot, and this entry's own
-    // key from the firing listener.
+    // SAFETY: linked by `link_transient_seat`, whose `session` is the runtime
+    // that holds this registration, and so is live. The request comes from the
+    // bound slot, as the data is the resource. Unlinking the firing listener is
+    // sound: libwayland's walk has moved past it.
     unsafe {
         let bound = bound_of(l);
-        let session = (*bound).session.cast::<Session<'_, S>>();
-        let runtime = (*session).runtime;
-        debug_assert!(
-            matches!((*bound).kind, BoundKind::TransientSeat(_)),
-            "transient-seat resource destroy fired without a bound seat"
-        );
         let BoundKind::TransientSeat(ts) = (*bound).kind else {
             return;
         };
+        let runtime = &*(*bound).session.cast::<crate::runtime::RuntimeInner>();
         runtime.forget_transient_seat(ts.as_ptr() as usize);
-        // Removed, not merely looked up: dropping the entry unlinks this
-        // very listener. Sound — only the firing listener itself is
-        // unlinked, and advancing from a removed current node still reaches
-        // the next element, so the emission continues correctly; this is
-        // the same self-unlink every destroy listener in this file relies
-        // on.
-        let key = l as usize;
-        let removed = (*session).transient_seats.borrow_mut().remove(&key);
-        drop(removed);
     }
 }
 
@@ -13331,7 +13307,6 @@ fn session_with_dispatcher<'r, S>(
         idle_inhibitors: RefCell::new(HashMap::new()),
         shortcuts_inhibitors: RefCell::new(HashMap::new()),
         tablet_tools: RefCell::new(HashMap::new()),
-        transient_seats: RefCell::new(HashMap::new()),
         session_locks: RefCell::new(HashMap::new()),
         lock_surfaces: RefCell::new(HashMap::new()),
         scene_buffers: RefCell::new(HashMap::new()),
@@ -16147,7 +16122,6 @@ mod tests {
                 idle_inhibitors: RefCell::new(HashMap::new()),
                 shortcuts_inhibitors: RefCell::new(HashMap::new()),
                 tablet_tools: RefCell::new(HashMap::new()),
-                transient_seats: RefCell::new(HashMap::new()),
                 session_locks: RefCell::new(HashMap::new()),
                 lock_surfaces: RefCell::new(HashMap::new()),
                 scene_buffers: RefCell::new(HashMap::new()),
@@ -16331,7 +16305,6 @@ mod tests {
             idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
-            transient_seats: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
             lock_surfaces: RefCell::new(HashMap::new()),
             drags: RefCell::new(HashMap::new()),
@@ -16392,7 +16365,6 @@ mod tests {
             idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
-            transient_seats: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
             lock_surfaces: RefCell::new(HashMap::new()),
             drags: RefCell::new(HashMap::new()),
@@ -16469,7 +16441,6 @@ mod tests {
                 idle_inhibitors: RefCell::new(HashMap::new()),
                 shortcuts_inhibitors: RefCell::new(HashMap::new()),
                 tablet_tools: RefCell::new(HashMap::new()),
-                transient_seats: RefCell::new(HashMap::new()),
                 session_locks: RefCell::new(HashMap::new()),
                 lock_surfaces: RefCell::new(HashMap::new()),
                 scene_buffers: RefCell::new(HashMap::new()),

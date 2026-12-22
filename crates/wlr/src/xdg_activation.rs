@@ -148,12 +148,40 @@ impl ActivationTokenHandle {
     }
 }
 
+thread_local! {
+    /// The token whose redemption is being announced on this thread, or null.
+    static REDEEMING: Cell<*mut sys::wlr_xdg_activation_token_v1> =
+        const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Run `announce` for the redemption of `token`, which wlroots destroys when
+/// its `request_activate` signal returns, whoever else may have done so: a
+/// handle dropped meanwhile must leave it to that.
+pub(crate) fn while_redeeming<T>(
+    token: *mut sys::wlr_xdg_activation_token_v1,
+    announce: impl FnOnce() -> T,
+) -> T {
+    struct Restore(*mut sys::wlr_xdg_activation_token_v1);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REDEEMING.set(self.0);
+        }
+    }
+    let _restore = Restore(REDEEMING.replace(token));
+    announce()
+}
+
 impl Drop for ActivationTokenHandle {
     fn drop(&mut self) {
         if !self.is_alive() {
             // wlroots already freed the token (timeout or redemption). The
             // `_destroy` registration below notices the same flag and skips its
             // unlink, so nothing touches freed memory.
+            return;
+        }
+        if REDEEMING.get() == self.raw.as_ptr() {
+            // Dropped by the handler that is told of the redemption. wlroots
+            // destroys the token next; `_destroy` unlinks from it, still live.
             return;
         }
         // SAFETY: `alive` is true, so this is the sole owner of a live token

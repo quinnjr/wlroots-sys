@@ -836,6 +836,14 @@ pub enum TransientSeatAnswer {
     Unknown,
 }
 
+/// One keyboard the backend announced.
+pub(crate) struct KeyboardEntry {
+    pub(crate) raw: NonNull<sys::wlr_keyboard>,
+    /// Whether the run that would hear of its destruction is still there, and
+    /// `raw` is so known to be live.
+    pub(crate) watched: bool,
+}
+
 /// One tracked `wlr_virtual_keyboard_v1`: the embedded `wlr_keyboard` its
 /// device-destroy sweep matches on.
 ///
@@ -867,13 +875,17 @@ pub(crate) struct VirtualPointerEntry {
 /// wlroots pointer, never owned — the entry is evicted by whichever comes
 /// first: the compositor's answer ([`Runtime::ready_transient_seat`] or
 /// [`Runtime::destroy_transient_seat`]), the client's resource dying
-/// (`backend.rs`'s resource-destroy listener, linked at record time, which
-/// evicts by address and so takes whatever generation stands), or
+/// (`backend.rs`'s resource-destroy listener, held here so that it is there
+/// for as long as the entry, which evicts by address and so takes whatever
+/// generation stands), or
 /// the manager itself going away (`backend.rs`'s manager-destroy listener
-/// clears the whole table). No entry outlives its object, and none survives
-/// longer than the run that recorded it needs.
+/// clears the whole table). No entry outlives its object, but one may outlive
+/// the run that recorded it, and be answered then.
 pub(crate) struct TransientSeatEntry {
     pub(crate) raw: NonNull<sys::wlr_transient_seat_v1>,
+    /// Evicts the entry when the request goes. `None` only for a unit test's
+    /// request, which has no client.
+    _watch: Option<crate::backend::Registration>,
 }
 
 opaque_id! {
@@ -3215,14 +3227,16 @@ pub(crate) struct RuntimeInner {
     /// Every live keyboard the backend has announced, so capabilities can be
     /// recomputed as devices arrive and leave.
     ///
-    /// Never dereferenced — only its length is read, by
-    /// [`Runtime::has_keyboard`], to decide whether the seat should
-    /// advertise the keyboard capability. Pruned by `backend.rs`'s
+    /// Its length, read by [`Runtime::has_keyboard`], decides whether the seat
+    /// should advertise the keyboard capability, and without a seat the first
+    /// that is still watched answers [`Runtime::keyboard_state`]. Pruned by
+    /// `backend.rs`'s
     /// `on_input_destroy` — the same per-device destroy watch that unlinks
     /// the keyboard's `key`/`modifiers` listeners before wlroots' own
     /// `wlr_keyboard_finish` asserts they are gone — so this never carries a
-    /// stale entry for longer than the device itself lives.
-    pub(crate) keyboards: RefCell<Vec<NonNull<sys::wlr_keyboard>>>,
+    /// stale entry in the run that announced it; after that run, nothing says
+    /// when the device goes, and the entry is only counted.
+    pub(crate) keyboards: RefCell<Vec<KeyboardEntry>>,
 
     /// Every live pointer the backend has announced. Same shape and same
     /// pruning as `keyboards`, for [`Runtime::has_pointer`].
@@ -3888,6 +3902,16 @@ impl Drop for NodeBorrowGuard<'_> {
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) inner: Rc<RuntimeInner>,
+}
+
+impl RuntimeInner {
+    /// Forget one pending transient-seat request by its address, whatever the
+    /// generation, or nothing if there is none: its client's object is going.
+    pub(crate) fn forget_transient_seat(&self, key: usize) {
+        self.transient_seats
+            .borrow_mut()
+            .retain(|(a, _), _| *a != key);
+    }
 }
 
 /// Refuse a protocol version newer than the `max` wlroots implements, which
@@ -8924,8 +8948,9 @@ impl Runtime {
                 return Some(kb);
             }
         }
-        // Copy the first entry out, drop the borrow before return — no borrow crosses FFI.
-        self.inner.keyboards.borrow().first().copied()
+        // Copy the entry out, drop the borrow before return — no borrow crosses FFI.
+        let keyboards = self.inner.keyboards.borrow();
+        keyboards.iter().find(|kb| kb.watched).map(|kb| kb.raw)
     }
 
     /// Create a `wlr_keyboard_group` and track it under a fresh
@@ -10104,7 +10129,9 @@ impl Runtime {
     /// [`Backend::run_all`](crate::Backend::run_all) being driven for the same
     /// `display`, which is what links the `new_lock` listener; a consumer that
     /// creates the manager and never runs takes no locks, exactly as for the
-    /// other manager globals.
+    /// other manager globals. A lock is only followed in the run that it was
+    /// taken in: after that the session stays locked, as if the locker had
+    /// died, until the next one unlocks it.
     pub fn create_session_lock_manager(&self, display: &Display) -> Result<()> {
         if self.inner.session_lock_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -11657,13 +11684,20 @@ impl Runtime {
     pub(crate) fn record_transient_seat(
         &self,
         ts: NonNull<sys::wlr_transient_seat_v1>,
+        watch: Option<crate::backend::Registration>,
     ) -> TransientSeatId {
         let addr = ts.as_ptr() as usize;
         let generation = self.inner.transient_seat_gen.get().wrapping_add(1);
         self.inner.transient_seat_gen.set(generation);
         let mut seats = self.inner.transient_seats.borrow_mut();
         seats.retain(|(a, _), _| *a != addr);
-        seats.insert((addr, generation), TransientSeatEntry { raw: ts });
+        seats.insert(
+            (addr, generation),
+            TransientSeatEntry {
+                raw: ts,
+                _watch: watch,
+            },
+        );
         TransientSeatId(addr, generation)
     }
 
@@ -11703,10 +11737,13 @@ impl Runtime {
     /// called `create_seat`, e.g.); nothing was consumed, so keep the id
     /// and retry after creating the seat.
     ///
-    /// Answering consumes the entry: the request lifecycle ends here, and a
-    /// transient seat exposes no public per-object destroy signal to evict
-    /// anything by afterwards — so nothing outlives the answer and nothing
-    /// survives it, and the id misses from then on.
+    /// Answering consumes the entry, and the id misses from then on, as it does
+    /// once the client has destroyed the request, in a run or between two.
+    ///
+    /// The seat stays this runtime's. The protocol means a transient seat to go
+    /// when the client destroys the object, and wlroots would destroy the seat
+    /// it was answered with; this one has other clients, so it is kept, and
+    /// [`destroy_seat`](Runtime::destroy_seat) may equally come first.
     pub fn ready_transient_seat(&self, id: TransientSeatId) -> TransientSeatAnswer {
         let raw = {
             let seats = self.inner.transient_seats.borrow();
@@ -11722,13 +11759,23 @@ impl Runtime {
             .transient_seats
             .borrow_mut()
             .remove(&(id.0, id.1));
-        // SAFETY: `raw` was live per the table invariant a moment ago, and
-        // the entry stood until just now — nothing between the lookup and
-        // this call could have freed the request (client destroy runs on
-        // this same thread, through the run, which has no listener that
-        // evicts these entries). `seat` is live per `seat_ptr`. No borrow
-        // is held across the FFI call: both map borrows ended above.
-        unsafe { sys::wlr_transient_seat_v1_ready(raw.as_ptr(), seat.as_ptr()) };
+        // SAFETY: `raw` is live, as its entry was there until just now and goes
+        // before the request does, and `seat` is live per `seat_ptr`. No borrow
+        // is held across the call.
+        //
+        // wlroots takes the seat over: it destroys it with the client's object,
+        // and if the seat goes first it frees the request and leaves the object
+        // to dereference null when it goes in turn. Both hang on the two things
+        // the call has just set, so they are put back: without a seat wlroots
+        // frees the request with its object, and nothing else.
+        unsafe {
+            let raw = raw.as_ptr();
+            sys::wlr_transient_seat_v1_ready(raw, seat.as_ptr());
+            (*raw).seat = std::ptr::null_mut();
+            let seat_destroy = &raw mut (*raw).WLR_PRIVATE.seat_destroy;
+            crate::backend::remove_listener(seat_destroy);
+            sys::wayland_sys::server::wl_list_init(&raw mut (*seat_destroy).link);
+        }
         TransientSeatAnswer::Answered
     }
 
@@ -11736,9 +11783,7 @@ impl Runtime {
     /// `false` — changing nothing — for an unknown or already-answered id,
     /// the same miss contract [`Runtime::ready_transient_seat`] reports as
     /// [`TransientSeatAnswer::Unknown`].
-    /// Refusing consumes the entry for the same reason answering does: a
-    /// transient seat exposes no public destroy signal, so the answer is
-    /// the end of everything this crate tracks.
+    /// Refusing consumes the entry, as answering does.
     pub fn destroy_transient_seat(&self, id: TransientSeatId) -> bool {
         let entry = {
             let mut seats = self.inner.transient_seats.borrow_mut();
@@ -11759,24 +11804,6 @@ impl Runtime {
     #[doc(hidden)]
     pub fn rt_debug_transient_seat_count(&self) -> usize {
         self.inner.transient_seats.borrow().len()
-    }
-
-    /// Forget one pending transient-seat request by its table address, or
-    /// nothing when no entry stands under it.
-    ///
-    /// Called from `backend.rs`'s resource-destroy listener when the
-    /// client's resource dies — an ignored request, or a client that
-    /// disconnected before the compositor answered, must not leave a dead
-    /// entry naming freed memory. The listener names the request by address
-    /// (it never saw the generation), so this evicts whatever generation
-    /// stands under that address. The miss is a harmless no-op on purpose:
-    /// an answered request is already gone by the time its resource dies,
-    /// so the listener always evicts unconditionally.
-    pub(crate) fn forget_transient_seat(&self, key: usize) {
-        self.inner
-            .transient_seats
-            .borrow_mut()
-            .retain(|(a, _), _| *a != key);
     }
 
     /// Forget every pending transient-seat request. Called from
@@ -12039,6 +12066,37 @@ impl Runtime {
     /// matters.
     pub(crate) fn surface_ptr(&self, id: SurfaceId) -> Option<NonNull<sys::wlr_surface>> {
         self.inner.surfaces.borrow().get(&id).map(|e| e.raw)
+    }
+
+    /// Forget the client objects that this runtime names by address and that
+    /// only the listeners of a run watch: the session lock and its surfaces,
+    /// the active pointer constraint, the icon of a drag, the text inputs and
+    /// the input method. A keyboard still counts, but is not read any more.
+    ///
+    /// Called by `backend.rs`'s `run_inner` when it returns, on every exit
+    /// path, while its `Session` is still there. The event loop can free any of
+    /// them before the next run, or in it, as none is announced a second time.
+    /// The input method's entries also hold listeners that name the `Session`.
+    ///
+    /// The session stays locked, as when a locker dies: only the next one can
+    /// unlock it.
+    pub(crate) fn forget_run_objects(&self) {
+        self.take_lock_destroy_was_unlocked();
+        if let Some(constraint) = self.inner.active_constraint.take() {
+            // SAFETY: live, as its destroy listener, which is still linked,
+            // takes it from the cell first. This may destroy a one-shot one.
+            unsafe { sys::wlr_pointer_constraint_v1_send_deactivated(constraint.as_ptr()) };
+        }
+        let popups = std::mem::take(&mut *self.inner.input_method_popups.borrow_mut());
+        for node in popups.into_values().filter_map(|popup| popup.node) {
+            self.destroy_node(node);
+        }
+        drop(self.inner.input_method.borrow_mut().take());
+        self.inner.text_inputs.borrow_mut().clear();
+        *self.inner.drag_icon_tree.borrow_mut() = None;
+        for keyboard in self.inner.keyboards.borrow_mut().iter_mut() {
+            keyboard.watched = false;
+        }
     }
 
     /// Drop every surface this runtime knows of, without touching wlroots.
@@ -14898,7 +14956,10 @@ impl Runtime {
     /// Record a keyboard the backend announced, for
     /// [`has_keyboard`](Runtime::has_keyboard) to count.
     pub(crate) fn record_keyboard(&self, kb: NonNull<sys::wlr_keyboard>) {
-        self.inner.keyboards.borrow_mut().push(kb);
+        self.inner.keyboards.borrow_mut().push(KeyboardEntry {
+            raw: kb,
+            watched: true,
+        });
     }
 
     /// Forget a keyboard, called from `backend.rs`'s `on_input_destroy` once
@@ -14909,7 +14970,7 @@ impl Runtime {
         self.inner
             .keyboards
             .borrow_mut()
-            .retain(|&recorded| recorded != kb);
+            .retain(|recorded| recorded.raw != kb);
     }
 
     /// Whether this runtime currently has a live keyboard. Used to decide
@@ -16044,6 +16105,140 @@ mod tests {
         }
     }
 
+    /// The listeners that watch these are gone with the run, and between two of
+    /// them the event loop can free any.
+    #[test]
+    fn what_a_run_watched_is_not_read_after_it() {
+        use crate::test_support::Scratch;
+        use std::os::fd::IntoRawFd;
+        use sys::wayland_sys::common::{wl_interface, wl_message};
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        let _guard = crate::test_support::test_display_guard();
+        let display = crate::Display::new().expect("display");
+        let rt = Runtime::new().expect("runtime");
+
+        let keyboard = Scratch::<sys::wlr_keyboard>::new(|_| {}, |_| {});
+        rt.record_keyboard(NonNull::new(keyboard.ptr).expect("allocated"));
+        assert!(rt.keyboard_state().is_some());
+        *rt.inner.drag_icon_tree.borrow_mut() = Some(NonNull::dangling());
+
+        // As `zwp_locked_pointer_v1`: event 1 tells of the unlock.
+        let event = |name: &'static std::ffi::CStr| wl_message {
+            name: name.as_ptr(),
+            signature: c"".as_ptr(),
+            types: std::ptr::null(),
+        };
+        let events = [event(c"locked"), event(c"unlocked")];
+        let interface = wl_interface {
+            name: c"wlr_test_lock".as_ptr(),
+            version: 1,
+            request_count: 0,
+            requests: std::ptr::null(),
+            event_count: 2,
+            events: events.as_ptr(),
+        };
+        let (server, client_end) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let constraint = Scratch::<sys::wlr_pointer_constraint_v1>::new(|_| {}, |_| {});
+        // SAFETY: the display is live and libwayland takes over the socket; the
+        // client and the interface outlive the resource, which goes with its
+        // client. The constraint is live, and of it only these fields are read:
+        // it is not a one-shot one, which would be destroyed.
+        unsafe {
+            let client = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_create,
+                display.as_ptr().cast(),
+                server.into_raw_fd()
+            );
+            let resource = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_resource_create,
+                client,
+                &raw const interface,
+                1,
+                0
+            );
+            (*constraint.ptr).resource = resource.cast();
+            (*constraint.ptr).type_ =
+                sys::wlr_pointer_constraint_v1_type::WLR_POINTER_CONSTRAINT_V1_LOCKED;
+            (*constraint.ptr).lifetime = sys::zwp_pointer_constraints_v1_lifetime::ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT;
+            rt.inner.active_constraint.set(NonNull::new(constraint.ptr));
+
+            rt.forget_run_objects();
+
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_flush,
+                client
+            );
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_destroy,
+                client
+            );
+        }
+        assert!(rt.active_constraint().is_none());
+        let mut sent = Vec::new();
+        std::io::Read::read_to_end(&mut { client_end }, &mut sent).expect("read the events");
+        assert_eq!(sent.len(), 8, "one event without arguments");
+        assert_eq!(sent[4], 1, "the client is told that it is unlocked");
+        assert!(rt.drag_icon_position().is_none());
+        assert!(rt.keyboard_state().is_none());
+        assert!(rt.has_keyboard(), "the seat still has one");
+    }
+
+    /// The input method's listeners go with the run that they name, and so does
+    /// what they watch. A popup that was on screen leaves it.
+    #[test]
+    fn the_input_method_is_forgotten_with_its_run() {
+        use crate::backend::Registration;
+        use crate::test_support::Scratch;
+
+        let _guard = crate::test_support::test_display_guard();
+        let rt = headless_runtime();
+        let node = rt.create_tree_in_band(Band::Top).expect("tree");
+        let raw = Scratch::<sys::wlr_input_method_v2>::new(|_| {}, |_| {});
+        let popup = Scratch::<sys::wlr_input_popup_surface_v2>::new(|_| {}, |_| {});
+        let fired = std::cell::Cell::new(false);
+        // SAFETY: zeroed scratch objects, whose signals are initialised before
+        // they are linked to. The objects and the flag outlive the listeners,
+        // which are to go before the signals are emitted.
+        unsafe {
+            let destroy = &raw mut (*raw.ptr).events.destroy;
+            let popup_destroy = &raw mut (*popup.ptr).events.destroy;
+            sys::wl_signal_init(destroy);
+            sys::wl_signal_init(popup_destroy);
+            *rt.inner.input_method.borrow_mut() = Some(InputMethodEntry {
+                raw: NonNull::new(raw.ptr).expect("allocated"),
+                focused_text_input: None,
+                keyboard_grab: None,
+                keyboard_grab_destroy: None,
+                grab_keys: Vec::new(),
+                _listeners: vec![Registration::link_flag(destroy, &fired)],
+            });
+            rt.inner.input_method_popups.borrow_mut().insert(
+                1,
+                InputPopupEntry {
+                    raw: NonNull::new(popup.ptr).expect("allocated"),
+                    node: Some(node),
+                    _destroy: Registration::link_flag(popup_destroy, &fired),
+                },
+            );
+
+            rt.forget_run_objects();
+
+            sys::wl_signal_emit_mutable(destroy, std::ptr::null_mut());
+            sys::wl_signal_emit_mutable(popup_destroy, std::ptr::null_mut());
+        }
+        assert!(!fired.get(), "nothing listens any more");
+        assert!(rt.inner.input_method.borrow().is_none());
+        assert_eq!(rt.rt_debug_input_popup_count(), 0);
+        assert_eq!(rt.node_position(node), None, "the node is gone");
+    }
+
     /// A scene output needs a renderer, a size and a swapchain of that size.
     /// The size is the one a backend with modes starts without, which headless
     /// never does.
@@ -16131,7 +16326,7 @@ mod tests {
         // SAFETY: as above.
         let ts_nn = unsafe { NonNull::new_unchecked(ts) };
 
-        let id = rt.record_transient_seat(ts_nn);
+        let id = rt.record_transient_seat(ts_nn, None);
         assert_eq!(rt.rt_debug_transient_seat_count(), 1);
         // SAFETY: `ts` is live; compared, never dereferenced.
         unsafe {
@@ -16174,19 +16369,19 @@ mod tests {
         // SAFETY: non-null per the assert; no reference is ever formed.
         let (a_nn, b_nn) = unsafe { (NonNull::new_unchecked(a), NonNull::new_unchecked(b)) };
 
-        let a_id = rt.record_transient_seat(a_nn);
-        let b_id = rt.record_transient_seat(b_nn);
+        let a_id = rt.record_transient_seat(a_nn, None);
+        let b_id = rt.record_transient_seat(b_nn, None);
         assert_eq!(rt.rt_debug_transient_seat_count(), 2);
 
         // Evicting a key that was never recorded changes nothing.
-        rt.forget_transient_seat(usize::MAX - 7);
+        rt.inner.forget_transient_seat(usize::MAX - 7);
         assert_eq!(
             rt.rt_debug_transient_seat_count(),
             2,
             "evict-missing must be a harmless no-op"
         );
 
-        rt.forget_transient_seat(a_id.0);
+        rt.inner.forget_transient_seat(a_id.0);
         assert_eq!(rt.rt_debug_transient_seat_count(), 1);
         // SAFETY: both allocations are live; compared, never dereferenced.
         unsafe {
@@ -16199,7 +16394,7 @@ mod tests {
         }
 
         // Double-evict is the same no-op — the answer-then-destroy ordering.
-        rt.forget_transient_seat(a_id.0);
+        rt.inner.forget_transient_seat(a_id.0);
         assert_eq!(rt.rt_debug_transient_seat_count(), 1);
 
         // The manager-destroy path clears whatever is still pending.
@@ -16228,14 +16423,14 @@ mod tests {
         // SAFETY: non-null per the assert; no reference is ever formed.
         let ts_nn = unsafe { NonNull::new_unchecked(ts) };
 
-        let old = rt.record_transient_seat(ts_nn);
+        let old = rt.record_transient_seat(ts_nn, None);
         // The answer consumes the entry; `forget` is that consumption's
         // table effect (the `ready`/`deny` sends need a live client
         // resource no headless test can fabricate). Evicting, then
         // re-recording the same address, is exactly what allocator reuse
         // looks like to this table.
-        rt.forget_transient_seat(old.0);
-        let new = rt.record_transient_seat(ts_nn);
+        rt.inner.forget_transient_seat(old.0);
+        let new = rt.record_transient_seat(ts_nn, None);
         assert_eq!(
             old.0, new.0,
             "the test re-recorded the same address, so only the generation differs"
@@ -16581,7 +16776,7 @@ mod tests {
         // SAFETY: non-null per the assert; no reference is ever formed.
         let ts_nn = unsafe { NonNull::new_unchecked(ts) };
 
-        let id = rt.record_transient_seat(ts_nn);
+        let id = rt.record_transient_seat(ts_nn, None);
         assert_eq!(
             rt.ready_transient_seat(id),
             TransientSeatAnswer::NoSeatYet,
