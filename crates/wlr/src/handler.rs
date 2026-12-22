@@ -480,10 +480,14 @@ pub trait ToplevelHandler {
     /// waiting for a configure.
     ///
     /// Record [`Toplevel::id`] here; the handle is valid only for this call.
-    /// It is too early to set any state:
+    /// It is too early to configure the client:
     /// [`Runtime::set_toplevel_size`](crate::Runtime::set_toplevel_size) and
-    /// its siblings return `None` until
-    /// [`initial_commit`](ToplevelHandler::initial_commit).
+    /// the setters of its bounds, of its activated, maximized, fullscreen,
+    /// resizing, tiled, constrained and suspended states and of its window
+    /// manager capabilities return `None` until
+    /// [`initial_commit`](ToplevelHandler::initial_commit). What only this
+    /// compositor sees can be set already: its position, whether it is
+    /// visible, and its parent.
     fn new_toplevel(&mut self, toplevel: &Toplevel<'_>) {
         let _ = toplevel;
     }
@@ -588,6 +592,13 @@ pub trait ToplevelHandler {
     /// [`request_maximize`](ToplevelHandler::request_maximize) throughout —
     /// the dispatch layer, not this default, guarantees the answering
     /// configure, and the handle is passed for the same policy reason.
+    ///
+    /// Asking before the first commit is the usual way for a client to start
+    /// fullscreen. Nothing can be configured then, and
+    /// [`Runtime::set_toplevel_fullscreen`](crate::Runtime::set_toplevel_fullscreen)
+    /// returns `None`, so grant it from
+    /// [`initial_commit`](ToplevelHandler::initial_commit), where
+    /// [`Toplevel::requested`](crate::Toplevel::requested) still has it.
     fn request_fullscreen(&mut self, toplevel: &Toplevel<'_>, fullscreen: bool) {
         let _ = (toplevel, fullscreen);
     }

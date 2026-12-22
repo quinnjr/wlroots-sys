@@ -3142,6 +3142,9 @@ pub(crate) struct RuntimeInner {
     /// The cursor, created alongside the seat and attached to this runtime's
     /// output layout. `None` exactly when `seat` is.
     pub(crate) cursor: RefCell<Option<NonNull<sys::wlr_cursor>>>,
+    /// Whether [`Runtime::create_seat`] found an output layout to attach the
+    /// cursor to. wlroots asserts one wherever it moves or maps the cursor.
+    pub(crate) cursor_has_layout: std::cell::Cell<bool>,
     /// The xcursor theme manager, created alongside the seat. `None` exactly
     /// when `seat` is.
     pub(crate) xcursor: RefCell<Option<NonNull<sys::wlr_xcursor_manager>>>,
@@ -3902,6 +3905,93 @@ pub(crate) fn check_version(version: u32, max: u32, refusal: &'static str) -> Re
 /// bit in a `uint64_t`.
 const MAX_SCENE_OUTPUTS: usize = 64;
 
+/// Whether `node` is a tree with a subsurface tree at or under it, which is what
+/// `wlr_scene_subsurface_tree_set_clip` looks for.
+///
+/// wlroots marks those trees with an addon of its own. What shows from here is
+/// the scene surface each has as a direct child, from its creation until its
+/// destruction, and no scene surface in this crate's scenes is made any other
+/// way.
+///
+/// # Safety
+///
+/// `node` must be live.
+unsafe fn holds_a_subsurface_tree(node: *mut sys::wlr_scene_node) -> bool {
+    // SAFETY: the caller guarantees the node, so its children are live, each
+    // cast follows its type tag, and nothing here changes the lists it walks.
+    unsafe {
+        if (*node).type_ != sys::wlr_scene_node_type::WLR_SCENE_NODE_TREE {
+            return false;
+        }
+        let tree = sys::wlr_scene_tree_from_node(node);
+        let head = &raw mut (*tree).children;
+        let mut link = (*head).next;
+        while link != head {
+            let child = link
+                .byte_sub(std::mem::offset_of!(sys::wlr_scene_node, link))
+                .cast::<sys::wlr_scene_node>();
+            let found = if (*child).type_ == sys::wlr_scene_node_type::WLR_SCENE_NODE_BUFFER {
+                let buffer = sys::wlr_scene_buffer_from_node(child);
+                !sys::wlr_scene_surface_try_from_buffer(buffer).is_null()
+            } else {
+                holds_a_subsurface_tree(child)
+            };
+            if found {
+                return true;
+            }
+            link = (*link).next;
+        }
+        false
+    }
+}
+
+/// Whether wlroots can build a frame for `scene_output`: its output has a
+/// renderer and a size, and `swapchain`, when there is one, is of that size. It
+/// dereferences the first unchecked and asserts the others.
+///
+/// # Safety
+///
+/// `scene_output` must be live, and `swapchain` null or live.
+unsafe fn scene_output_can_render(
+    scene_output: *mut sys::wlr_scene_output,
+    swapchain: *const sys::wlr_swapchain,
+) -> bool {
+    // SAFETY: a live scene output's output is live, and the rest are plain
+    // reads of what the caller guarantees.
+    unsafe {
+        let output = (*scene_output).output;
+        let size = ((*output).width, (*output).height);
+        !(*output).renderer.is_null()
+            && size.0 > 0
+            && size.1 > 0
+            && (swapchain.is_null() || ((*swapchain).width, (*swapchain).height) == size)
+    }
+}
+
+/// Whether `resource` is an object of the `interface` a client can bind.
+/// wlroots' `*_from_resource` lookups assert it rather than answer null.
+///
+/// # Safety
+///
+/// `resource` must be live.
+unsafe fn resource_is(resource: NonNull<sys::wl_resource>, interface: &std::ffi::CStr) -> bool {
+    use sys::wayland_sys::ffi_dispatch;
+    // Unused under the `dlopen` expansion of `ffi_dispatch!`, as in
+    // `remove_listener`.
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+    // SAFETY: the caller guarantees the resource, whose class is the static
+    // name its interface was generated with.
+    unsafe {
+        let class = ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_resource_get_class,
+            resource.as_ptr().cast()
+        );
+        !class.is_null() && std::ffi::CStr::from_ptr(class) == interface
+    }
+}
+
 /// Whether `scene` holds as many outputs as it can.
 ///
 /// # Safety
@@ -4035,6 +4125,7 @@ impl Runtime {
                 tree_to_toplevel: RefCell::new(HashMap::new()),
                 seat: RefCell::new(None),
                 cursor: RefCell::new(None),
+                cursor_has_layout: std::cell::Cell::new(false),
                 xcursor: RefCell::new(None),
                 cursor_image_loaded: std::cell::Cell::new(false),
                 named_cursor: std::cell::Cell::new(None),
@@ -4700,6 +4791,12 @@ impl Runtime {
     /// `wlr_scene_output_needs_frame` doc), so an `Err` here always means the
     /// commit was attempted and wlroots said no.
     ///
+    /// [`Error::Operation`] too, without an attempt, when there is something
+    /// to draw and the output has no renderer, because
+    /// [`add_scene_output`](Runtime::add_scene_output) put it in the scene
+    /// instead of `init_output`, or has no size yet, because no mode was ever
+    /// set. wlroots assumes both.
+    ///
     /// [`Error::Operation`] also while any mapping opened by
     /// [`Buffer::begin_data_ptr_access`](crate::Buffer::begin_data_ptr_access)
     /// is live on this thread. A commit textures whatever buffers the scene
@@ -4742,6 +4839,11 @@ impl Runtime {
             let scene_output = sys::wlr_scene_get_scene_output(scene.as_ptr(), output.as_ptr());
             if scene_output.is_null() {
                 return Err(Error::Destroyed("wlr_scene_output"));
+            }
+            if sys::wlr_scene_output_needs_frame(scene_output)
+                && !scene_output_can_render(scene_output, std::ptr::null())
+            {
+                return Err(Error::Operation("Runtime::commit_output"));
             }
             if !sys::wlr_scene_output_commit(scene_output, std::ptr::null()) {
                 return Err(Error::Operation("wlr_scene_output_commit"));
@@ -4832,9 +4934,16 @@ impl Runtime {
     /// `None` on an unknown or stale id (see
     /// [`output_layout_box`](Runtime::output_layout_box)'s own doc for that
     /// rule) or if [`init_graphics`](Runtime::init_graphics) has not run, or
-    /// if wlroots itself rejected the placement.
+    /// if wlroots itself rejected the placement. Also `None` before
+    /// [`init_output`](Runtime::init_output), which gives the output the
+    /// renderer wlroots asserts when it draws the cursor on an output of the
+    /// layout.
     pub fn set_output_position(&self, id: OutputId, x: i32, y: i32) -> Option<()> {
         let raw = self.output_ptr(id)?;
+        // SAFETY: live, as an id only resolves to a tracked output.
+        if unsafe { (*raw.as_ptr()).renderer }.is_null() {
+            return None;
+        }
         let layout = self.inner.graphics.borrow().as_ref().map(|g| g.layout)?;
 
         // SAFETY: as for `output_layout_box`.
@@ -7431,6 +7540,10 @@ impl Runtime {
     /// needs. This is the narrower call for an output whose position the
     /// consumer intends to drive themselves with
     /// [`set_scene_output_position`](Runtime::set_scene_output_position).
+    /// It does not give the output a renderer, without which the scene cannot
+    /// be committed to it. Only `init_output` does, and that refuses an output
+    /// already in the scene, so for an output to be drawn on call it first and
+    /// [`destroy_scene_output`](Runtime::destroy_scene_output) after it.
     ///
     /// `None`, having added nothing, before
     /// [`init_graphics`](Runtime::init_graphics) has run, for an unknown or
@@ -7548,10 +7661,12 @@ impl Runtime {
     /// # Errors
     ///
     /// [`Error::Destroyed`] for an unknown or destroyed id.
-    /// [`Error::Operation`] if wlroots rejected the commit — a genuine failure,
-    /// which for these options usually means a swapchain whose dimensions do
-    /// not match the output, or a colour transform on an output that already
-    /// has an image description. It is also what a commit attempted while any
+    /// [`Error::Operation`] if wlroots rejected the commit — a genuine failure.
+    /// Also, without calling wlroots, for a swapchain whose dimensions do not
+    /// match the output, and for an output without a renderer or a size, as
+    /// for [`commit_output`](Runtime::commit_output); a commit with nothing to
+    /// draw skips before any of that matters. It is also what a commit
+    /// attempted while any
     /// mapping opened by
     /// [`Buffer::begin_data_ptr_access`](crate::Buffer::begin_data_ptr_access)
     /// is live on this thread returns, for the reason
@@ -7573,6 +7688,9 @@ impl Runtime {
         // this call.
         unsafe {
             let needed = sys::wlr_scene_output_needs_frame(raw.as_ptr());
+            if needed && !scene_output_can_render(raw.as_ptr(), opts.swapchain) {
+                return Err(Error::Operation("Runtime::commit_scene_output"));
+            }
             if !sys::wlr_scene_output_commit(raw.as_ptr(), &raw const opts) {
                 return Err(Error::Operation("wlr_scene_output_commit"));
             }
@@ -7788,14 +7906,20 @@ impl Runtime {
     /// the scene applies it to the client's subsurfaces as well as to its main
     /// surface, which hand-positioning each node cannot do.
     ///
-    /// `None` for an unknown or stale id. A node with no subsurface tree under
-    /// it is not an error: the call simply has nothing to clip.
+    /// `None`, having clipped nothing, for an unknown or stale id, and for a
+    /// node that is not a tree with a client surface somewhere under it: a
+    /// rect, a buffer (a surface's own included), or a tree without one.
+    /// wlroots asserts that it found something to clip.
     pub fn set_subsurface_tree_clip(&self, node: NodeId, clip: Option<Box2D>) -> Option<()> {
         let raw = self.node_ptr(node)?;
+        // SAFETY: a resolvable id names a live node.
+        if !unsafe { holds_a_subsurface_tree(raw.as_ptr()) } {
+            return None;
+        }
         let ptr = clip.as_ref().map_or(std::ptr::null(), Box2D::as_c);
-        // SAFETY: a resolvable id names a live node; `ptr` is null or points at
-        // `clip`, a live local whose layout is pinned to `wlr_box`, which
-        // wlroots copies out of.
+        // SAFETY: as above, and a subsurface tree is under it, which wlroots
+        // asserts; `ptr` is null or points at `clip`, a live local whose layout
+        // is pinned to `wlr_box`, which wlroots copies out of.
         unsafe { sys::wlr_scene_subsurface_tree_set_clip(raw.as_ptr(), ptr) };
         Some(())
     }
@@ -8441,14 +8565,15 @@ impl Runtime {
         &self,
         resource: *mut sys::wl_resource,
     ) -> Option<OutputId> {
-        if resource.is_null() {
+        let resource = NonNull::new(resource)?;
+        // SAFETY: `resource` is live per the caller's contract.
+        if !unsafe { resource_is(resource, c"wl_output") } {
             return None;
         }
-        // SAFETY: `resource` is non-null per the check above. The downcast
-        // only reads the resource to decide whether it backs an output and
-        // returns null for anything else, which `NonNull::new` turns into
-        // the miss below; the returned output is borrowed, never freed here.
-        let output = unsafe { sys::wlr_output_from_resource(resource) };
+        // SAFETY: as above, and it is a `wl_output`, which wlroots asserts. The
+        // answer is null for one whose output has gone, which `NonNull::new`
+        // turns into the miss below; it is borrowed, never freed here.
+        let output = unsafe { sys::wlr_output_from_resource(resource.as_ptr()) };
         let output = NonNull::new(output)?;
         // Borrow, scan, copy the id out, drop the borrow: the FFI call above
         // already returned, so no borrow crosses it.
@@ -9362,14 +9487,22 @@ impl Runtime {
         if ok { Some((cx, cy)) } else { None }
     }
 
+    /// The seat's cursor, if it has the output layout that wlroots asserts
+    /// before it moves the cursor or maps a device's coordinates through it.
+    pub(crate) fn placed_cursor_ptr(&self) -> Option<NonNull<sys::wlr_cursor>> {
+        self.cursor_ptr()
+            .filter(|_| self.inner.cursor_has_layout.get())
+    }
+
     /// Warp the cursor to the layout point `(x, y)`, clamping to the nearest
     /// in-layout point if it falls outside the output layout
     /// ([`wlr_cursor_warp_closest`], which — unlike [`wlr_cursor_warp`] —
     /// always moves the cursor rather than no-op'ing on an out-of-bounds
     /// target). Passes a null device so no device mapping re-constrains the
-    /// already-computed target. A no-op with no seat cursor.
+    /// already-computed target. A no-op with no seat cursor, or one with no
+    /// layout.
     pub(crate) fn warp_cursor(&self, x: f64, y: f64) {
-        let Some(cursor) = self.cursor_ptr() else {
+        let Some(cursor) = self.placed_cursor_ptr() else {
             return;
         };
         // SAFETY: `cursor` is this runtime's own live cursor from `create_seat`;
@@ -10224,7 +10357,10 @@ impl Runtime {
     /// stack: an override-redirect window, which the window manager does not
     /// stack, or one the X server has not mapped, which wlroots puts at the
     /// bottom of the stack when it is. wlroots asserts the first for the
-    /// window. The rest it takes, and then drops the window from the
+    /// window. A window the X server mapped as override-redirect, and which
+    /// became managed before its Wayland surface was mapped, is outside the
+    /// stack as well, and stays there until the X server maps it again. The
+    /// rest it takes, and then drops the window from the
     /// `_NET_CLIENT_LIST_STACKING` it publishes, or names a window that does
     /// not exist to the X server. A window can become override-redirect while
     /// it is live, so check
@@ -10258,8 +10394,9 @@ impl Runtime {
             sys::xcb_stack_mode_t::XCB_STACK_MODE_BELOW
         };
         // SAFETY: `raw` is a live surface (see `configure_xwayland_surface`)
-        // and stacked, so managed, which wlroots asserts; `sibling_ptr` is either null or another live surface from this same
-        // table, and wlroots accepts null to mean "top/bottom of the stack".
+        // and stacked, so managed, which wlroots asserts; `sibling_ptr` is
+        // either null or another live surface from this same table, stacked as
+        // well, and wlroots accepts null to mean "top/bottom of the stack".
         unsafe { sys::wlr_xwayland_surface_restack(raw.as_ptr(), sibling_ptr, mode) };
     }
 
@@ -11377,9 +11514,9 @@ impl Runtime {
     /// The [`VirtualKeyboardId`] for the virtual keyboard behind a client
     /// `wl_resource`, or `None` when the resource names no tracked virtual
     /// keyboard (a foreign or destroyed one). The miss contract covers both:
-    /// `wlr_virtual_keyboard_v1_from_resource` answers null for a resource
-    /// with no virtual keyboard behind it, and the id lookup misses for one
-    /// this runtime never recorded.
+    /// a resource of another interface is refused before
+    /// `wlr_virtual_keyboard_v1_from_resource`, which asserts it is not one,
+    /// and the id lookup misses for a keyboard this runtime never recorded.
     ///
     /// # Safety
     ///
@@ -11391,8 +11528,12 @@ impl Runtime {
         resource: *mut sys::wl_resource,
     ) -> Option<VirtualKeyboardId> {
         let resource = NonNull::new(resource)?;
+        // SAFETY: `resource` is live per the caller's contract.
+        if !unsafe { resource_is(resource, c"zwp_virtual_keyboard_v1") } {
+            return None;
+        }
         // SAFETY: `resource` is live per the caller's contract; the lookup
-        // only reads it, and a null answer (foreign resource) misses below.
+        // only reads it, and a null answer (destroyed keyboard) misses below.
         // No borrow is held across the call: the table is only touched after
         // it returns.
         let vk = unsafe { sys::wlr_virtual_keyboard_v1_from_resource(resource.as_ptr()) };
@@ -12554,6 +12695,16 @@ impl Runtime {
     /// surface is initialized when it schedules the configure, which every
     /// `set_toplevel_*` state setter does, so all of them share this rule.
     ///
+    /// The refusal starts when wlroots has finished the unmap, which is after
+    /// [`unmapped`](crate::ToplevelHandler::unmapped) runs: there a setter
+    /// still stages and returns `Some`, and the configure it scheduled is
+    /// cancelled. What was staged, there or at any time before, outlives the
+    /// unmap and goes out with the first configure after the client commits
+    /// again. So a window unmapped while maximized is asked to be maximized
+    /// when it comes back, although the client's own requests were forgotten.
+    /// To start it afresh, set each state again from `initial_commit`, which
+    /// is in time for that configure.
+    ///
     /// `None` causes, in check order: (1) a negative `width` or `height`
     /// (bad extent); (2) an unknown or stale id; (3) a toplevel that cannot
     /// be configured yet. No shell-version guard applies to sizing — every
@@ -13496,11 +13647,13 @@ impl Runtime {
     ///
     /// Works whether or not [`init_graphics`](Runtime::init_graphics) has run
     /// yet — a compositor is free to create its seat first — but a cursor
-    /// created before graphics has no output layout to attach to, and
-    /// `wlr_cursor_attach_output_layout`'s own doc says a cursor left that
-    /// way "allows infinite movement in any direction and does not support
-    /// absolute input events" until one is attached. This crate does
-    /// not attach one retroactively if `init_graphics` runs later; call
+    /// created before graphics has no output layout to attach to, and it never
+    /// moves: whatever a pointer, tablet or finger does, its position stays
+    /// where it is, a touch hits nothing, and buttons and scrolling still
+    /// arrive. (`wlr_cursor_attach_output_layout`'s own doc promises such a
+    /// cursor "infinite movement", but wlroots asserts a layout when it is
+    /// moved.) This crate does not attach one retroactively if `init_graphics`
+    /// runs later; call
     /// `init_graphics` first if that matters to you.
     ///
     /// The seat's capabilities are recomputed as devices arrive (see
@@ -13541,6 +13694,7 @@ impl Runtime {
 
             *self.inner.seat.borrow_mut() = Some(seat);
             *self.inner.cursor.borrow_mut() = Some(cursor);
+            self.inner.cursor_has_layout.set(layout.is_some());
             *self.inner.xcursor.borrow_mut() = Some(xcursor);
             // Keyed by the cursor's own address: creation names the object
             // directly (the `KeyboardGroupId` discipline), and `on_seat_destroy`
@@ -15113,9 +15267,12 @@ impl Runtime {
         let Some((_seat, resource)) = self.live_seat_with(resource) else {
             return false;
         };
-        // SAFETY: `resource` is live per the caller's contract; the lookup
-        // only reads it, and a null answer (foreign or inert resource)
-        // misses below.
+        // SAFETY: `resource` is live per the caller's contract.
+        if !unsafe { resource_is(resource, c"wl_pointer") } {
+            return false;
+        }
+        // SAFETY: as above; the lookup only reads the resource, and a null
+        // answer (inert resource) misses below.
         unsafe { !sys::wlr_seat_client_from_pointer_resource(resource.as_ptr()).is_null() }
     }
 
@@ -15135,9 +15292,12 @@ impl Runtime {
     /// read-only terms as [`seat_has_client`](Runtime::seat_has_client).
     pub unsafe fn seat_client_next_serial(&self, resource: *mut sys::wl_resource) -> Option<u32> {
         let (_seat, resource) = self.live_seat_with(resource)?;
-        // SAFETY: `resource` is live per the caller's contract; both lookups
-        // only read, and a null answer at either hop (foreign resource)
-        // misses below.
+        // SAFETY: `resource` is live per the caller's contract.
+        if !unsafe { resource_is(resource, c"wl_seat") } {
+            return None;
+        }
+        // SAFETY: as above; the lookup only reads the resource, and a null
+        // answer (inert resource) misses below.
         let client = unsafe { sys::wlr_seat_client_from_resource(resource.as_ptr()) };
         let client = NonNull::new(client)?;
         // SAFETY: `client` is live per wlroots' own lookup contract; minting
@@ -15165,6 +15325,10 @@ impl Runtime {
         let Some((_seat, resource)) = self.live_seat_with(resource) else {
             return false;
         };
+        // SAFETY: `resource` is live per the caller's contract.
+        if !unsafe { resource_is(resource, c"wl_seat") } {
+            return false;
+        }
         // SAFETY: as for
         // [`seat_client_next_serial`](Runtime::seat_client_next_serial).
         let client = unsafe { sys::wlr_seat_client_from_resource(resource.as_ptr()) };
@@ -15820,6 +15984,102 @@ mod tests {
         // allocation, so nothing resolves to it past this point; same
         // layout as allocated.
         unsafe { dealloc(vk.cast(), Layout::new::<sys::wlr_virtual_keyboard_v1>()) };
+    }
+
+    /// wlroots asserts a resource is of the interface it looks up.
+    #[test]
+    fn a_resource_of_another_interface_misses() {
+        use std::os::fd::IntoRawFd;
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        let _guard = crate::test_support::test_display_guard();
+        let display = crate::Display::new().expect("display");
+        let rt = Runtime::new().expect("runtime");
+        rt.create_seat(&display, "seat0").expect("seat");
+        let interface = sys::wayland_sys::common::wl_interface {
+            name: c"wlr_test".as_ptr(),
+            version: 1,
+            request_count: 0,
+            requests: std::ptr::null(),
+            event_count: 0,
+            events: std::ptr::null(),
+        };
+        let (server, _client) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        // SAFETY: the display is live and libwayland takes over the socket; the
+        // client and the interface outlive the resource, which is destroyed
+        // with its client below.
+        unsafe {
+            let client = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_create,
+                display.as_ptr().cast(),
+                server.into_raw_fd()
+            );
+            let resource = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_resource_create,
+                client,
+                &raw const interface,
+                1,
+                0
+            )
+            .cast::<sys::wl_resource>();
+            assert!(!resource.is_null());
+
+            assert_eq!(rt.try_output_from_resource(resource), None);
+            assert_eq!(rt.try_virtual_keyboard_from_resource(resource), None);
+            assert!(!rt.seat_has_client_for_pointer_resource(resource));
+            assert_eq!(rt.seat_client_next_serial(resource), None);
+            assert!(!rt.seat_client_validate_serial(resource, 0));
+            let live = NonNull::new(resource).expect("checked above");
+            assert!(resource_is(live, c"wlr_test"));
+
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_destroy,
+                client
+            );
+        }
+    }
+
+    /// A scene output needs a renderer, a size and a swapchain of that size.
+    /// The size is the one a backend with modes starts without, which headless
+    /// never does.
+    #[test]
+    fn a_scene_output_without_a_renderer_or_a_size_cannot_render() {
+        use crate::test_support::Scratch;
+
+        let output = Scratch::<sys::wlr_output>::new(|_| {}, |_| {});
+        let scene_output = Scratch::<sys::wlr_scene_output>::new(|_| {}, |_| {});
+        let swapchain = Scratch::<sys::wlr_swapchain>::new(|_| {}, |_| {});
+        let (output, scene_output) = (output.ptr, scene_output.ptr);
+        let swapchain = swapchain.ptr;
+        // SAFETY: live, zeroed scratch objects of which only these plain fields
+        // are read; the renderer is compared with null and no more.
+        unsafe {
+            (*scene_output).output = output;
+            let can = |renderer: bool, size: (i32, i32), swapchain_size: Option<(i32, i32)>| {
+                (*output).renderer = if renderer {
+                    NonNull::dangling().as_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                ((*output).width, (*output).height) = size;
+                let of = swapchain_size.map_or(std::ptr::null(), |size| {
+                    ((*swapchain).width, (*swapchain).height) = size;
+                    swapchain.cast_const()
+                });
+                scene_output_can_render(scene_output, of)
+            };
+            assert!(can(true, (8, 6), None));
+            assert!(can(true, (8, 6), Some((8, 6))));
+            assert!(!can(false, (8, 6), None));
+            assert!(!can(true, (0, 6), None));
+            assert!(!can(true, (8, 0), None));
+            assert!(!can(true, (8, 6), Some((6, 8))));
+        }
     }
 
     /// Same record/resolve/sweep round-trip for virtual pointers.

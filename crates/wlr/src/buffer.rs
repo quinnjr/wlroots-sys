@@ -228,7 +228,8 @@ impl<'a> Buffer<'a> {
     ///   for an open mapping and refuses instead:
     ///   [`Renderer::texture_from_buffer`](crate::Renderer::texture_from_buffer),
     ///   [`Renderer::begin_buffer_pass`](crate::Renderer::begin_buffer_pass),
-    ///   [`Texture::update_from_buffer`](crate::Texture::update_from_buffer)
+    ///   [`Texture::update_from_buffer`](crate::Texture::update_from_buffer),
+    ///   [`OutputCursor::set_buffer`](crate::OutputCursor::set_buffer)
     ///   and [`Pixman::buffer_image`](crate::Pixman::buffer_image) check the
     ///   one buffer they are handed;
     ///   [`Runtime::commit_output`](crate::Runtime::commit_output) and

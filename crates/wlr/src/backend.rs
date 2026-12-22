@@ -6101,7 +6101,7 @@ fn emit_tablet_tool_event<S: Handlers>(
 ///
 /// `tablet` must be null or live.
 unsafe fn note_tablet_tool_at(runtime: &Runtime, tablet: *mut sys::wlr_tablet, x: f64, y: f64) {
-    let Some(cursor) = runtime.cursor_ptr().filter(|_| !tablet.is_null()) else {
+    let Some(cursor) = runtime.placed_cursor_ptr().filter(|_| !tablet.is_null()) else {
         return;
     };
     // SAFETY: the cursor is this runtime's own, and the tablet is live. wlroots
@@ -12035,7 +12035,11 @@ unsafe extern "C" fn on_pointer_motion<S: Handlers>(
                 }
             }
             // Unconstrained: the ordinary path.
-            None => sys::wlr_cursor_move(cursor.as_ptr(), device, dx, dy),
+            None => {
+                if let Some(cursor) = runtime.placed_cursor_ptr() {
+                    sys::wlr_cursor_move(cursor.as_ptr(), device, dx, dy);
+                }
+            }
         }
 
         // Always, on every motion regardless of constraint: forward the raw
@@ -12101,14 +12105,17 @@ unsafe extern "C" fn on_pointer_motion_absolute<S: Handlers>(
         // wlroots to map them exactly as `wlr_cursor_warp_absolute` would.
         let (cx0, cy0) = ((*cursor.as_ptr()).x, (*cursor.as_ptr()).y);
         let (mut lx, mut ly) = (cx0, cy0);
-        sys::wlr_cursor_absolute_to_layout_coords(
-            cursor.as_ptr(),
-            device,
-            (*ev).x,
-            (*ev).y,
-            &mut lx,
-            &mut ly,
-        );
+        let placed = runtime.placed_cursor_ptr();
+        if let Some(cursor) = placed {
+            sys::wlr_cursor_absolute_to_layout_coords(
+                cursor.as_ptr(),
+                device,
+                (*ev).x,
+                (*ev).y,
+                &mut lx,
+                &mut ly,
+            );
+        }
         // Deltas for relative-pointer clients: the intended layout position
         // minus the current one. An absolute event carries no separate
         // unaccelerated delta, so the same delta feeds both.
@@ -12139,7 +12146,11 @@ unsafe extern "C" fn on_pointer_motion_absolute<S: Handlers>(
                 }
             }
             // Unconstrained: the ordinary absolute warp.
-            None => sys::wlr_cursor_warp_absolute(cursor.as_ptr(), device, (*ev).x, (*ev).y),
+            None => {
+                if let Some(cursor) = placed {
+                    sys::wlr_cursor_warp_absolute(cursor.as_ptr(), device, (*ev).x, (*ev).y);
+                }
+            }
         }
 
         // The deltas for relative-pointer clients go out with the announce,
@@ -12615,7 +12626,7 @@ unsafe fn touch_layout_hit(
     x: f64,
     y: f64,
 ) -> Option<(*mut sys::wlr_surface, f64, f64)> {
-    let cursor = runtime.cursor_ptr()?;
+    let cursor = runtime.placed_cursor_ptr()?;
     // SAFETY: `touch` is live per the caller's contract, so its embedded
     // base is; `cursor` is this runtime's own live cursor; the out-params
     // are live stack locals.
@@ -14162,6 +14173,68 @@ mod tests {
         };
         assert_eq!(state.began, vec![id], "begin must announce the pointer");
         assert_eq!(state.ended, vec![id], "end must announce the pointer");
+    }
+
+    /// A seat made before the graphics has a cursor without a layout. wlroots
+    /// asserts one in every call that moves such a cursor or maps through it,
+    /// so each event has to leave it where it is.
+    #[test]
+    fn a_cursor_without_a_layout_stays_where_it_is() {
+        let _guard = crate::test_support::test_display_guard();
+        let display = crate::Display::new().expect("display");
+        let runtime = Runtime::new().expect("runtime");
+        runtime.create_seat(&display, "seat0").expect("seat");
+        assert!(runtime.cursor_ptr().is_some());
+        let before = runtime.pointer_position();
+        let mut state = RelayRecorder::default();
+
+        // SAFETY: the state outlives the session. The devices are zeroed
+        // scratch allocations, of which only addresses are taken; the signals
+        // are live locals, initialised before use, that outlive the
+        // registrations made on them.
+        unsafe {
+            let pointer = alloc_zeroed(Layout::new::<sys::wlr_pointer>()).cast();
+            let tablet = alloc_zeroed(Layout::new::<sys::wlr_tablet>()).cast();
+            let touch = alloc_zeroed(Layout::new::<sys::wlr_touch>()).cast::<sys::wlr_touch>();
+            let session = test_session(&raw mut state, &runtime, deliver_all::<RelayRecorder>);
+            let session_ptr = (&raw const session).cast::<()>();
+            let mut motion: sys::wl_signal = std::mem::zeroed();
+            let mut absolute: sys::wl_signal = std::mem::zeroed();
+            sys::wl_signal_init(&mut motion);
+            sys::wl_signal_init(&mut absolute);
+            let _motion = Registration::link_bare(
+                &mut motion,
+                on_pointer_motion::<RelayRecorder>,
+                session_ptr,
+                std::ptr::null(),
+            );
+            let _absolute = Registration::link_bare(
+                &mut absolute,
+                on_pointer_motion_absolute::<RelayRecorder>,
+                session_ptr,
+                std::ptr::null(),
+            );
+
+            let mut ev: sys::wlr_pointer_motion_event = std::mem::zeroed();
+            ev.pointer = pointer;
+            (ev.delta_x, ev.delta_y) = (3.0, 4.0);
+            sys::wl_signal_emit_mutable(&mut motion, (&raw mut ev).cast());
+            let mut ev: sys::wlr_pointer_motion_absolute_event = std::mem::zeroed();
+            ev.pointer = pointer;
+            (ev.x, ev.y) = (0.5, 0.5);
+            sys::wl_signal_emit_mutable(&mut absolute, (&raw mut ev).cast());
+            runtime.warp_cursor(5.0, 6.0);
+            assert_eq!(runtime.pointer_position(), before);
+
+            note_tablet_tool_at(&runtime, tablet, 0.5, 0.5);
+            assert_eq!(runtime.inner.tablet_tool_at.get(), None);
+            let touch = NonNull::new(touch).expect("allocated");
+            assert!(touch_layout_hit(&runtime, touch, 0.5, 0.5).is_none());
+
+            dealloc(pointer.cast(), Layout::new::<sys::wlr_pointer>());
+            dealloc(tablet.cast(), Layout::new::<sys::wlr_tablet>());
+            dealloc(touch.as_ptr().cast(), Layout::new::<sys::wlr_touch>());
+        }
     }
 
     /// A touch down with no cursor: the mapping has nothing to map with, so

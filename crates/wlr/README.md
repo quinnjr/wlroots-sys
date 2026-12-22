@@ -396,12 +396,19 @@ addressable: trees, nesting, restacking, reparenting and hit testing, all by id.
   region and an explicit-sync wait point), plus `set_scene_buffer_dest_size`,
   `_source_box`, `_opaque_region`, `_transform`, `_opacity`, `_filter`,
   `_transfer_function`, `_primaries`, `_color_encoding` and `_color_range`.
-- **Every wlroots `assert()` reachable from here is a `None` instead.** Arch
+- **The scene-node calls check what wlroots asserts, and answer `None`.** Arch
   ships wlroots with assertions enabled, so an unchecked call would abort the
   process rather than fail: `place_node_above`/`_below` refuse a node placed
   against itself and a pair with different parents, `reparent_node` refuses a
-  cycle, the size setters refuse a negative dimension. `tests/scene_tree.rs`
-  exercises each one, and the process surviving that test *is* the assertion.
+  cycle, the size setters refuse a negative dimension, and
+  `set_subsurface_tree_clip` refuses a node with no client surface under it.
+  `tests/scene_tree.rs` and `tests/subsurfaces.rs` exercise them, and the
+  process surviving those tests *is* the assertion. The rest of the crate does
+  the same with the result each call has: a `Result` is an `Error::Operation`,
+  and a call that returns nothing does nothing. That covers the assertions in
+  the wlroots functions this crate calls, checked one by one against 0.20.0; it
+  is not a promise about those wlroots reaches on its own, from its listeners
+  or a driver.
 - Three origins, because not every node in the scene is the consumer's to
   restructure. Nodes this crate created for them are fully mutable; the scene
   root and the six bands are readable and enable-able but never destroyed,
@@ -1177,8 +1184,10 @@ that most needs classifying is the one case that cannot be classified. The
 parent-scoped signals know the answer by construction.
 
 The consequence for you: `ToplevelHandler::new_popup` is the only place the
-parent is knowable, `Popup::parent` returns what was recorded there, and neither
-this crate nor your compositor should ever read `(*popup).parent`.
+parent can be classified, `Popup::parent` returns what was recorded there, and
+neither this crate nor your compositor should ever read `(*popup).parent` to
+tell what a popup hangs off. (`Popup::position` does read it, once the parent is
+set, for the geometry of the surface it points at.)
 
 ### wlroots owns the grab — do not fight it
 

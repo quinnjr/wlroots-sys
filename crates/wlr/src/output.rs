@@ -452,8 +452,13 @@ impl<'h> Output<'h> {
     ///
     /// # Errors
     ///
-    /// [`Error::Operation`] if wlroots rejected the commit.
+    /// [`Error::Operation`] for a negative width or height, which wlroots
+    /// asserts against once the output has a renderer, or if wlroots rejected
+    /// the commit.
     pub fn set_mode(&self, width: i32, height: i32, refresh_mhz: i32) -> Result<()> {
+        if width < 0 || height < 0 {
+            return Err(Error::Operation("Output::set_mode"));
+        }
         // SAFETY: the handle's lifetime guarantees the output is live. The
         // state is initialised before any field is set and finished before
         // it drops, as wlroots requires, on every return path.
@@ -573,10 +578,17 @@ impl<'h> Output<'h> {
     /// # Errors
     ///
     /// [`Error::Operation`] if the name contains an interior NUL (it cannot
-    /// cross into C). The underlying call reports no failure of its own.
+    /// cross into C), or once clients can see the output, which is from when
+    /// it is in the output layout: they are told its name only once, so
+    /// wlroots asserts it does not change after that. Name an output before
+    /// [`Runtime::init_output`](crate::Runtime::init_output).
     pub fn set_name(&self, name: &str) -> Result<()> {
-        // SAFETY: the handle's lifetime guarantees the output is live.
         let name = CString::new(name).map_err(|_| Error::Operation("wlr_output_set_name"))?;
+        // SAFETY: the handle's lifetime guarantees the output is live.
+        if !unsafe { (*self.raw.as_ptr()).global }.is_null() {
+            return Err(Error::Operation("Output::set_name after its global"));
+        }
+        // SAFETY: as above, and `name` outlives the call, which copies it.
         unsafe {
             sys::wlr_output_set_name(self.raw.as_ptr(), name.as_ptr());
         }
@@ -713,18 +725,29 @@ impl<'h> Output<'h> {
 
     /// Lock the output to rendering instead of direct scan-out (for screen
     /// capture). Every lock needs a matching unlock to restore the original
-    /// state; never unlock without a lock.
+    /// state. An unlock without a lock does nothing; wlroots asserts there is
+    /// one.
     pub fn lock_attach_render(&self, lock: bool) {
         // SAFETY: the handle's lifetime guarantees the output is live.
+        if !lock && unsafe { (*self.raw.as_ptr()).attach_render_locks } <= 0 {
+            return;
+        }
+        // SAFETY: as above.
         unsafe {
             sys::wlr_output_lock_attach_render(self.raw.as_ptr(), lock);
         }
     }
 
     /// Lock the output to software cursors instead of hardware cursors (for
-    /// screen capture). Every lock needs a matching unlock.
+    /// screen capture). Every lock needs a matching unlock, and an unlock
+    /// without a lock does nothing, as for
+    /// [`lock_attach_render`](Output::lock_attach_render).
     pub fn lock_software_cursors(&self, lock: bool) {
         // SAFETY: the handle's lifetime guarantees the output is live.
+        if !lock && unsafe { (*self.raw.as_ptr()).software_cursor_locks } <= 0 {
+            return;
+        }
+        // SAFETY: as above.
         unsafe {
             sys::wlr_output_lock_software_cursors(self.raw.as_ptr(), lock);
         }
@@ -787,7 +810,19 @@ impl<'b> OutputCursor<'b> {
     /// within the image that sits at the pointer position). The borrow is
     /// stored on the cursor, so the buffer must outlive every later use of
     /// it — the same guard as [`OutputState::set_buffer`].
+    ///
+    /// Does nothing on an output without a renderer, which is one
+    /// [`Runtime::init_output`](crate::Runtime::init_output) has not run for,
+    /// or while a mapping opened by
+    /// [`Buffer::begin_data_ptr_access`](crate::Buffer::begin_data_ptr_access)
+    /// is live on `buffer`. wlroots asserts against both;
+    /// [`is_enabled`](OutputCursor::is_enabled) tells whether there is an image.
     pub fn set_buffer(&mut self, buffer: &'b Buffer<'b>, hotspot_x: i32, hotspot_y: i32) {
+        // SAFETY: `raw` is live per above, and so is the output it is on.
+        let has_renderer = unsafe { !(*(*self.raw.as_ptr()).output).renderer.is_null() };
+        if !has_renderer || buffer.data_ptr_access_open() {
+            return;
+        }
         // SAFETY: `raw` is live per above; the buffer borrow is stored
         // below, extending its life past this call.
         unsafe {
@@ -1257,8 +1292,15 @@ impl<'a, 'b> OutputState<'a, 'b> {
     ///
     /// # Errors
     ///
-    /// [`Error::Operation`] if wlroots rejected the commit.
+    /// [`Error::Operation`] if wlroots rejected the commit, or, without
+    /// calling it, for what it asserts against: a custom mode with a negative
+    /// width or height, and a change of render format on an output
+    /// [`Runtime::init_output`](crate::Runtime::init_output) has not run for.
     pub fn commit(mut self) -> Result<()> {
+        if !self.is_committable() {
+            // Dropping the transaction finishes its state.
+            return Err(Error::Operation("OutputState::commit"));
+        }
         let mut state = self
             .state
             .take()
@@ -1275,6 +1317,30 @@ impl<'a, 'b> OutputState<'a, 'b> {
         } else {
             Err(Error::Operation("wlr_output_commit_state"))
         }
+    }
+
+    /// Whether the staged fields are ones wlroots can test, rather than assert
+    /// against, on this output.
+    fn is_committable(&self) -> bool {
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        let staged = |field: CommittedFields| state.committed & field.0 != 0;
+        if staged(CommittedFields::MODE)
+            && state.mode_type == sys::wlr_output_state_mode_type::WLR_OUTPUT_STATE_MODE_CUSTOM
+            && (state.custom_mode.width < 0 || state.custom_mode.height < 0)
+        {
+            return false;
+        }
+        // SAFETY: the output handle is live; plain field reads.
+        let (allocator, format) = unsafe {
+            let output = self.output.raw.as_ptr();
+            ((*output).allocator, (*output).render_format)
+        };
+        // wlroots drops a field that changes nothing before it looks.
+        !(staged(CommittedFields::RENDER_FORMAT)
+            && state.render_format != format
+            && allocator.is_null())
     }
 
     /// Copy another transaction's staged fields into this one. Reports
@@ -1352,7 +1418,8 @@ impl<'a, 'b> OutputState<'a, 'b> {
         }
     }
 
-    /// Stage a custom mode. The output must already be enabled.
+    /// Stage a custom mode. The output must already be enabled. A negative
+    /// width or height makes [`commit`](OutputState::commit) fail.
     pub fn set_custom_mode(&mut self, width: i32, height: i32, refresh_mhz: i32) {
         // SAFETY: as in `set_enabled`.
         unsafe {
@@ -1392,7 +1459,9 @@ impl<'a, 'b> OutputState<'a, 'b> {
         }
     }
 
-    /// Stage the render format (a DRM format code) for allocated buffers.
+    /// Stage the render format (a DRM format code) for allocated buffers. The
+    /// output needs a renderer and allocator by the time this is
+    /// [committed](OutputState::commit).
     pub fn set_render_format(&mut self, format: u32) {
         // SAFETY: as in `set_enabled`.
         unsafe {

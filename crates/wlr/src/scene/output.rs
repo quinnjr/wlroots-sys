@@ -342,7 +342,9 @@ impl<'a> SceneOutputStateOptions<'a> {
     /// Render into `swapchain` instead of the output's own.
     ///
     /// For trying an output configuration out before committing to it. The
-    /// swapchain's dimensions must match the output's, or the commit fails.
+    /// swapchain's dimensions must match the output's, or
+    /// [`Runtime::commit_scene_output`](crate::Runtime::commit_scene_output)
+    /// refuses the commit.
     pub fn swapchain(mut self, swapchain: &'a Swapchain<'a>) -> Self {
         self.swapchain = Some(swapchain);
         self
