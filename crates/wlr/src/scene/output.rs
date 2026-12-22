@@ -333,7 +333,9 @@ impl<'a> SceneOutputStateOptions<'a> {
     /// Apply `transform` before the output's own colour transform.
     ///
     /// wlroots **cannot** combine this with an image description set on the
-    /// output; the commit fails rather than choosing one.
+    /// output, so
+    /// [`Runtime::commit_scene_output`](crate::Runtime::commit_scene_output)
+    /// refuses the commit rather than choosing one.
     pub fn color_transform(mut self, transform: &'a ColorTransform) -> Self {
         self.color_transform = Some(transform);
         self

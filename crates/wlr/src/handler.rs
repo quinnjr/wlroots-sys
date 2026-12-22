@@ -1439,7 +1439,8 @@ pub trait SeatHandler {
     /// lock (the compositor should suspend its own focus/layout work and stop
     /// painting normal chrome); `locked = false` **only** on a genuine
     /// `unlock` (never when a locker dies — the session stays locked then, so
-    /// this is not called on that path). Defaulted to a no-op.
+    /// this is not called on that path). An unlock between two runs is told at
+    /// the start of the next. Defaulted to a no-op.
     ///
     /// The crate has already enforced the security half by the time this runs:
     /// while locked, no normal toplevel or layer surface can take keyboard or

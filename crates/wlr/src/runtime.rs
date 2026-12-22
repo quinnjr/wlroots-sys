@@ -823,8 +823,9 @@ opaque_id! {
 /// two apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransientSeatAnswer {
-    /// The request was answered with this runtime's seat, and its entry
-    /// was consumed — the id misses from then on.
+    /// The request was answered, and its entry was consumed — the id misses
+    /// from then on. With this runtime's seat, or with a refusal if the client
+    /// is not let see that.
     Answered,
     /// The request is still pending but this runtime has no seat to offer
     /// yet. Nothing was consumed: keep the id and retry after creating the
@@ -2442,6 +2443,12 @@ pub(crate) struct RuntimeInner {
     /// every other id in this crate needs only an addon.
     pub(crate) scene_outputs: RefCell<HashMap<SceneOutputId, SceneOutputEntry>>,
 
+    /// Every live output that was announced to this runtime, whatever the run,
+    /// with the watch that removes it when it goes. Unlike `outputs`, which is
+    /// for ids and cleared per run: a session lock has to cover all of these.
+    pub(crate) known_outputs:
+        RefCell<HashMap<NonNull<sys::wlr_output>, crate::backend::Registration>>,
+
     /// Every fd source currently registered with the event loop, keyed by
     /// the id its declaration in `sources` carries.
     ///
@@ -2991,20 +2998,21 @@ pub(crate) struct RuntimeInner {
     /// `false`.
     pub(crate) session_locked: std::cell::Cell<bool>,
 
-    /// The active `wlr_session_lock_v1`, while one is held. `None` before any
+    /// The active `wlr_session_lock_v1`, for as long as it lives: in the run
+    /// that it was taken in, in later ones, and between them. `None` before any
     /// lock and between a lock dying and the next taking over — note
     /// [`session_locked`](RuntimeInner::session_locked) can be `true` while
     /// this is `None` (a locker died without unlocking; the session stays
     /// locked until a new locker unlocks). Set by `on_new_session_lock`,
-    /// cleared by `on_session_lock_destroy`.
-    pub(crate) session_lock: RefCell<Option<NonNull<sys::wlr_session_lock_v1>>>,
+    /// cleared by [`forget_session_lock`](RuntimeInner::forget_session_lock)
+    /// alone: while it is `Some`, no other locker is let in.
+    pub(crate) session_lock: RefCell<Option<SessionLockEntry>>,
 
-    /// Whether the active lock asked to unlock before it was destroyed. Set by
-    /// `on_session_unlock`, reset to `false` when a fresh lock is taken
-    /// (`on_new_session_lock`). This is the flag `on_session_lock_destroy`
-    /// reads to tell a genuine unlock (complete the teardown) from a locker
-    /// dying (**stay locked** — the security invariant). Init `false`.
-    pub(crate) session_unlock_requested: std::cell::Cell<bool>,
+    /// Whether the session was unlocked and the handler was not told of it yet,
+    /// as when it happens between two runs. See
+    /// [`Runtime::take_untold_unlock`].
+    pub(crate) unlock_untold: std::cell::Cell<bool>,
+
     /// The client the user last did something in. See
     /// [`Runtime::focus_popup_keyboard`].
     pub(crate) last_input_client: RefCell<Option<InputClient>>,
@@ -3038,14 +3046,10 @@ pub(crate) struct RuntimeInner {
     /// Every current lock surface's scene tree, keyed by the `*mut wlr_output`
     /// (as `usize`) it covers, alongside the underlying `wlr_surface` so the
     /// "all outputs covered" check can read its `mapped` flag. Populated by
-    /// `on_session_lock_new_surface` (which creates the tree in
-    /// [`Band::Lock`]); an entry is removed by `on_session_lock_surface_destroy`
-    /// **before** wlroots frees the tree (the subsurface tree is destroyed
-    /// with its surface), and the whole map is cleared on unlock and on lock
-    /// destroy. The stored tree pointer is never dereferenced through this map
-    /// — only inserted and dropped — so an entry momentarily outliving its
-    /// tree could never be a use-after-free; the per-surface destroy listener
-    /// removes it regardless.
+    /// `follow_lock_surface` (which creates the tree in [`Band::Lock`]); an
+    /// entry is removed by its own watch **before** wlroots frees the surface
+    /// and the tree with it, in a run or not, and the whole map is cleared on
+    /// unlock and on lock destroy.
     pub(crate) lock_surface_trees: RefCell<HashMap<usize, LockSurfaceRender>>,
 
     /// The opaque black fill covering every output while the session is
@@ -3459,7 +3463,6 @@ pub(crate) struct XwaylandSurfaceEntry {
 /// `mapped` flag the "all outputs covered" check reads. See
 /// [`RuntimeInner::lock_surface_trees`] for the lifetime rules — the `tree`
 /// here is never dereferenced through the map, only stored and dropped.
-#[derive(Clone, Copy)]
 pub(crate) struct LockSurfaceRender {
     /// The scene tree the lock surface renders through. Stored to name the
     /// per-output lock-surface tree (the crate's model of what covers each
@@ -3471,6 +3474,17 @@ pub(crate) struct LockSurfaceRender {
     #[allow(dead_code)]
     pub(crate) tree: NonNull<sys::wlr_scene_tree>,
     pub(crate) surface: *mut sys::wlr_surface,
+    /// Removes this entry when the lock surface goes. The runtime's, not a
+    /// run's.
+    pub(crate) watch: crate::backend::Registration,
+}
+
+/// The session lock that is held, and what tells of its end. The listeners are
+/// the runtime's and not a run's, as whether the session is locked is.
+pub(crate) struct SessionLockEntry {
+    raw: NonNull<sys::wlr_session_lock_v1>,
+    /// Its `unlock` and its `destroy`.
+    _watch: [crate::backend::Registration; 2],
 }
 
 /// One of the popups on a seat's popup grab.
@@ -3904,6 +3918,25 @@ pub struct Runtime {
     pub(crate) inner: Rc<RuntimeInner>,
 }
 
+impl Runtime {
+    /// Another handle on the runtime that `inner` is of.
+    ///
+    /// # Safety
+    ///
+    /// `inner` must come from [`Rc::as_ptr`] on a runtime's, which is still
+    /// there.
+    pub(crate) unsafe fn from_inner(inner: *const RuntimeInner) -> Runtime {
+        // SAFETY: the pointer is an `Rc`'s that is alive, per the contract, and
+        // the count taken here is the new handle's.
+        unsafe {
+            Rc::increment_strong_count(inner);
+            Runtime {
+                inner: Rc::from_raw(inner),
+            }
+        }
+    }
+}
+
 impl RuntimeInner {
     /// Forget one pending transient-seat request by its address, whatever the
     /// generation, or nothing if there is none: its client's object is going.
@@ -3911,6 +3944,32 @@ impl RuntimeInner {
         self.transient_seats
             .borrow_mut()
             .retain(|(a, _), _| *a != key);
+    }
+
+    /// Forget the output that the listener at `watch` is for, which is going.
+    pub(crate) fn forget_known_output(&self, watch: usize) {
+        self.known_outputs
+            .borrow_mut()
+            .retain(|_, entry| entry.listener_addr() != watch);
+    }
+
+    /// Forget the lock surface that the listener at `watch` is for, which is
+    /// going. wlroots owns and frees its scene tree itself, so this must never
+    /// destroy that.
+    pub(crate) fn forget_lock_surface(&self, watch: usize) {
+        self.lock_surface_trees
+            .borrow_mut()
+            .retain(|_, entry| entry.watch.listener_addr() != watch);
+    }
+
+    /// Forget the active lock, which is going: unlocked, or with its locker.
+    /// **Never** touches [`session_locked`](RuntimeInner::session_locked): only
+    /// [`Runtime::unlock_session`] ends that, so a locker that dies leaves the
+    /// session locked by construction. This is the security invariant.
+    pub(crate) fn forget_session_lock(&self) {
+        *self.session_lock.borrow_mut() = None;
+        self.lock_surface_trees.borrow_mut().clear();
+        self.session_locked_sent.set(false);
     }
 }
 
@@ -3970,7 +4029,8 @@ unsafe fn holds_a_subsurface_tree(node: *mut sys::wlr_scene_node) -> bool {
 }
 
 /// Whether wlroots can build a frame for `scene_output`: its output has a
-/// renderer and a size, and `swapchain`, when there is one, is of that size. It
+/// renderer and a size, `swapchain`, when there is one, is of that size, and
+/// there is no `transform` when the output has an image description. It
 /// dereferences the first unchecked and asserts the others.
 ///
 /// # Safety
@@ -3979,6 +4039,7 @@ unsafe fn holds_a_subsurface_tree(node: *mut sys::wlr_scene_node) -> bool {
 unsafe fn scene_output_can_render(
     scene_output: *mut sys::wlr_scene_output,
     swapchain: *const sys::wlr_swapchain,
+    transform: *const sys::wlr_color_transform,
 ) -> bool {
     // SAFETY: a live scene output's output is live, and the rest are plain
     // reads of what the caller guarantees.
@@ -3989,6 +4050,7 @@ unsafe fn scene_output_can_render(
             && size.0 > 0
             && size.1 > 0
             && (swapchain.is_null() || ((*swapchain).width, (*swapchain).height) == size)
+            && (transform.is_null() || (*output).image_description.is_null())
     }
 }
 
@@ -4058,6 +4120,7 @@ impl Runtime {
                 foreign_toplevel_observer: std::cell::Cell::new(None),
                 scene_buffer_outputs: RefCell::new(HashMap::new()),
                 scene_outputs: RefCell::new(HashMap::new()),
+                known_outputs: RefCell::new(HashMap::new()),
                 live_sources: RefCell::new(HashMap::new()),
                 pending_close: RefCell::new(Vec::new()),
                 pending_foreign_toplevel_destroys: RefCell::new(Vec::new()),
@@ -4130,7 +4193,7 @@ impl Runtime {
                 xwayland_surfaces: RefCell::new(HashMap::new()),
                 session_locked: std::cell::Cell::new(false),
                 session_lock: RefCell::new(None),
-                session_unlock_requested: std::cell::Cell::new(false),
+                unlock_untold: std::cell::Cell::new(false),
                 last_input_client: RefCell::new(None),
                 focus_before_popup: std::cell::Cell::new(None),
                 popups_with_grab: RefCell::new(HashSet::new()),
@@ -4865,7 +4928,7 @@ impl Runtime {
                 return Err(Error::Destroyed("wlr_scene_output"));
             }
             if sys::wlr_scene_output_needs_frame(scene_output)
-                && !scene_output_can_render(scene_output, std::ptr::null())
+                && !scene_output_can_render(scene_output, std::ptr::null(), std::ptr::null())
             {
                 return Err(Error::Operation("Runtime::commit_output"));
             }
@@ -7687,8 +7750,9 @@ impl Runtime {
     /// [`Error::Destroyed`] for an unknown or destroyed id.
     /// [`Error::Operation`] if wlroots rejected the commit — a genuine failure.
     /// Also, without calling wlroots, for a swapchain whose dimensions do not
-    /// match the output, and for an output without a renderer or a size, as
-    /// for [`commit_output`](Runtime::commit_output); a commit with nothing to
+    /// match the output, for a colour transform on an output that has an image
+    /// description, and for an output without a renderer or a size, as for
+    /// [`commit_output`](Runtime::commit_output); a commit with nothing to
     /// draw skips before any of that matters. It is also what a commit
     /// attempted while any
     /// mapping opened by
@@ -7712,7 +7776,9 @@ impl Runtime {
         // this call.
         unsafe {
             let needed = sys::wlr_scene_output_needs_frame(raw.as_ptr());
-            if needed && !scene_output_can_render(raw.as_ptr(), opts.swapchain) {
+            if needed
+                && !scene_output_can_render(raw.as_ptr(), opts.swapchain, opts.color_transform)
+            {
                 return Err(Error::Operation("Runtime::commit_scene_output"));
             }
             if !sys::wlr_scene_output_commit(raw.as_ptr(), &raw const opts) {
@@ -8324,6 +8390,10 @@ impl Runtime {
 
     /// Create the `zwp_pointer_constraints_v1` global, letting clients confine
     /// or lock the pointer to a region of a surface. Errors if called twice.
+    ///
+    /// Constraints end with the [`Backend::run_all`](crate::Backend::run_all)
+    /// that they were made in. The active one is deactivated then, and the
+    /// client has to make a new one to have the pointer again.
     pub fn create_pointer_constraints_manager(&self, display: &Display) -> Result<()> {
         if self.inner.pointer_constraints_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -8350,6 +8420,10 @@ impl Runtime {
     /// Create the `zwp_text_input_manager_v3` global. Apps bind it to declare
     /// an editable field; the crate relays their state to the bound
     /// input-method. Errors if called twice.
+    ///
+    /// A text input ends with the
+    /// [`Backend::run_all`](crate::Backend::run_all) that it was made in: what
+    /// the client does with it later is not heard, and it has to make a new one.
     pub fn create_text_input_manager(&self, display: &Display) -> Result<()> {
         if self.inner.text_input_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -8367,6 +8441,12 @@ impl Runtime {
     /// Create the `zwp_input_method_manager_v2` global. At most one client per
     /// seat is tracked (decision #3); a second is sent `unavailable`. Errors
     /// if called twice.
+    ///
+    /// Input methods do not carry over between runs. When the
+    /// [`Backend::run_all`](crate::Backend::run_all) that one was made in
+    /// returns, the keys that its grab holds are released, it is deactivated,
+    /// and it is sent `unavailable`; the client has to make a new one. The
+    /// handler is not told, as its run is over.
     pub fn create_input_method_manager(&self, display: &Display) -> Result<()> {
         if self.inner.input_method_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10129,9 +10209,14 @@ impl Runtime {
     /// [`Backend::run_all`](crate::Backend::run_all) being driven for the same
     /// `display`, which is what links the `new_lock` listener; a consumer that
     /// creates the manager and never runs takes no locks, exactly as for the
-    /// other manager globals. A lock is only followed in the run that it was
-    /// taken in: after that the session stays locked, as if the locker had
-    /// died, until the next one unlocks it.
+    /// other manager globals.
+    ///
+    /// A lock lasts for as long as its locker, not for a run: until it is gone
+    /// no other is let in, and an unlock counts whenever it comes. One that
+    /// comes between two runs is told to the next one's
+    /// [`session_lock_changed`](crate::SeatHandler::session_lock_changed). A
+    /// lock that a client asks for between two runs is not heard, and never
+    /// answered.
     pub fn create_session_lock_manager(&self, display: &Display) -> Result<()> {
         if self.inner.session_lock_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10773,7 +10858,11 @@ impl Runtime {
     }
 
     pub(crate) fn session_lock_ptr(&self) -> Option<NonNull<sys::wlr_session_lock_v1>> {
-        *self.inner.session_lock.borrow()
+        self.inner
+            .session_lock
+            .borrow()
+            .as_ref()
+            .map(|entry| entry.raw)
     }
 
     /// Set when the gesture of `kind` was last heard of, `None` for its end,
@@ -11211,11 +11300,20 @@ impl Runtime {
     /// focus away from whatever normal client had it. Called synchronously
     /// from `backend.rs`'s `on_new_session_lock` — the state change is applied
     /// here, immediately, not deferred behind the handler notification.
-    pub(crate) fn begin_session_lock(&self, lock: NonNull<sys::wlr_session_lock_v1>) {
+    ///
+    /// `watch` is the runtime's own listeners on the lock's `unlock` and
+    /// `destroy`.
+    pub(crate) fn begin_session_lock(
+        &self,
+        lock: NonNull<sys::wlr_session_lock_v1>,
+        watch: [crate::backend::Registration; 2],
+    ) {
         self.inner.session_locked.set(true);
-        self.inner.session_unlock_requested.set(false);
         self.inner.session_locked_sent.set(false);
-        *self.inner.session_lock.borrow_mut() = Some(lock);
+        *self.inner.session_lock.borrow_mut() = Some(SessionLockEntry {
+            raw: lock,
+            _watch: watch,
+        });
         // No normal client keeps keyboard focus across a lock. A popup or drag
         // grab would: it drops the clear below, and the lock surface's enter.
         self.end_explicit_grabs();
@@ -11324,31 +11422,24 @@ impl Runtime {
     }
 
     /// Record a lock surface's scene tree, keyed by the output it covers, so
-    /// the coverage check can find it and the destroy path can drop it. Called
-    /// from `on_session_lock_new_surface` after the tree is created in
-    /// [`Band::Lock`].
+    /// the coverage check can find it. Called from `follow_lock_surface` after
+    /// the tree is created in [`Band::Lock`]. `watch` is the runtime's own
+    /// listener on the lock surface's `destroy`.
     pub(crate) fn record_lock_surface(
         &self,
         output: *mut sys::wlr_output,
         tree: NonNull<sys::wlr_scene_tree>,
         surface: *mut sys::wlr_surface,
+        watch: crate::backend::Registration,
     ) {
-        self.inner
-            .lock_surface_trees
-            .borrow_mut()
-            .insert(output as usize, LockSurfaceRender { tree, surface });
-    }
-
-    /// Drop the lock surface covering `output` from the tree map. Called from
-    /// `on_session_lock_surface_destroy` before wlroots frees the tree. Only
-    /// removes this crate's reference — wlroots owns and frees the subsurface
-    /// tree itself when the surface dies, so this must never call
-    /// `wlr_scene_node_destroy` on it.
-    pub(crate) fn forget_lock_surface(&self, output: *mut sys::wlr_output) {
-        self.inner
-            .lock_surface_trees
-            .borrow_mut()
-            .remove(&(output as usize));
+        self.inner.lock_surface_trees.borrow_mut().insert(
+            output as usize,
+            LockSurfaceRender {
+                tree,
+                surface,
+                watch,
+            },
+        );
     }
 
     /// Whether every live output is covered by a lock surface whose underlying
@@ -11356,21 +11447,25 @@ impl Runtime {
     /// precondition for sending the protocol's `locked` event. `false` when
     /// there are no live outputs — sending `locked` with nothing on screen
     /// would be a security hole, so an empty output set never satisfies it.
+    ///
+    /// The outputs are those of every run so far, as each announces only the
+    /// new ones. One that comes between two runs is announced to nobody, so it
+    /// shows nothing that would have to be covered.
     pub(crate) fn all_outputs_lock_covered(&self) -> bool {
-        let outputs = self.inner.outputs.borrow();
+        let outputs = self.inner.known_outputs.borrow();
         if outputs.is_empty() {
             return false;
         }
         let trees = self.inner.lock_surface_trees.borrow();
-        for out in outputs.values() {
+        for out in outputs.keys() {
             match trees.get(&(out.as_ptr() as usize)) {
                 Some(entry) => {
                     if entry.surface.is_null() {
                         return false;
                     }
                     // SAFETY: the surface is live while its lock surface is —
-                    // the per-surface destroy listener removes this entry
-                    // before wlroots frees the surface — so reading `mapped`
+                    // the entry's own watch removes it before wlroots frees
+                    // the surface, in a run or not — so reading `mapped`
                     // is sound. `mapped` is wlroots' own flag, true once the
                     // client has committed a buffer.
                     if !unsafe { (*entry.surface).mapped } {
@@ -11398,44 +11493,33 @@ impl Runtime {
             return;
         };
         // SAFETY: `lock` is the active lock recorded by `begin_session_lock`
-        // and cleared by `on_session_lock_destroy` before wlroots frees it, so
+        // and cleared by its own watch before wlroots frees it, so
         // it is live here. `wlr_session_lock_v1_send_locked` is exactly the
         // call the protocol requires once every output is covered.
         unsafe { sys::wlr_session_lock_v1_send_locked(lock.as_ptr()) };
         self.inner.session_locked_sent.set(true);
     }
 
-    /// Handle a **genuine** unlock request from the active locker: record that
-    /// an unlock was asked for (so a following lock `destroy` completes the
-    /// teardown instead of staying locked), drop the lock surfaces, and leave
-    /// the session unlocked. Called synchronously from
-    /// `on_session_unlock`; the `session_lock_changed(false)` handler
-    /// notification is emitted separately by the caller.
+    /// Handle a **genuine** unlock request from the active locker: drop the lock
+    /// surfaces, and leave the session unlocked. Called synchronously from
+    /// `on_watched_session_unlock`, in a run or not. The handler is told by
+    /// whoever [`take_untold_unlock`](Runtime::take_untold_unlock) answers.
     pub(crate) fn unlock_session(&self) {
-        self.inner.session_unlock_requested.set(true);
+        self.inner.unlock_untold.set(true);
         self.inner.lock_surface_trees.borrow_mut().clear();
         self.inner.session_locked.set(false);
         self.inner.session_locked_sent.set(false);
         // Genuine unlock: the outputs are about to show normal content again,
         // so the opaque cover must go. A locker *dying* never reaches here
-        // (`take_lock_destroy_was_unlocked` keeps the session locked), so the
-        // fill correctly survives a crash.
+        // (`forget_session_lock` keeps the session locked), so the fill
+        // correctly survives a crash.
         self.remove_lock_fill();
     }
 
-    /// Common cleanup when the active `wlr_session_lock_v1` is destroyed: clear
-    /// the lock pointer, drop any remaining surface trees, and reset the
-    /// send-once flag. Returns whether an unlock had been requested first —
-    /// `true` means a genuine unlock already ran and the caller completes the
-    /// teardown; `false` means the locker died without unlocking and the
-    /// caller must **keep the session locked** (the security invariant). This
-    /// method never touches [`session_locked`](RuntimeInner::session_locked),
-    /// so the stay-locked path is preserved by construction.
-    pub(crate) fn take_lock_destroy_was_unlocked(&self) -> bool {
-        *self.inner.session_lock.borrow_mut() = None;
-        self.inner.lock_surface_trees.borrow_mut().clear();
-        self.inner.session_locked_sent.set(false);
-        self.inner.session_unlock_requested.replace(false)
+    /// Whether the session was unlocked since the handler was last told so. The
+    /// caller is to tell it now.
+    pub(crate) fn take_untold_unlock(&self) -> bool {
+        self.inner.unlock_untold.take()
     }
 
     /// Give the keyboard focus to a lock surface's underlying `wlr_surface`.
@@ -11737,6 +11821,11 @@ impl Runtime {
     /// called `create_seat`, e.g.); nothing was consumed, so keep the id
     /// and retry after creating the seat.
     ///
+    /// A client that a global filter keeps from seeing the seat cannot be told
+    /// its name. It is refused, as by
+    /// [`destroy_transient_seat`](Runtime::destroy_transient_seat), and that is
+    /// [`TransientSeatAnswer::Answered`] too.
+    ///
     /// Answering consumes the entry, and the id misses from then on, as it does
     /// once the client has destroyed the request, in a run or between two.
     ///
@@ -11755,6 +11844,29 @@ impl Runtime {
         let Some(seat) = self.seat_ptr() else {
             return TransientSeatAnswer::NoSeatYet;
         };
+        // SAFETY: the request and the seat are live, as below, and so are the
+        // object's client and the seat's global.
+        let name = unsafe {
+            use sys::wayland_sys::ffi_dispatch;
+            #[allow(unused_imports)]
+            use sys::wayland_sys::server::*;
+            let client = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_resource_get_client,
+                (*raw.as_ptr()).resource.cast()
+            );
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_global_get_name,
+                (*seat.as_ptr()).global.cast(),
+                client
+            )
+        };
+        // wlroots asserts that it is not.
+        if name == 0 {
+            self.destroy_transient_seat(id);
+            return TransientSeatAnswer::Answered;
+        }
         self.inner
             .transient_seats
             .borrow_mut()
@@ -12069,19 +12181,22 @@ impl Runtime {
     }
 
     /// Forget the client objects that this runtime names by address and that
-    /// only the listeners of a run watch: the session lock and its surfaces,
-    /// the active pointer constraint, the icon of a drag, the text inputs and
-    /// the input method. A keyboard still counts, but is not read any more.
+    /// only the listeners of a run watch: the active pointer constraint, the
+    /// icon of a drag, the text inputs and the input method. A keyboard still
+    /// counts, but is not read any more. **Not** the session lock, which has a
+    /// watch of its own: to forget one that is alive would let another client
+    /// take it over and unlock the session.
     ///
     /// Called by `backend.rs`'s `run_inner` when it returns, on every exit
     /// path, while its `Session` is still there. The event loop can free any of
     /// them before the next run, or in it, as none is announced a second time.
     /// The input method's entries also hold listeners that name the `Session`.
     ///
-    /// The session stays locked, as when a locker dies: only the next one can
-    /// unlock it.
+    /// The input method is let go of as when it loses its seat: its keys are
+    /// released, it is deactivated, and it is told that it is `unavailable`,
+    /// which leaves its object inert. It would otherwise wait for keys while
+    /// the next run lets another client have its place.
     pub(crate) fn forget_run_objects(&self) {
-        self.take_lock_destroy_was_unlocked();
         if let Some(constraint) = self.inner.active_constraint.take() {
             // SAFETY: live, as its destroy listener, which is still linked,
             // takes it from the cell first. This may destroy a one-shot one.
@@ -12091,7 +12206,21 @@ impl Runtime {
         for node in popups.into_values().filter_map(|popup| popup.node) {
             self.destroy_node(node);
         }
-        drop(self.inner.input_method.borrow_mut().take());
+        crate::backend::release_input_method_keys(self);
+        if self.input_method_active()
+            && let Some(activation) = ImeActivation::of(self)
+        {
+            activation.deactivate();
+        }
+        let input_method = self.inner.input_method.borrow_mut().take();
+        if let Some(entry) = input_method {
+            let raw = entry.raw;
+            // Its listeners first: they are not to hear of what follows.
+            drop(entry);
+            // SAFETY: live, as its destroy listener, linked until just now,
+            // takes the entry out first.
+            unsafe { ImeActivation::refuse(raw.as_ptr()) };
+        }
         self.inner.text_inputs.borrow_mut().clear();
         *self.inner.drag_icon_tree.borrow_mut() = None;
         for keyboard in self.inner.keyboards.borrow_mut().iter_mut() {
@@ -12231,8 +12360,11 @@ impl Runtime {
     /// stale row is itself torn down with that call's `Session`. Without this, a
     /// consumer who kept a `Runtime` clone could resolve a stale id and hand
     /// wlroots memory it had already freed.
+    ///
+    /// The grab of one that is left is over with the run, and ends in the next.
     pub(crate) fn clear_popups(&self) {
         self.inner.popups.borrow_mut().clear();
+        self.inner.popups_with_grab.borrow_mut().clear();
     }
 
     /// Borrow the popup `id` names, for as long as the borrow lasts.
@@ -12485,6 +12617,23 @@ impl Runtime {
     /// told, mirroring [`record_toplevel`](Runtime::record_toplevel).
     pub(crate) fn record_output(&self, id: OutputId, raw: NonNull<sys::wlr_output>) {
         self.inner.outputs.borrow_mut().insert(id, raw);
+    }
+
+    /// Count `raw` among the outputs that a session lock has to cover, until
+    /// `watch`, the runtime's own listener on its `destroy`, fires.
+    pub(crate) fn record_known_output(
+        &self,
+        raw: NonNull<sys::wlr_output>,
+        watch: crate::backend::Registration,
+    ) {
+        self.inner.known_outputs.borrow_mut().insert(raw, watch);
+    }
+
+    /// Debug accessor: the live outputs that were announced to this runtime.
+    #[doc(hidden)]
+    pub fn rt_debug_known_outputs(&self) -> Vec<*mut sys::wlr_output> {
+        let known = self.inner.known_outputs.borrow();
+        known.keys().map(|output| output.as_ptr()).collect()
     }
 
     /// Remove `id` from the output table. Called from `on_output_destroy`
@@ -16190,53 +16339,292 @@ mod tests {
         assert!(rt.has_keyboard(), "the seat still has one");
     }
 
-    /// The input method's listeners go with the run that they name, and so does
-    /// what they watch. A popup that was on screen leaves it.
+    /// One request or event as it goes over the wire.
+    fn wire(object: u32, opcode: u32, args: &[u32]) -> Vec<u32> {
+        let size = 8 + 4 * u32::try_from(args.len()).expect("small");
+        [&[object, size << 16 | opcode], args].concat()
+    }
+
+    /// The object, the opcode and the arguments of each message in `words`.
+    fn unwire(words: &[u32]) -> Vec<(u32, u32, &[u32])> {
+        let (mut messages, mut at) = (Vec::new(), 0);
+        while at < words.len() {
+            let len = (words[at + 1] >> 18) as usize;
+            let args = &words[at + 2..at + len];
+            messages.push((words[at], words[at + 1] & 0xffff, args));
+            at += len;
+        }
+        messages
+    }
+
+    /// An input method that outlives its run lets go of its keys, is
+    /// deactivated and told that it is over, and a run later there is place for
+    /// another. Its popups' nodes go too. wlroots asserts that none of the
+    /// listeners is left. The client is a bare socket, as the bindings for this
+    /// protocol are not among the test dependencies.
     #[test]
-    fn the_input_method_is_forgotten_with_its_run() {
-        use crate::backend::Registration;
+    fn the_input_method_is_let_go_of_with_its_run() {
         use crate::test_support::Scratch;
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        /// Holds a key for the grab, and has a text input active, at the end.
+        struct App(Runtime);
+        impl crate::OutputHandler for App {}
+        impl crate::ToplevelHandler for App {}
+        impl crate::SeatHandler for App {}
+        impl crate::FdHandler for App {}
+        impl crate::LoopHandler for App {
+            fn should_stop(&mut self) -> bool {
+                if let Some(entry) = self.0.inner.input_method.borrow_mut().as_mut() {
+                    entry.grab_keys = vec![30];
+                    entry.focused_text_input = Some(1);
+                }
+                false
+            }
+        }
 
         let _guard = crate::test_support::test_display_guard();
-        let rt = headless_runtime();
+        let display = crate::Display::new().expect("display");
+        let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
+        let rt = Runtime::new().expect("runtime");
+        rt.init_graphics(&display, &backend).expect("graphics");
+        rt.create_seat(&display, "seat0").expect("seat");
+        rt.create_input_method_manager(&display).expect("manager");
+        let run = || {
+            backend
+                .run_all(&display, &mut App(rt.clone()), &rt, crate::Until::Turns(5))
+                .expect("run_all");
+        };
+
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        client.set_nonblocking(true).expect("nonblocking");
+        // SAFETY: the display is live, and libwayland takes over the socket.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_create,
+                display.as_ptr().cast(),
+                server.into_raw_fd()
+            );
+        }
+        let send = |messages: &[Vec<u32>]| {
+            let bytes: Vec<u8> = messages
+                .concat()
+                .iter()
+                .flat_map(|w| w.to_ne_bytes())
+                .collect();
+            (&client).write_all(&bytes).expect("send");
+        };
+        let receive = || {
+            let mut bytes = vec![0; 1 << 16];
+            let len = client
+                .try_clone()
+                .expect("clone")
+                .read(&mut bytes)
+                .unwrap_or(0);
+            bytes[..len]
+                .chunks(4)
+                .map(|w| u32::from_ne_bytes(w.try_into().expect("whole words")))
+                .collect::<Vec<u32>>()
+        };
+
+        const REGISTRY: u32 = 2;
+        const SEAT: u32 = 3;
+        const MANAGER: u32 = 4;
+        const METHOD: u32 = 5;
+        const GRAB: u32 = 6;
+        send(&[wire(1, 1, &[REGISTRY])]);
+        run();
+        let globals = receive();
+        let bind = |interface: &str, id: u32| {
+            for (_, _, args) in unwire(&globals) {
+                let name: Vec<u8> = args[2..args.len() - 1]
+                    .iter()
+                    .flat_map(|w| w.to_ne_bytes())
+                    .take(interface.len())
+                    .collect();
+                if args[1] as usize == interface.len() + 1 && name == interface.as_bytes() {
+                    let named = &args[..args.len() - 1];
+                    return wire(REGISTRY, 0, &[named, &[1, id]].concat());
+                }
+            }
+            panic!("no {interface}");
+        };
+        send(&[
+            bind("wl_seat", SEAT),
+            bind("zwp_input_method_manager_v2", MANAGER),
+            wire(MANAGER, 0, &[SEAT, METHOD]),
+            wire(METHOD, 5, &[GRAB]),
+        ]);
+
         let node = rt.create_tree_in_band(Band::Top).expect("tree");
-        let raw = Scratch::<sys::wlr_input_method_v2>::new(|_| {}, |_| {});
         let popup = Scratch::<sys::wlr_input_popup_surface_v2>::new(|_| {}, |_| {});
         let fired = std::cell::Cell::new(false);
-        // SAFETY: zeroed scratch objects, whose signals are initialised before
-        // they are linked to. The objects and the flag outlive the listeners,
-        // which are to go before the signals are emitted.
+        // SAFETY: a zeroed scratch object, whose signal is initialised before it
+        // is linked to. It and the flag outlive the listener.
         unsafe {
-            let destroy = &raw mut (*raw.ptr).events.destroy;
-            let popup_destroy = &raw mut (*popup.ptr).events.destroy;
+            let destroy = &raw mut (*popup.ptr).events.destroy;
             sys::wl_signal_init(destroy);
-            sys::wl_signal_init(popup_destroy);
-            *rt.inner.input_method.borrow_mut() = Some(InputMethodEntry {
-                raw: NonNull::new(raw.ptr).expect("allocated"),
-                focused_text_input: None,
-                keyboard_grab: None,
-                keyboard_grab_destroy: None,
-                grab_keys: Vec::new(),
-                _listeners: vec![Registration::link_flag(destroy, &fired)],
-            });
             rt.inner.input_method_popups.borrow_mut().insert(
                 1,
                 InputPopupEntry {
                     raw: NonNull::new(popup.ptr).expect("allocated"),
                     node: Some(node),
-                    _destroy: Registration::link_flag(popup_destroy, &fired),
+                    _destroy: crate::backend::Registration::link_flag(destroy, &fired),
                 },
             );
-
-            rt.forget_run_objects();
-
+            run();
             sys::wl_signal_emit_mutable(destroy, std::ptr::null_mut());
-            sys::wl_signal_emit_mutable(popup_destroy, std::ptr::null_mut());
         }
         assert!(!fired.get(), "nothing listens any more");
-        assert!(rt.inner.input_method.borrow().is_none());
         assert_eq!(rt.rt_debug_input_popup_count(), 0);
         assert_eq!(rt.node_position(node), None, "the node is gone");
+        assert!(rt.inner.input_method.borrow().is_none());
+
+        display.flush_clients().expect("not in a handler");
+        let events = receive();
+        let events: Vec<_> = unwire(&events)
+            .into_iter()
+            .filter(|(object, ..)| [METHOD, GRAB].contains(object))
+            .map(|(object, opcode, args)| (object, opcode, args.last().copied()))
+            .collect();
+        // `key` with a state, `deactivate`, `done` and `unavailable`.
+        let end = [
+            (GRAB, 1, Some(0)),
+            (METHOD, 1, None),
+            (METHOD, 5, None),
+            (METHOD, 6, None),
+        ];
+        assert_eq!(events, end);
+
+        // Its object is still the client's to use, and is inert.
+        send(&[wire(METHOD, 3, &[0]), wire(MANAGER, 0, &[SEAT, GRAB + 1])]);
+        run();
+        display.flush_clients().expect("not in a handler");
+        let events = receive();
+        let events = unwire(&events);
+        assert!(events.iter().all(|(object, ..)| *object != 1), "{events:?}");
+        assert!(
+            events.contains(&(GRAB + 1, 1, &[])),
+            "the next was let in, and ended with its run: {events:?}"
+        );
+    }
+
+    /// wlroots asserts that the client can be told the name of the seat.
+    #[test]
+    fn a_transient_seat_is_refused_to_a_client_that_is_not_let_see_the_seat() {
+        use crate::test_support::Scratch;
+        use std::os::fd::IntoRawFd;
+        use sys::wayland_sys::common::{wl_interface, wl_message};
+        use sys::wayland_sys::ffi_dispatch;
+        #[allow(unused_imports)]
+        use sys::wayland_sys::server::*;
+
+        unsafe extern "C" fn hide(
+            _: *const wl_client,
+            _: *const wl_global,
+            _: *mut std::ffi::c_void,
+        ) -> bool {
+            false
+        }
+
+        let _guard = crate::test_support::test_display_guard();
+        let display = crate::Display::new().expect("display");
+        let rt = Runtime::new().expect("runtime");
+        rt.create_seat(&display, "seat0").expect("seat");
+
+        // As `ext_transient_seat_v1`.
+        let event =
+            |name: &'static std::ffi::CStr, signature: &'static std::ffi::CStr| wl_message {
+                name: name.as_ptr(),
+                signature: signature.as_ptr(),
+                types: std::ptr::null(),
+            };
+        let events = [event(c"ready", c"u"), event(c"denied", c"")];
+        let interface = wl_interface {
+            name: c"wlr_test_seat".as_ptr(),
+            version: 1,
+            request_count: 0,
+            requests: std::ptr::null(),
+            event_count: 2,
+            events: events.as_ptr(),
+        };
+        let (server, client_end) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let request = Scratch::<sys::wlr_transient_seat_v1>::new(|_| {}, |_| {});
+        // SAFETY: the display is live and libwayland takes over the socket; the
+        // client and the interface outlive the resource, which goes with its
+        // client. Of the live, zeroed request only the resource is read.
+        unsafe {
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_display_set_global_filter,
+                display.as_ptr().cast(),
+                hide,
+                std::ptr::null_mut()
+            );
+            let client = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_create,
+                display.as_ptr().cast(),
+                server.into_raw_fd()
+            );
+            let resource = ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_resource_create,
+                client,
+                &raw const interface,
+                1,
+                0
+            );
+            (*request.ptr).resource = resource.cast();
+            let raw = NonNull::new(request.ptr).expect("allocated");
+            let id = rt.record_transient_seat(raw, None);
+            assert_eq!(rt.ready_transient_seat(id), TransientSeatAnswer::Answered);
+            assert_eq!(rt.ready_transient_seat(id), TransientSeatAnswer::Unknown);
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_flush,
+                client
+            );
+            ffi_dispatch!(
+                sys::wayland_sys::server::wayland_server_handle(),
+                wl_client_destroy,
+                client
+            );
+        }
+        let mut sent = Vec::new();
+        std::io::Read::read_to_end(&mut { client_end }, &mut sent).expect("read the events");
+        assert_eq!(sent.len(), 8, "one event without arguments: denied");
+    }
+
+    /// The runtime's own watches hear of what goes when no run is there.
+    #[test]
+    fn an_output_that_is_gone_has_not_to_be_covered_by_a_lock() {
+        use crate::test_support::Scratch;
+
+        let rt = Runtime::new().expect("runtime");
+        let outputs = [(); 2].map(|()| Scratch::<sys::wlr_output>::new(|_| {}, |_| {}));
+        assert!(!rt.all_outputs_lock_covered(), "none is known");
+        // SAFETY: zeroed scratch objects, whose signal is initialised before it
+        // is linked to, and which outlive the listeners.
+        unsafe {
+            for output in &outputs {
+                let destroy = &raw mut (*output.ptr).events.destroy;
+                sys::wl_signal_init(destroy);
+                crate::backend::watch_output(&rt, NonNull::new(output.ptr).expect("allocated"));
+            }
+            assert_eq!(rt.inner.known_outputs.borrow().len(), 2);
+            let gone = &raw mut (*outputs[0].ptr).events.destroy;
+            sys::wl_signal_emit_mutable(gone, std::ptr::null_mut());
+        }
+        let known: Vec<_> = rt.inner.known_outputs.borrow().keys().copied().collect();
+        assert_eq!(known, [NonNull::new(outputs[1].ptr).expect("allocated")]);
+        assert!(!rt.all_outputs_lock_covered());
+        drop(rt);
     }
 
     /// A scene output needs a renderer, a size and a swapchain of that size.
@@ -16266,7 +16654,7 @@ mod tests {
                     ((*swapchain).width, (*swapchain).height) = size;
                     swapchain.cast_const()
                 });
-                scene_output_can_render(scene_output, of)
+                scene_output_can_render(scene_output, of, std::ptr::null())
             };
             assert!(can(true, (8, 6), None));
             assert!(can(true, (8, 6), Some((8, 6))));
@@ -16274,6 +16662,17 @@ mod tests {
             assert!(!can(true, (0, 6), None));
             assert!(!can(true, (8, 0), None));
             assert!(!can(true, (8, 6), Some((6, 8))));
+
+            // The transform is compared with null and no more.
+            ((*output).width, (*output).height) = (8, 6);
+            (*output).renderer = NonNull::dangling().as_ptr();
+            let transform = NonNull::dangling().as_ptr();
+            let can =
+                |transform| scene_output_can_render(scene_output, std::ptr::null(), transform);
+            assert!(can(transform));
+            (*output).image_description = NonNull::dangling().as_ptr();
+            assert!(!can(transform));
+            assert!(can(std::ptr::null_mut()));
         }
     }
 
@@ -18774,8 +19173,12 @@ mod tests {
         let window = PopupParent::Toplevel(ToplevelId::dangling_for_test());
         let a = record_scratch_popup(&rt, window, false);
         record_scratch_popup(&rt, PopupParent::Popup(a), false);
+        let raw = rt.popup_raw(a).expect("recorded");
+        rt.inner.popups_with_grab.borrow_mut().insert(raw);
 
         rt.clear_popups();
+        // By address, which a popup of a later run may have.
+        assert!(rt.inner.popups_with_grab.borrow().is_empty());
         assert!(rt.popups_of(window).is_empty());
         assert!(rt.popup(a).is_none());
     }
