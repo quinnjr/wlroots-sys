@@ -71,9 +71,8 @@ milestone = "M13"
 
 [[waived]]
 symbol    = "wlr_backend_destroy"
-reason    = "not-yet"
-note      = "Backend-specific construction and the interfaces milestone."
-milestone = "M13"
+reason    = "internal"
+note      = "wlroots destroys an autocreated backend with its event loop, so a call from the crate would be a double free; only a test stands in for wlroots here."
 
 [[waived]]
 symbol    = "wlr_backend_finish"
