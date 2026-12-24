@@ -542,6 +542,20 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## 0.20.41 — a lost backend, and outputs that move or go
+
+### New
+
+- `Runtime::warp_cursor` moves the cursor to a point of the layout, or the nearest one on an output. Use it to take the cursor along when you move outputs. It announces no motion and leaves the pointer focus as it is until the next one.
+- `Runtime::remove_from_layout` takes an output out of the layout, as for one that the user disabled: the pointer can't get there and nothing is captured of it. `set_output_position` puts it back. Clients of the output manager are still given a place for it, which one that enables it without a place then asks for. wlroots takes away its `wl_output` global meanwhile, so don't use it for an output that is only powered off.
+
+### Fixed
+
+- Losing the backend aborted the process, for example when seatd stopped or the primary GPU went away. A run now ends with `Error::Destroyed`, as documented.
+- A click in an X11 window was lost or landed elsewhere if the pointer had got there in a single step after the window had moved. Such a window is now always told where the pointer is, if need be with one more motion that is 1/256 of a pixel off.
+
+No public signatures changed.
+
 ## 0.20.40 — no aborts from safe calls, and a session lock that hides the desktop
 
 ### Changed behaviour
