@@ -71,15 +71,16 @@ jobs:
           RUSTFLAGS: -D warnings
 
       # `render/sync.rs` is only exercised where a DRM render node exists; ten
-      # of the twelve tests self-skip otherwise, which is indistinguishable
+      # of the twelve tests self-skip otherwise, as do two of
+      # `renderer_switch.rs`, which is indistinguishable
       # from passing. Where the node *is* present, demand it — so losing it
       # fails the job instead of quietly halving the suite.
-      - name: Explicit-sync tests, if this runner has a render node
+      - name: Explicit-sync and OpenGL tests, if this runner has a render node
         run: |
           if [ -e /dev/dri/renderD128 ]; then
-            WLR_REQUIRE_DRM=1 cargo test -p wlr --test render_sync
+            WLR_REQUIRE_DRM=1 cargo test -p wlr --test render_sync --test renderer_switch
           else
-            echo "::warning::no /dev/dri render node; render/sync.rs is unexercised on this runner"
+            echo "::warning::no /dev/dri render node; render/sync.rs and a switch from OpenGL are unexercised on this runner"
           fi
 
       # Workspace-wide, so this already builds and tests `wlr` alongside

@@ -130,6 +130,33 @@ fn lose(runtime: &Runtime, output: OutputId) {
     }
 }
 
+/// Counts the renderer among [`DESTROYED`] when it is destroyed.
+fn watch_destruction(renderer: *mut sys::wlr_renderer) {
+    unsafe extern "C" fn destroyed(listener: *mut sys::wl_listener, _: *mut std::ffi::c_void) {
+        DESTROYED.set(DESTROYED.get() + 1);
+        // SAFETY: the box below, linked once. wlroots wants the list empty.
+        unsafe {
+            let link = &raw const (*listener).link;
+            let (prev, next) = ((*link).prev, (*link).next);
+            (*prev).next = next;
+            (*next).prev = prev;
+            drop(Box::from_raw(listener));
+        }
+    }
+    // SAFETY: the renderer is live, and the listener until it is called.
+    unsafe {
+        let listener = Box::new(sys::wl_listener {
+            link: std::mem::zeroed(),
+            notify: destroyed,
+        });
+        sys::wl_signal_add(&raw mut (*renderer).events.destroy, Box::into_raw(listener));
+    }
+}
+
+thread_local! {
+    static DESTROYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type Step = Box<dyn FnOnce(&mut App)>;
 
 struct App {
@@ -604,6 +631,10 @@ fn add_borrowed_buffer(runtime: &Runtime) {
     let root = runtime.scene_root_node().expect("graphics");
     let node = runtime.create_scene_buffer(root, Some(&buffer));
     let node = node.expect("a buffer node");
+    // Something to see if it stops being opaque.
+    let behind = runtime.add_rect(32, 32, [1.0; 4]).expect("rect");
+    runtime.set_rect_position(behind, 500, 300);
+    runtime.lower_rect_to_bottom(behind);
     let placed = runtime.set_node_position(node, 500, 300);
     placed.expect("a live node");
 }
@@ -678,6 +709,7 @@ fn windows_of_idle_clients_look_the_same_after_two_switches() {
     for _ in 0..2 {
         app.step(|app| {
             let old = renderer_of(&app.runtime, app.outputs[0]);
+            watch_destruction(old);
             app.replace(RendererChoice::Pixman);
             assert_eq!(
                 renderer_of(&app.runtime, app.outputs[0]),
@@ -689,6 +721,7 @@ fn windows_of_idle_clients_look_the_same_after_two_switches() {
     compositor.run(&mut app);
 
     assert_eq!(app.replaced, [RendererKind::Pixman; 2]);
+    assert_eq!(DESTROYED.get(), 2, "nothing is left of the old ones");
     assert_eq!(app.shots.len(), 3);
     for shot in 0..3 {
         assert_decorated(&app, shot);
@@ -1094,8 +1127,11 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
             }
             app.opengl = Some(opengl);
             app.step(|app| {
-                // SAFETY: the node is live.
+                // SAFETY: both nodes are live. A move has the scene find out anew
+                // what is hidden behind it.
                 unsafe {
+                    let borrowed = buffer_node(app, 510.0, 310.0);
+                    sys::wlr_scene_node_set_position(&raw mut (*borrowed).node, 510, 300);
                     sys::wlr_scene_buffer_set_opacity(buffer_node(app, 110.0, 110.0), 0.5);
                 }
             });
@@ -1116,6 +1152,9 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
     // copy.
     let borrowed = if lost { BLACK } else { PINK };
     assert_eq!(switched.at(510, 310), borrowed);
+    if !lost {
+        assert_eq!(faded.at(515, 310), PINK, "opaque wherever it is");
+    }
     // What the client left in the bytes that its format has no use for would show
     // what is behind.
     let window = switched.at(110, 110);
