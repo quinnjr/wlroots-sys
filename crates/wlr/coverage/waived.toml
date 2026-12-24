@@ -1369,11 +1369,6 @@ symbol    = "wlr_output_layout_output_coords"
 reason    = "internal"
 note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
 
-[[waived]]
-symbol    = "wlr_output_layout_remove"
-reason    = "internal"
-note      = "outputs leave the layout via display teardown only; per-output removal is never needed (see layout docs)."
-
 
 
 [[waived]]

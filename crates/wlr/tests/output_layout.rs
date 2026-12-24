@@ -268,3 +268,79 @@ fn the_cursor_goes_where_it_is_told_within_the_outputs() {
     let _ = backend.run_all(&display, &mut app, &runtime, wlr::Until::Turns(12));
     assert_eq!(app.outputs.len(), 2);
 }
+
+/// The pointer does not get to an output that was taken out of the layout, and
+/// one that is put back is shown where it is again, wherever it goes then.
+///
+/// Mutation checks: leave it in the layout; do not link its scene output again.
+#[test]
+fn an_output_that_is_out_of_the_layout_is_not_there_until_it_is_put_back() {
+    let _serial = common::headless_guard();
+    headless_env_two_outputs();
+    struct App {
+        runtime: wlr::Runtime,
+        outputs: Vec<wlr::OutputId>,
+        turns: u32,
+    }
+    impl wlr::OutputHandler for App {
+        fn new_output(&mut self, output: &wlr::Output<'_>) {
+            let _ = output.enable_with_preferred_mode();
+            self.runtime.init_output(output).expect("in the layout");
+            self.outputs.push(output.id());
+        }
+    }
+    impl wlr::ToplevelHandler for App {}
+    impl wlr::SeatHandler for App {}
+    impl wlr::FdHandler for App {}
+    impl wlr::LoopHandler for App {
+        fn should_stop(&mut self) -> bool {
+            self.turns += 1;
+            if self.outputs.len() < 2 {
+                return self.turns > 8;
+            }
+            let (runtime, [first, second]) = (&self.runtime, [self.outputs[0], self.outputs[1]]);
+            runtime.set_output_position(first, 0, 0).expect("moved");
+            let (_, _, width, _) = runtime.output_layout_box(first).expect("a box");
+            runtime
+                .set_output_position(second, width, 0)
+                .expect("moved");
+            let shown_at = || {
+                let output = runtime.scene_output(second).expect("in the scene");
+                runtime.scene_output_position(output).expect("live")
+            };
+            let right = (f64::from(width) + 30.0, 40.0);
+            for x in [width, width + 100] {
+                runtime.warp_cursor(right.0, right.1);
+                assert_eq!(runtime.pointer_position(), right);
+                for _ in 0..2 {
+                    runtime.remove_from_layout(second, 7, 7).expect("known");
+                    assert_eq!(runtime.output_layout_box(second), None);
+                }
+                runtime.warp_cursor(right.0, right.1);
+                assert!(runtime.pointer_position().0 < f64::from(width));
+                runtime.set_output_position(second, x, 0).expect("back");
+                assert_eq!(runtime.output_layout_box(second).expect("a box").0, x);
+                assert_eq!(shown_at(), (x, 0));
+                runtime
+                    .set_output_position(second, width, 0)
+                    .expect("moved");
+                assert_eq!(shown_at(), (width, 0), "it still follows");
+            }
+            true
+        }
+    }
+    let display = wlr::Display::new().expect("display");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_seat(&display, "seat0").expect("seat");
+    let mut app = App {
+        runtime: runtime.clone(),
+        outputs: Vec::new(),
+        turns: 0,
+    };
+    let _ = backend.run_all(&display, &mut app, &runtime, wlr::Until::Turns(12));
+    assert_eq!(app.outputs.len(), 2);
+    let gone = app.outputs[0];
+    assert!(runtime.remove_from_layout(gone, 0, 0).is_none(), "stale");
+}

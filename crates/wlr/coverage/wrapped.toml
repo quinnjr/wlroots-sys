@@ -779,6 +779,11 @@ module = "runtime"
 item   = "Runtime::output_layout_box"
 
 [[wrapped]]
+symbol = "wlr_output_layout_remove"
+module = "runtime"
+item   = "Runtime::remove_from_layout"
+
+[[wrapped]]
 symbol = "wlr_output_preferred_mode"
 module = "output"
 item   = "Output::enable_with_preferred_mode"

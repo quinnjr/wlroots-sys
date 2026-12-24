@@ -8306,7 +8306,11 @@ unsafe fn handle_output_configuration<S: Handlers>(
                     let x = (*head).state.x;
                     let y = (*head).state.y;
                     let id = OutputId(ensure_id_raw(&raw mut (*output).addons));
-                    runtime.set_output_position(id, x, y);
+                    if !(*output).enabled && runtime.is_out_of_layout(id) {
+                        runtime.remove_from_layout(id, x, y);
+                    } else {
+                        runtime.set_output_position(id, x, y);
+                    }
 
                     // Read the resulting state back off the committed output.
                     // Owned copies only — the `name` string is cloned, nothing
