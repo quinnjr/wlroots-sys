@@ -71,9 +71,8 @@ milestone = "M13"
 
 [[waived]]
 symbol    = "wlr_backend_destroy"
-reason    = "not-yet"
-note      = "Backend-specific construction and the interfaces milestone."
-milestone = "M13"
+reason    = "internal"
+note      = "wlroots destroys an autocreated backend with its event loop, so a call from the crate would be a double free; only a test stands in for wlroots here."
 
 [[waived]]
 symbol    = "wlr_backend_finish"
@@ -1369,11 +1368,6 @@ note      = "the crate maintains its own layout and exposes the one query consum
 symbol    = "wlr_output_layout_output_coords"
 reason    = "internal"
 note      = "the crate maintains its own layout and exposes the one query consumers need (output_layout_box); the remaining query fns are deliberately unused."
-
-[[waived]]
-symbol    = "wlr_output_layout_remove"
-reason    = "internal"
-note      = "outputs leave the layout via display teardown only; per-output removal is never needed (see layout docs)."
 
 
 
@@ -2940,12 +2934,6 @@ milestone = "M12"
 
 [[waived]]
 symbol    = "wlr_xwayland_surface_set_withdrawn"
-reason    = "not-yet"
-note      = "Xwayland, feature-gated."
-milestone = "M12"
-
-[[waived]]
-symbol    = "wlr_xwayland_surface_try_from_wlr_surface"
 reason    = "not-yet"
 note      = "Xwayland, feature-gated."
 milestone = "M12"

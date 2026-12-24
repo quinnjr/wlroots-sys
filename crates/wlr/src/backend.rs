@@ -85,7 +85,7 @@ pub struct Backend<'d> {
     raw: NonNull<sys::wlr_backend>,
 
     /// Listens on `events.destroy` for the backend's whole life, and does
-    /// nothing but clear `alive`.
+    /// nothing but clear `alive` and unlink itself.
     ///
     /// Declared before `alive` because struct fields drop in declaration order
     /// and this one's `Drop` reads the flag.
@@ -320,15 +320,16 @@ struct Bound {
     listener: sys::wl_listener,
 
     /// An erased `*const Session<S>`, or null for listeners that route no
-    /// events (the destroy watch).
+    /// events (the destroy watch). For the watch that
+    /// [`Registration::link_to_backend`] adds, the listener it unlinks.
     ///
     /// The obligation this creates is the same one [`bound_of`] already carried:
     /// a notify function must be paired with the `S` its `Bound` was built for.
     /// Every site that creates one pairs the two in a single expression, so the
     /// `S` cannot drift apart from the callback:
     ///
-    /// * [`Backend::autocreate`] pairs null with [`on_backend_destroy`], which
-    ///   never reads it.
+    /// * [`Backend::autocreate`] pairs null with [`on_backend_destroy`], and
+    ///   [`Registration::link_to_backend`] a listener: that callback knows no `S`.
     /// * [`Backend::run`] pairs its `*const Session<S>` with
     ///   `on_new_output::<S>`.
     /// * [`on_new_output`] — already instantiated at one `S` — forwards *its
@@ -591,6 +592,39 @@ impl Registration {
     ) -> Self {
         // SAFETY: forwarded verbatim; the caller upholds `link`'s contract.
         unsafe { Self::link_bare(signal, notify, session, alive) }
+    }
+
+    /// Link a listener into a signal of the backend, and with it a watch that
+    /// unlinks it when the backend is destroyed. Keep both.
+    ///
+    /// `wlr_backend_finish` asserts that nobody listens to `new_input`,
+    /// `new_output` and `destroy` any more once it has emitted `destroy`, so a
+    /// listener that is only left alone afterwards aborts the process.
+    ///
+    /// # Safety
+    ///
+    /// * As for [`Registration::link`], of `signal`, `notify` and `session`.
+    /// * `backend` must be live, `signal` one of its own, and `alive` its flag,
+    ///   which must outlive what is returned.
+    unsafe fn link_to_backend(
+        backend: NonNull<sys::wlr_backend>,
+        signal: *mut sys::wl_signal,
+        notify: sys::wl_notify_func_t,
+        session: *const (),
+        alive: *const Cell<bool>,
+    ) -> [Self; 2] {
+        // SAFETY: forwarded. The listener stays where it is until both are
+        // dropped, and the backend is not destroyed between the two drops.
+        unsafe {
+            let mut listener = Self::link_bare(signal, notify, session, alive);
+            let watch = Self::link_bare(
+                &raw mut (*backend.as_ptr()).events.destroy,
+                on_backend_destroy,
+                (&raw mut listener.bound.listener).cast_const().cast(),
+                alive,
+            );
+            [watch, listener]
+        }
     }
 
     /// Link a listener that does nothing but set `flag` when the signal fires.
@@ -1851,9 +1885,8 @@ impl<'d> Backend<'d> {
         // behind an `Rc`, so moving the `Backend` returned below neither moves
         // the flag nor re-tags it (see the field's own comment), and the
         // `_death_watch` field is declared before `alive` so it drops — and so
-        // reads the flag — while the flag is still there. `on_backend_destroy`
-        // never reads `session` or `id`, so null and `None` are the honest
-        // values for them.
+        // reads the flag — while the flag is still there. A null `session`
+        // tells `on_backend_destroy` that there is no other listener to unlink.
         let death_watch = unsafe {
             Registration::link_bare(
                 &raw mut (*raw.as_ptr()).events.destroy,
@@ -2285,7 +2318,8 @@ impl<'d> Backend<'d> {
         // never moved after this point, so the address stays valid for the
         // call.
         let _new_output = unsafe {
-            Registration::link_bare(
+            Registration::link_to_backend(
+                self.raw,
                 &raw mut (*self.raw.as_ptr()).events.new_output,
                 on_new_output::<S>,
                 (&raw const session).cast::<()>(),
@@ -2566,8 +2600,9 @@ impl<'d> Backend<'d> {
             // `on_backend_destroy` before wlroots frees anything — is passed
             // as the liveness flag. `session` is paired with `on_new_input`
             // at the same `S`, as above.
-            regs.push(unsafe {
-                Registration::link_bare(
+            regs.extend(unsafe {
+                Registration::link_to_backend(
+                    self.raw,
                     &raw mut (*self.raw.as_ptr()).events.new_input,
                     on_new_input::<S>,
                     (session as *const Session<'_, S>).cast::<()>(),
@@ -4693,16 +4728,23 @@ unsafe extern "C" fn on_set_flag(l: *mut sys::wl_listener, _data: *mut std::ffi:
 
 /// The backend is about to free itself, and its signals with it.
 unsafe extern "C" fn on_backend_destroy(l: *mut sys::wl_listener, _data: *mut std::ffi::c_void) {
-    // SAFETY: wlroots invokes this only for the listener `Backend::autocreate`
-    // linked into `events.destroy`, which is the `listener` field of a live
-    // `Bound` whose `alive` flag outlives it.
+    // SAFETY: wlroots invokes this only for a listener that `Backend::autocreate`
+    // or `Registration::link_to_backend` linked into `events.destroy`, which is
+    // the `listener` field of a live `Bound` whose `alive` flag outlives it. Its
+    // `session` is null or a listener that is still linked: it leaves its signal
+    // only here, or when it is dropped, together with this one.
     //
-    // Nothing here can unwind: a `Cell<bool>` write has no failure mode and
-    // calls no user code, which matters because this is an `extern "C"` frame.
-    // In particular `session` is never read, so its being null is fine.
+    // Unlinking here is what `wlr_backend_finish` demands; see
+    // `on_owned_object_destroy`, which also says why it is sound and happens
+    // once.
     unsafe {
         let bound = bound_of(l);
         (*(*bound).alive).set(false);
+        let other = (*bound).session.cast_mut().cast::<sys::wl_listener>();
+        if !other.is_null() {
+            remove_listener(other);
+        }
+        remove_listener(l);
     }
 }
 
@@ -8264,7 +8306,11 @@ unsafe fn handle_output_configuration<S: Handlers>(
                     let x = (*head).state.x;
                     let y = (*head).state.y;
                     let id = OutputId(ensure_id_raw(&raw mut (*output).addons));
-                    runtime.set_output_position(id, x, y);
+                    if !(*output).enabled && runtime.is_out_of_layout(id) {
+                        runtime.remove_from_layout(id, x, y);
+                    } else {
+                        runtime.set_output_position(id, x, y);
+                    }
 
                     // Read the resulting state back off the committed output.
                     // Owned copies only — the `name` string is cloned, nothing
@@ -12172,7 +12218,24 @@ unsafe fn enter_surface_under_cursor<S: Handlers>(
         // `surface` is live per the hit test's contract, which `send_enter`
         // upholds.
         Some((surface, sx, sy)) => unsafe {
+            // wlroots sends no motion to the point that the client was last told of, be it with
+            // the enter just now or before the window moved along with the cursor. But X11 has
+            // the cursor in one place on the screen, and gets it wrong without a motion. So it
+            // goes there from the next point, too near to matter.
+            let has_moved = runtime.inner.cursor_told_at.replace((x, y)) != (x, y);
             frame.send_enter(surface, sx, sy);
+            let state = &raw const (*seat).pointer_state;
+            #[cfg(wlr_has_xwayland)]
+            let is_x11 = !sys::wlr_xwayland_surface_try_from_wlr_surface(surface).is_null();
+            #[cfg(not(wlr_has_xwayland))]
+            let is_x11 = false;
+            if is_x11
+                && has_moved
+                && (*state).focused_surface == surface
+                && ((*state).sx, (*state).sy) == (sx, sy)
+            {
+                frame.send_motion(time_msec, sx + 1.0 / 256.0, sy);
+            }
             frame.send_motion(time_msec, sx, sy);
             surface
         },
@@ -14102,8 +14165,8 @@ mod tests {
 
         // SAFETY: `hp` is a live, exclusively-derived pointer to the boxed
         // harness. The listener linked below stays alive across the emission,
-        // and `wl_signal_emit_mutable` tolerates handlers that unlink — this one
-        // does not even do that. `on_backend_destroy` ignores its `data`, so
+        // and `wl_signal_emit_mutable` tolerates handlers that unlink, as this
+        // one does. `on_backend_destroy` ignores its `data`, so
         // null is safe to pass here in a way it would not be for a signal whose
         // handlers dereference it.
         unsafe {
@@ -14122,17 +14185,103 @@ mod tests {
                 "the destroy watch must clear the flag when wlroots emits destroy"
             );
 
-            // And having done so, the registration must now skip its unlink —
-            // the two halves have to agree or the mechanism is worse than
-            // useless.
-            let linked_next = (*hp).signal.listener_list.next;
-            drop(reg);
-            assert_eq!(
-                (*hp).signal.listener_list.next,
-                linked_next,
-                "after the flag is cleared, dropping must not touch the dead signal"
+            assert!(
+                !is_linked(hp, on_backend_destroy),
+                "wlroots asserts that nobody listens any more"
             );
+
+            // And having done so, the registration must now skip its unlink:
+            // a second one would follow the null links that the first one left.
+            drop(reg);
         }
+    }
+
+    /// wlroots destroys the backend by itself when it loses the session or the
+    /// GPU, and aborts if anything still listens to it then. In a process of
+    /// its own, as an abort would take the other tests along.
+    #[test]
+    fn the_backend_may_go_away_while_it_runs_and_while_it_does_not() {
+        const CHILD: &str = "WLR_TEST_BACKEND_GOES_AWAY";
+        let name = "backend::tests::the_backend_may_go_away_while_it_runs_and_while_it_does_not";
+        let Some(runs) = std::env::var_os(CHILD) else {
+            for runs in ["yes", "no"] {
+                let out = std::process::Command::new(std::env::current_exe().expect("this test"))
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, runs)
+                    .output()
+                    .expect("the child");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    out.status.success(),
+                    "running: {runs}, {}: {err}",
+                    out.status
+                );
+                assert!(err.contains("went away in order"), "nothing ran: {err}");
+            }
+            return;
+        };
+
+        #[derive(Default)]
+        struct App {
+            outputs: (u32, u32),
+        }
+        impl OutputHandler for App {
+            fn new_output(&mut self, _: &Output<'_>) {
+                self.outputs.0 += 1;
+            }
+            fn destroyed(&mut self, _: OutputId) {
+                self.outputs.1 += 1;
+            }
+        }
+        impl crate::ToplevelHandler for App {}
+        impl crate::SeatHandler for App {}
+        impl crate::FdHandler for App {}
+        impl LoopHandler for App {}
+
+        unsafe extern "C" fn destroy(backend: *mut std::ffi::c_void) {
+            // SAFETY: the test passes its live backend, once.
+            unsafe { sys::wlr_backend_destroy(backend.cast()) };
+        }
+
+        let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
+        let display = Display::new().expect("display");
+        let backend = Backend::autocreate(&display.event_loop()).expect("backend");
+        let runtime = Runtime::new().expect("runtime");
+        runtime.init_graphics(&display, &backend).expect("graphics");
+        runtime.create_seat(&display, "seat0").expect("seat");
+        let mut app = App::default();
+        let gone = Err(Error::Destroyed("wlr_backend"));
+        if runs == "yes" {
+            // From the loop and not from a handler, as when the session ends.
+            // SAFETY: the loop is live, and so is the backend until the callback.
+            unsafe {
+                use sys::wayland_sys::ffi_dispatch;
+                #[allow(unused_imports)]
+                use sys::wayland_sys::server::*;
+                ffi_dispatch!(
+                    sys::wayland_sys::server::wayland_server_handle(),
+                    wl_event_loop_add_idle,
+                    backend.loop_.as_ptr(),
+                    destroy,
+                    backend.as_ptr().cast()
+                );
+            }
+            let ended = backend.run_all(&display, &mut app, &runtime, Until::Stop);
+            assert_eq!(ended, gone, "it neither hangs nor goes on");
+            assert_eq!(app.outputs, (1, 1), "announced and gone");
+        } else {
+            let turn = backend.run_all(&display, &mut app, &runtime, Until::Turns(1));
+            assert_eq!(turn, Ok(()));
+            // SAFETY: the backend is live.
+            unsafe { destroy(backend.as_ptr().cast()) };
+        }
+        let again = backend.run_all(&display, &mut app, &runtime, Until::Stop);
+        assert_eq!(again, gone);
+        drop(backend);
+        drop(runtime);
+        drop(display);
+        eprintln!("went away in order");
     }
 
     /// A destroyed backend must be refused, and refused *distinguishably*:
