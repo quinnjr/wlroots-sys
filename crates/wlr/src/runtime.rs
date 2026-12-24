@@ -3196,6 +3196,8 @@ pub(crate) struct RuntimeInner {
     /// Whether [`Runtime::create_seat`] found an output layout to attach the
     /// cursor to. wlroots asserts one wherever it moves or maps the cursor.
     pub(crate) cursor_has_layout: std::cell::Cell<bool>,
+    /// Where the cursor was when its surface was last told where on it that is.
+    pub(crate) cursor_told_at: std::cell::Cell<(f64, f64)>,
     /// The xcursor theme manager, created alongside the seat. `None` exactly
     /// when `seat` is.
     pub(crate) xcursor: RefCell<Option<NonNull<sys::wlr_xcursor_manager>>>,
@@ -3370,6 +3372,10 @@ pub(crate) struct RuntimeInner {
     /// `OutputId` kept past that point reports `None` here rather than
     /// resolving to a pointer wlroots may have already reused or freed.
     pub(crate) outputs: RefCell<HashMap<OutputId, NonNull<sys::wlr_output>>>,
+
+    /// The outputs that [`Runtime::remove_from_layout`] took out of the layout,
+    /// and where output manager clients are told that they are.
+    out_of_layout: RefCell<HashMap<OutputId, (i32, i32)>>,
 
     /// The drag icon's scene tree, while a drag with a visible icon is in
     /// progress — the tree `wlr_scene_drag_icon_create` returns from
@@ -4255,6 +4261,7 @@ impl Runtime {
                 foreign_toplevel_observer: std::cell::Cell::new(None),
                 scene_buffer_outputs: RefCell::new(HashMap::new()),
                 scene_outputs: RefCell::new(HashMap::new()),
+                out_of_layout: RefCell::new(HashMap::new()),
                 known_outputs: RefCell::new(HashMap::new()),
                 painting_locked: std::cell::Cell::new(None),
                 live_sources: RefCell::new(HashMap::new()),
@@ -4354,6 +4361,7 @@ impl Runtime {
                 seat: RefCell::new(None),
                 cursor: RefCell::new(None),
                 cursor_has_layout: std::cell::Cell::new(false),
+                cursor_told_at: std::cell::Cell::new((0.0, 0.0)),
                 xcursor: RefCell::new(None),
                 cursor_image_loaded: std::cell::Cell::new(false),
                 named_cursor: std::cell::Cell::new(None),
@@ -5172,6 +5180,9 @@ impl Runtime {
     /// [`init_output`](Runtime::init_output), which gives the output the
     /// renderer wlroots asserts when it draws the cursor on an output of the
     /// layout.
+    ///
+    /// Puts back one that [`remove_from_layout`](Runtime::remove_from_layout)
+    /// took out, its place in the scene included.
     pub fn set_output_position(&self, id: OutputId, x: i32, y: i32) -> Option<()> {
         let raw = self.output_ptr(id)?;
         // SAFETY: live, as an id only resolves to a tracked output.
@@ -5183,11 +5194,72 @@ impl Runtime {
         // SAFETY: as for `output_layout_box`.
         let layout_output =
             unsafe { sys::wlr_output_layout_add(layout.as_ptr(), raw.as_ptr(), x, y) };
-        if layout_output.is_null() {
-            None
-        } else {
-            Some(())
+        let layout_output = NonNull::new(layout_output)?;
+        if self.inner.out_of_layout.borrow_mut().remove(&id).is_some() {
+            self.link_scene_output(raw, layout_output);
         }
+        Some(())
+    }
+
+    /// Have the scene output of `raw`, if it has one, follow `layout_output`, as
+    /// [`init_output`](Runtime::init_output) does. wlroots undoes that when an
+    /// output leaves the layout.
+    fn link_scene_output(
+        &self,
+        raw: NonNull<sys::wlr_output>,
+        layout_output: NonNull<sys::wlr_output_layout_output>,
+    ) {
+        let graphics = self.inner.graphics.borrow();
+        let graphics = graphics.as_ref().map(|g| (g.scene, g.scene_layout));
+        let Some((scene, scene_layout)) = graphics else {
+            return;
+        };
+        // SAFETY: the scene and the scene layout are this runtime's own, and
+        // both outputs are live. The caller has just added `layout_output`
+        // anew, so nothing is linked to it, nor is the scene output to another:
+        // that link went with the layout output before.
+        unsafe {
+            let scene_output = sys::wlr_scene_get_scene_output(scene.as_ptr(), raw.as_ptr());
+            if !scene_output.is_null() {
+                sys::wlr_scene_output_layout_add_output(
+                    scene_layout.as_ptr(),
+                    layout_output.as_ptr(),
+                    scene_output,
+                );
+            }
+        }
+    }
+
+    /// Take an output out of the layout, as for one that the user disabled: the
+    /// pointer does not get there any more, and nothing is captured of it. It
+    /// stays in the scene, and [`set_output_position`](Runtime::set_output_position)
+    /// puts it back.
+    ///
+    /// Clients of the output manager are told that it is at `(x, y)`, which
+    /// they do not see of one that is disabled, but which one that enables it
+    /// without a place then asks for. If they apply something while it stays
+    /// disabled, it stays out of the layout, and what they say of its place
+    /// replaces that.
+    ///
+    /// wlroots takes away its `wl_output` global with that. So this is not for
+    /// one that is only powered off: clients need the global to power it on.
+    ///
+    /// `None` on an unknown or stale id, or if
+    /// [`init_graphics`](Runtime::init_graphics) has not run. Calling it again
+    /// only changes the place.
+    pub fn remove_from_layout(&self, id: OutputId, x: i32, y: i32) -> Option<()> {
+        let raw = self.output_ptr(id)?;
+        let layout = self.inner.graphics.borrow().as_ref().map(|g| g.layout)?;
+        self.inner.out_of_layout.borrow_mut().insert(id, (x, y));
+        // SAFETY: as for `output_layout_box`. It does nothing if the output is
+        // not in the layout.
+        unsafe { sys::wlr_output_layout_remove(layout.as_ptr(), raw.as_ptr()) };
+        Some(())
+    }
+
+    /// Whether [`remove_from_layout`](Runtime::remove_from_layout) took it out.
+    pub(crate) fn is_out_of_layout(&self, id: OutputId) -> bool {
+        self.inner.out_of_layout.borrow().contains_key(&id)
     }
 
     /// Ask wlroots to fire [`OutputHandler::frame`](crate::OutputHandler::frame)
@@ -9401,7 +9473,8 @@ impl Runtime {
     /// this runtime knows of — one config head per output, pre-filled by
     /// wlroots from the output's committed state (enabled/mode/scale/transform)
     /// and given its layout position from
-    /// [`output_layout_box`](Runtime::output_layout_box) — then hands it to
+    /// [`output_layout_box`](Runtime::output_layout_box), or the one that
+    /// [`remove_from_layout`](Runtime::remove_from_layout) was given — then hands it to
     /// `wlr_output_manager_v1_set_configuration`, which takes ownership and
     /// sends the current state to bound clients.
     ///
@@ -9447,7 +9520,9 @@ impl Runtime {
                 }
                 // `head_v1_create` pre-fills mode/scale/transform/enabled but
                 // not position; supply it from the layout box.
-                if let Some((x, y, _, _)) = self.output_layout_box(id) {
+                let out = self.inner.out_of_layout.borrow().get(&id).copied();
+                let is_in = || self.output_layout_box(id).map(|(x, y, _, _)| (x, y));
+                if let Some((x, y)) = out.or_else(is_in) {
                     (*head).state.x = x;
                     (*head).state.y = y;
                 }
@@ -9754,12 +9829,20 @@ impl Runtime {
 
     /// Warp the cursor to the layout point `(x, y)`, clamping to the nearest
     /// in-layout point if it falls outside the output layout
-    /// ([`wlr_cursor_warp_closest`], which — unlike [`wlr_cursor_warp`] —
+    /// (`wlr_cursor_warp_closest`, which — unlike `wlr_cursor_warp` —
     /// always moves the cursor rather than no-op'ing on an out-of-bounds
     /// target). Passes a null device so no device mapping re-constrains the
     /// already-computed target. A no-op with no seat cursor, or one with no
-    /// layout.
-    pub(crate) fn warp_cursor(&self, x: f64, y: f64) {
+    /// layout, and for coordinates that are not finite.
+    ///
+    /// For a compositor that moves its outputs: the cursor stays where it is
+    /// in the layout, which is then on another output or none. Only the cursor
+    /// moves. No motion is announced and the pointer focus stays as it is
+    /// until the next one.
+    pub fn warp_cursor(&self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some(cursor) = self.placed_cursor_ptr() else {
             return;
         };
@@ -13092,6 +13175,7 @@ impl Runtime {
         // the id, so the comparison below uses the exact `*mut wlr_output`
         // identity `set_layer_surface_output` planted (both come from this
         // `outputs` table). `remove` returns the entry, so no second lookup.
+        self.inner.out_of_layout.borrow_mut().remove(&id);
         let dying = self.inner.outputs.borrow_mut().remove(&id);
         if let Some(dying) = dying {
             let dying = dying.as_ptr();
@@ -13135,6 +13219,7 @@ impl Runtime {
     /// destroy listener that would otherwise remove a stale entry is torn
     /// down with that call's `Session`.
     pub(crate) fn clear_outputs(&self) {
+        self.inner.out_of_layout.borrow_mut().clear();
         self.inner.outputs.borrow_mut().clear();
     }
 

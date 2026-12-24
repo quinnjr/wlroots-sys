@@ -779,6 +779,11 @@ module = "runtime"
 item   = "Runtime::output_layout_box"
 
 [[wrapped]]
+symbol = "wlr_output_layout_remove"
+module = "runtime"
+item   = "Runtime::remove_from_layout"
+
+[[wrapped]]
 symbol = "wlr_output_preferred_mode"
 module = "output"
 item   = "Output::enable_with_preferred_mode"
@@ -2272,6 +2277,11 @@ item   = "XwaylandSurface"
 symbol = "wlr_xwayland_surface_activate"
 module = "runtime"
 item   = "Runtime::activate_xwayland_surface"
+
+[[wrapped]]
+symbol = "wlr_xwayland_surface_try_from_wlr_surface"
+module = "backend"
+item   = "SeatHandler::pointer_motion"
 
 [[wrapped]]
 symbol = "wlr_xwayland_get_xwm_connection"
