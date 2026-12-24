@@ -2293,6 +2293,9 @@ impl<'d> Backend<'d> {
         (hooks.install_scene_observer)(runtime, (&raw const session).cast::<()>());
         let _scene_observer_guard = SceneObserverGuard(runtime);
 
+        // Same reasoning, for the listener on the renderer.
+        let _renderer_watch_guard = RendererWatchGuard(runtime);
+
         // Same reasoning, for `live_sources`; see that guard's own doc.
         // Declared alongside `_toplevel_table_guard` for the same reason:
         // nothing here depends on drop order relative to the registrations
@@ -2574,23 +2577,13 @@ impl<'d> Backend<'d> {
             });
         }
 
-        if let Some(renderer) = runtime.renderer_ptr() {
-            // SAFETY: `init_graphics` created this renderer with
-            // `wlr_renderer_autocreate` and nothing destroys it — `Graphics`
-            // has no `Drop`, and wlroots never destroys a renderer it did not
-            // create — so `events.lost` is an initialised signal on an object
-            // that outlives this registration, which is what a null liveness
-            // flag asserts. `session` is paired with `on_renderer_lost` at the
-            // same `S`, exactly as for the shells above.
-            regs.push(unsafe {
-                Registration::link_bare(
-                    &raw mut (*renderer.as_ptr()).events.lost,
-                    on_renderer_lost::<S>,
-                    (session as *const Session<'_, S>).cast::<()>(),
-                    std::ptr::null(),
-                )
-            });
-        }
+        // Not among `regs`: the renderer can change during the run, and with it
+        // the signal. `RendererWatchGuard` takes this back.
+        runtime.inner.lost_delivery.set(Some((
+            on_renderer_lost::<S>,
+            (session as *const Session<'_, S>).cast::<()>(),
+        )));
+        runtime.watch_renderer();
 
         if runtime.seat_ptr().is_some() {
             // SAFETY: the backend is live (`run_inner` checked `alive_or_err`
@@ -3410,6 +3403,7 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
         // handed the runtime so it can tear the graphics stack down without
         // having kept a clone of it.
         Event::RendererLost => state.renderer_lost(session.runtime),
+        Event::RendererReplaced(kind) => state.renderer_replaced(session.runtime, kind),
         Event::FdReady(id, mask) => {
             // Resolving through the runtime rather than carrying the fd in
             // the event is what makes deferral sound here too: a source the
@@ -4683,16 +4677,15 @@ unsafe fn ensure_id_raw(set: *mut sys::wlr_addon_set) -> u64 {
 
 /// The GPU backing the runtime's renderer was lost.
 ///
-/// Routed like any other event rather than acted on here: wlroots has no
-/// recovery call, so the only thing to do is tell the consumer, and telling
-/// them has to go through the dispatcher for the usual reason (a handler may
-/// already be on the stack).
+/// Routed like any other event rather than acted on here: what comes next is
+/// the consumer's to decide, and telling them has to go through the dispatcher
+/// for the usual reason (a handler may already be on the stack).
 unsafe extern "C" fn on_renderer_lost<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
     // SAFETY: wlroots invokes this only for the listener
-    // `register_toplevel_and_input` linked into the runtime renderer's
+    // `Runtime::watch_renderer` linked into the runtime renderer's
     // `events.lost`, which is the `listener` field of a live `Bound` whose
     // `session` was paired with this very instantiation — same `S` — and is
     // valid for as long as that registration exists. `data` carries the
@@ -4702,6 +4695,8 @@ unsafe extern "C" fn on_renderer_lost<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let deliver = (*session).deliver;
+        let runtime = (*session).runtime;
+        runtime.inner.renderer_is_lost.set(true);
         (*session)
             .dispatcher
             .emit(&*session, Event::RendererLost, deliver);
@@ -5287,6 +5282,8 @@ fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
         // `RuntimeInner::pending_foreign_toplevel_destroys`.
         runtime.drain_pending_foreign_toplevel_destroys();
         deliver_grab_end(session);
+        // Before the frames it asks for are.
+        switch_renderer(session);
         // libwayland does this itself just before it waits, with no regard to
         // what comes of it. wlroots asks for frames this way, and reports some
         // as presented. All of the above can add to it.
@@ -5299,6 +5296,21 @@ fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
         if !lost && session.dispatcher.delivered() == delivered {
             return;
         }
+    }
+}
+
+/// Put a renderer to use that a handler asked for, and tell the handler.
+fn switch_renderer<S>(session: &Session<'_, S>) {
+    // SAFETY: `settle` runs between the turns of the loop, when no handler is
+    // running and no wlroots call is on the stack.
+    let Some(kind) = (unsafe { session.runtime.apply_pending_renderer() }) else {
+        return;
+    };
+    let deliver = session.deliver;
+    // SAFETY: `session` outlives the call, and no handler is running.
+    unsafe {
+        let event = Event::RendererReplaced(kind);
+        session.dispatcher.emit(session, event, deliver);
     }
 }
 
@@ -5708,6 +5720,18 @@ struct SceneObserverGuard<'r>(&'r Runtime);
 impl Drop for SceneObserverGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_scene_observer();
+    }
+}
+
+/// Unlinks this run's listener from the renderer when the `run_inner` call
+/// holding this guard returns, on every exit path. It names the `Session`, as
+/// the hooks of [`SceneObserverGuard`] do.
+struct RendererWatchGuard<'r>(&'r Runtime);
+
+impl Drop for RendererWatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lost_delivery.set(None);
+        self.0.watch_renderer();
     }
 }
 
@@ -13719,6 +13743,7 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         // (`Backend::register_toplevel_and_input` is `run_all`'s hook; `run`
         // uses `no_extra`), so these cannot be produced on this path.
         Event::RendererLost
+        | Event::RendererReplaced(..)
         | Event::NewToplevel(..)
         | Event::ToplevelInitialCommit(..)
         | Event::ToplevelMapped(..)

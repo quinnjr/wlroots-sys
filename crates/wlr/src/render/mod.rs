@@ -60,8 +60,9 @@
 //! # Owned versus borrowed renderers
 //!
 //! [`Runtime::init_graphics`](crate::Runtime::init_graphics) creates a renderer
-//! and an allocator of its own and deliberately never frees them (see
-//! `Graphics`' own docs). Those are reachable as [`RendererRef`] and
+//! and an allocator of its own, which only
+//! [`Runtime::replace_renderer`](crate::Runtime::replace_renderer) ever frees,
+//! and not while they may be lent out. Those are reachable as [`RendererRef`] and
 //! [`AllocatorRef`] — the same read-only query surface, with no `Drop` and no
 //! way to acquire one. Read-only in the strict sense: `RendererRef` has no
 //! `texture_from_*` at all, which this once claimed it did. A [`Renderer`] built here is a separate
@@ -223,6 +224,47 @@ pub struct RendererFeatures {
     pub output_color_transform: bool,
     /// DRM sync-object timelines can be waited on and signalled.
     pub timeline: bool,
+}
+
+/// Which of wlroots' renderers one is.
+///
+/// Added in 0.20.42.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RendererKind {
+    /// Draws on the CPU, into memory it can map.
+    Pixman,
+    /// Draws with OpenGL ES 2.
+    ///
+    /// On a GPU, unless `WLR_RENDERER_ALLOW_SOFTWARE=1` or
+    /// `WLR_RENDERER_FORCE_SOFTWARE=1` is in the environment: wlroots refuses an
+    /// OpenGL that draws on the CPU without one of them.
+    Gles2,
+    /// Draws with Vulkan, on a GPU.
+    Vulkan,
+    /// One that this build of the crate has no name for.
+    Other,
+}
+
+/// # Safety
+///
+/// `raw` must point at a live `wlr_renderer`.
+pub(crate) unsafe fn kind_of(raw: *mut sys::wlr_renderer) -> RendererKind {
+    // SAFETY: forwarded; each only compares the renderer's vtable.
+    unsafe {
+        if sys::wlr_renderer_is_pixman(raw) {
+            return RendererKind::Pixman;
+        }
+        #[cfg(wlr_has_gles2_renderer)]
+        if sys::wlr_renderer_is_gles2(raw) {
+            return RendererKind::Gles2;
+        }
+        #[cfg(wlr_has_vulkan_renderer)]
+        if sys::wlr_renderer_is_vk(raw) {
+            return RendererKind::Vulkan;
+        }
+    }
+    RendererKind::Other
 }
 
 /// The surface both [`Renderer`] and [`RendererRef`] expose, written once
@@ -417,6 +459,12 @@ impl Renderer {
         unsafe { RendererRef::from_raw(raw) }
     }
 
+    /// Which of wlroots' renderers this is. Added in 0.20.42.
+    pub fn kind(&self) -> RendererKind {
+        // SAFETY: this value owns a live renderer for as long as it exists.
+        unsafe { kind_of(self.raw.as_ptr()) }
+    }
+
     /// What this renderer supports beyond drawing.
     pub fn features(&self) -> RendererFeatures {
         // SAFETY: this value owns a live renderer for as long as it exists.
@@ -487,10 +535,11 @@ impl Renderer {
 
     /// Whether the GPU was lost — reset, removed, or otherwise invalidated.
     ///
-    /// Latches once set. There is no recovery API in wlroots: every texture,
-    /// swapchain and in-flight pass derived from this renderer is invalid, and
-    /// the only correct response is to tear the renderer down and build a new
-    /// one. A compositor driven by [`Backend::run_all`](crate::Backend::run_all)
+    /// Latches once set. A renderer does not recover: every texture, swapchain
+    /// and in-flight pass derived from this one is invalid, and the only correct
+    /// response is to tear it down and build a new one, which
+    /// [`Runtime::replace_renderer`](crate::Runtime::replace_renderer) does for
+    /// the runtime's own. A compositor driven by [`Backend::run_all`](crate::Backend::run_all)
     /// hears about the runtime's own renderer through
     /// [`OutputHandler::renderer_lost`](crate::OutputHandler::renderer_lost)
     /// instead of polling this.
@@ -869,6 +918,12 @@ impl<'a> RendererRef<'a> {
     /// pointer would free an object the runtime still uses.
     pub fn as_ptr(&self) -> *mut sys::wlr_renderer {
         self.raw.as_ptr()
+    }
+
+    /// Which of wlroots' renderers this is. Added in 0.20.42.
+    pub fn kind(&self) -> RendererKind {
+        // SAFETY: `'a` guarantees the renderer is live.
+        unsafe { kind_of(self.raw.as_ptr()) }
     }
 
     /// What this renderer supports beyond drawing.

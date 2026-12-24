@@ -40,6 +40,9 @@ use crate::decoration::{DecorationEntry, DecorationMode};
 use crate::id::{SourceId, find_id, next_id};
 use crate::layer::Layer;
 use crate::owned_handle::dangling_usize_test_id;
+use crate::renderer_switch::{
+    GraphicsBackend, PixelLock, RenderPair, RendererChoice, offer_dmabufs,
+};
 use crate::scene::output::SceneOutputEntry;
 use crate::scene::{
     LegacyId, NodeId, NodeKind, SceneBuffer, SceneBufferOptions, SceneNode, SceneOutput,
@@ -2385,6 +2388,28 @@ pub(crate) struct RuntimeInner {
     /// attached to a scene no output will ever be attached to.
     pub(crate) graphics: RefCell<Option<Graphics>>,
 
+    /// What [`Runtime::replace_renderer`] made, until the run loop puts it to
+    /// use.
+    pub(crate) pending_renderer: RefCell<Option<RenderPair>>,
+
+    /// This run's callback for the renderer's `lost` signal, and the session it
+    /// is for. `None` between runs. Kept to follow the renderer when it changes.
+    pub(crate) lost_delivery: std::cell::Cell<Option<LostDelivery>>,
+
+    /// The listener made of that. See [`Runtime::watch_renderer`].
+    pub(crate) lost_watch: RefCell<Option<crate::backend::Registration>>,
+
+    /// Whether the renderer in use has said that it is lost. Nothing can be read
+    /// back from it then.
+    pub(crate) renderer_is_lost: std::cell::Cell<bool>,
+
+    /// Whether [`Runtime::renderer_ref`] or [`Runtime::allocator_ref`] ever lent
+    /// out the pair in use, which can then never be freed.
+    pub(crate) renderer_lent: std::cell::Cell<bool>,
+
+    /// The `linux-dmabuf` global that is on offer. Display-owned.
+    pub(crate) linux_dmabuf: std::cell::Cell<Option<NonNull<sys::wlr_linux_dmabuf_v1>>>,
+
     pub(crate) rects: RefCell<HashMap<RectId, RectEntry>>,
 
     /// Every scene node this runtime has issued a [`NodeId`] for.
@@ -2978,10 +3003,9 @@ pub(crate) struct RuntimeInner {
 
     /// The `wlr_compositor` this runtime created in
     /// [`Runtime::init_graphics`]. Stored — unlike the renderer/allocator, kept
-    /// inside [`Graphics`] — because [`Runtime::create_xwayland`] needs it after
-    /// the fact and it is the one wlroots object a manager-create call outside
-    /// `init_graphics` reaches for. `None` until graphics is initialised.
-    #[cfg(wlr_has_xwayland)]
+    /// inside [`Graphics`] — because `Runtime::create_xwayland` needs it after
+    /// the fact, and [`Runtime::replace_renderer`] to give it the new renderer.
+    /// `None` until graphics is initialised.
     pub(crate) compositor: RefCell<Option<NonNull<sys::wlr_compositor>>>,
 
     /// The `wlr_xwayland` manager, once created — advertises the X server and
@@ -3795,7 +3819,6 @@ pub(crate) struct RectEntry {
 /// [`Runtime::clear_toplevels`], both of which purge buffer entries
 /// alongside rect entries, without destroying the node — wlroots already
 /// destroys it recursively as part of freeing the parent tree.
-#[derive(Clone, Copy)]
 pub(crate) struct BufferEntry {
     pub(crate) node: NonNull<sys::wlr_scene_buffer>,
     /// `Some(id)` for a buffer [`Runtime::add_buffer_in_toplevel`] created,
@@ -3803,6 +3826,9 @@ pub(crate) struct BufferEntry {
     /// buffer [`Runtime::add_buffer`] created, parented into the scene's
     /// root tree instead.
     pub(crate) parent: Option<ToplevelId>,
+    /// The pixels, for [`Runtime::replace_renderer`]: once uploaded, the scene
+    /// has no further use for them. `None` only if there are none.
+    pub(crate) pixels: Option<PixelLock>,
 }
 
 /// The live run's ability to watch a scene buffer node for this runtime.
@@ -3867,6 +3893,9 @@ pub(crate) struct NodeEntry {
     pub(crate) alive: Rc<std::cell::Cell<bool>>,
 }
 
+/// A callback for the renderer's `lost` signal, and the session it is for.
+pub(crate) type LostDelivery = (sys::wl_notify_func_t, *const ());
+
 /// The scene graph, output layout, renderer and allocator — everything
 /// [`Runtime::init_graphics`] creates in one call and every later graphics
 /// operation reads.
@@ -3885,6 +3914,8 @@ pub(crate) struct NodeEntry {
 ///   was initialised against (see `Runtime`'s own doc): once the display
 ///   drops, `layout` and `scene_layout` are already freed, and every
 ///   pointer this struct holds to them is dangling.
+/// - `renderer` and `allocator` can be replaced, by
+///   [`Runtime::replace_renderer`], which does destroy the old ones.
 /// - `scene`, `renderer` and `allocator` are **not** torn down by anything
 ///   in wlroots. `wlr_renderer_destroy`/`wlr_allocator_destroy` exist and a
 ///   well-behaved compositor calls them on shutdown (tinywl does); a scene
@@ -3904,6 +3935,8 @@ pub(crate) struct Graphics {
     pub(crate) scene_layout: NonNull<sys::wlr_scene_output_layout>,
     pub(crate) renderer: NonNull<sys::wlr_renderer>,
     pub(crate) allocator: NonNull<sys::wlr_allocator>,
+    /// What to make another renderer for.
+    pub(crate) backend: GraphicsBackend,
 
     /// The six stacking bands, direct children of `scene.tree` (the scene
     /// root) in exactly this order — bottom to top:
@@ -4253,6 +4286,12 @@ impl Runtime {
             inner: Rc::new(RuntimeInner {
                 sources: RefCell::new(Vec::new()),
                 graphics: RefCell::new(None),
+                pending_renderer: RefCell::new(None),
+                lost_delivery: std::cell::Cell::new(None),
+                lost_watch: RefCell::new(None),
+                renderer_is_lost: std::cell::Cell::new(false),
+                renderer_lent: std::cell::Cell::new(false),
+                linux_dmabuf: std::cell::Cell::new(None),
                 rects: RefCell::new(HashMap::new()),
                 nodes: RefCell::new(HashMap::new()),
                 node_borrows: std::cell::Cell::new(0),
@@ -4328,7 +4367,6 @@ impl Runtime {
                 fractional_scale_manager: RefCell::new(None),
                 presentation: RefCell::new(None),
                 subcompositor: RefCell::new(None),
-                #[cfg(wlr_has_xwayland)]
                 compositor: RefCell::new(None),
                 #[cfg(wlr_has_xwayland)]
                 xwayland: RefCell::new(None),
@@ -4656,8 +4694,8 @@ impl Runtime {
     /// for the stacking bands (see `Graphics::background_band`'s own doc),
     /// `wlr_output_layout_create`, `wlr_scene_attach_output_layout`,
     /// `wlr_renderer_autocreate`, `wlr_allocator_autocreate`,
-    /// `wlr_renderer_init_wl_display` (which is what advertises `wl_shm` and
-    /// the dmabuf formats), `wlr_compositor_create` at version 6,
+    /// what `wlr_renderer_init_wl_display` does (which is what advertises
+    /// `wl_shm` and the dmabuf formats), `wlr_compositor_create` at version 6,
     /// `wlr_subcompositor_create` and `wlr_data_device_manager_create`.
     ///
     /// Bundled into one call rather than exposed piecemeal, because there is
@@ -4682,22 +4720,50 @@ impl Runtime {
     ///
     /// [`Error::Create`] naming whichever wlroots constructor returned null;
     /// [`Error::Operation`] for a second call, or if
-    /// `wlr_renderer_init_wl_display` failed.
+    /// `wlr_renderer_init_wl_shm` failed.
     ///
-    /// # Call this before the run, not from inside it
-    ///
-    /// [`Backend::run_all`](crate::Backend::run_all) links its listeners once,
-    /// on entry, and the renderer's `lost` signal is among them — so it is
-    /// linked only if a renderer already exists at that moment. Initialising
-    /// graphics later, from inside
-    /// [`OutputHandler::new_output`](crate::OutputHandler::new_output) for
-    /// instance, produces a working renderer that nothing is watching, and
-    /// [`OutputHandler::renderer_lost`](crate::OutputHandler::renderer_lost)
-    /// is then never delivered for the rest of that run.
+    /// [`Error::Destroyed`] if `backend` is gone.
     pub fn init_graphics(&self, display: &Display, backend: &Backend<'_>) -> Result<()> {
+        self.init_graphics_with(display, backend, RendererChoice::Auto)
+    }
+
+    /// As [`init_graphics`](Runtime::init_graphics), with the renderer of the
+    /// caller's choice.
+    ///
+    /// For a compositor that is told to draw on the CPU, or that tries the GPU
+    /// first: a call that fails for want of a renderer leaves nothing behind, so
+    /// it can be made again.
+    ///
+    /// ```no_run
+    /// # fn f(rt: &wlr::Runtime, display: &wlr::Display, backend: &wlr::Backend<'_>)
+    /// # -> wlr::Result<()> {
+    /// use wlr::RendererChoice;
+    ///
+    /// rt.init_graphics_with(display, backend, RendererChoice::Auto)
+    ///     .or_else(|_| rt.init_graphics_with(display, backend, RendererChoice::Pixman))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As for [`init_graphics`](Runtime::init_graphics).
+    ///
+    /// Added in 0.20.42.
+    pub fn init_graphics_with(
+        &self,
+        display: &Display,
+        backend: &Backend<'_>,
+        choice: RendererChoice,
+    ) -> Result<()> {
         if self.inner.graphics.borrow().is_some() {
             return Err(Error::Operation("Runtime::init_graphics called twice"));
         }
+        // First, as what most likely fails, and before anything that belongs to
+        // the display and would stay. Destroyed on an early return.
+        let backend = GraphicsBackend::new(backend)?;
+        let pair = backend.create_pair(choice)?;
+        let renderer = pair.renderer();
         // Frees `scene` (and every band already attached to it) if this
         // function returns early via `?` anywhere after the scene is
         // created. Nothing else does: `Graphics` has no `Drop`, and none of
@@ -4788,28 +4854,18 @@ impl Runtime {
             let scene_layout = NonNull::new(scene_layout)
                 .ok_or(Error::Create("wlr_scene_attach_output_layout"))?;
 
-            let renderer = sys::wlr_renderer_autocreate(backend.as_ptr());
-            let renderer =
-                NonNull::new(renderer).ok_or(Error::Create("wlr_renderer_autocreate"))?;
-
-            let allocator = sys::wlr_allocator_autocreate(backend.as_ptr(), renderer.as_ptr());
-            let allocator =
-                NonNull::new(allocator).ok_or(Error::Create("wlr_allocator_autocreate"))?;
-
-            if !sys::wlr_renderer_init_wl_display(renderer.as_ptr(), display.as_ptr()) {
-                return Err(Error::Operation("wlr_renderer_init_wl_display"));
+            // `wlr_renderer_init_wl_display` in its two halves.
+            if !sys::wlr_renderer_init_wl_shm(renderer.as_ptr(), display.as_ptr()) {
+                return Err(Error::Operation("wlr_renderer_init_wl_shm"));
             }
+            let linux_dmabuf = offer_dmabufs(display.as_ptr(), renderer)?;
+            self.inner.linux_dmabuf.set(linux_dmabuf);
 
             let compositor = sys::wlr_compositor_create(display.as_ptr(), 6, renderer.as_ptr());
             if compositor.is_null() {
                 return Err(Error::Create("wlr_compositor_create"));
             }
-            // Kept for `create_xwayland`, which needs the compositor after the
-            // fact; every other consumer of it lives inside this block.
-            #[cfg(wlr_has_xwayland)]
-            {
-                *self.inner.compositor.borrow_mut() = NonNull::new(compositor);
-            }
+            *self.inner.compositor.borrow_mut() = NonNull::new(compositor);
             // Display-owned like the compositor and `wlr_data_device_manager`,
             // so there is nothing this crate destroys; the pointer is kept
             // so the `wlr_subcompositor` type stays referenced by the safe
@@ -4827,6 +4883,7 @@ impl Runtime {
             // guard must not free it out from under that on the way out of
             // this block.
             scene_guard.0 = None;
+            let (renderer, allocator) = pair.into_raw();
 
             Graphics {
                 scene,
@@ -4834,6 +4891,7 @@ impl Runtime {
                 scene_layout,
                 renderer,
                 allocator,
+                backend,
                 background_band,
                 bottom_band,
                 toplevel_band,
@@ -4871,6 +4929,7 @@ impl Runtime {
         ];
         let layout = graphics.layout;
         *self.inner.graphics.borrow_mut() = Some(graphics);
+        self.watch_renderer();
         // SAFETY: just created, so live.
         unsafe { crate::backend::watch_output_layout(self, layout) };
         // Ids for the seven nodes a consumer can name but must not restructure:
@@ -4956,10 +5015,21 @@ impl Runtime {
             return Err(Error::Operation("Runtime::init_output past 64 outputs"));
         }
 
+        // The one that is about to replace that renderer, too: it is put to use
+        // where nothing can fail any more.
+        let suits_pending = match self.inner.pending_renderer.borrow().as_ref() {
+            // SAFETY: the handle's lifetime guarantees the output is live.
+            Some(pair) => unsafe { pair.fits(NonNull::new_unchecked(output.as_ptr())) },
+            None => true,
+        };
+        if !suits_pending {
+            return Err(Error::Operation("wlr_output_init_render"));
+        }
+
         // SAFETY: the handle's lifetime guarantees the output is live; the
-        // renderer and allocator were created by `init_graphics` and are owned
-        // by wlroots for the backend's life; the layout, scene and scene
-        // layout are this runtime's own and outlive the call.
+        // renderer and allocator are the ones in use, which are only destroyed
+        // between the turns of a run; the layout, scene and scene layout are
+        // this runtime's own and outlive the call.
         unsafe {
             if !sys::wlr_output_init_render(output.as_ptr(), allocator.as_ptr(), renderer.as_ptr())
             {
@@ -5820,13 +5890,21 @@ impl Runtime {
         let node = unsafe { sys::wlr_scene_buffer_create(&raw mut (*scene.as_ptr()).tree, buf) };
         // SAFETY: as above — releases this call's own producer reference,
         // regardless of whether `wlr_scene_buffer_create` succeeded.
-        unsafe { sys::wlr_buffer_drop(buf) };
+        let pixels = unsafe {
+            let pixels = PixelLock::new(buf);
+            sys::wlr_buffer_drop(buf);
+            pixels
+        };
         let node = NonNull::new(node).ok_or(Error::Create("wlr_scene_buffer_create"))?;
         let id = BufferId(next_id());
-        self.inner
-            .buffers
-            .borrow_mut()
-            .insert(id, BufferEntry { node, parent: None });
+        self.inner.buffers.borrow_mut().insert(
+            id,
+            BufferEntry {
+                node,
+                parent: None,
+                pixels,
+            },
+        );
         // SAFETY: as in `add_rect` — a freshly created, live node.
         unsafe {
             self.record_node(
@@ -5903,7 +5981,11 @@ impl Runtime {
         // see that method's own comment and `buffer.rs`'s module doc.
         let node = unsafe { sys::wlr_scene_buffer_create(entry.tree.as_ptr(), buf) };
         // SAFETY: as for `add_buffer`.
-        unsafe { sys::wlr_buffer_drop(buf) };
+        let pixels = unsafe {
+            let pixels = PixelLock::new(buf);
+            sys::wlr_buffer_drop(buf);
+            pixels
+        };
         let node = NonNull::new(node)?;
         let id = BufferId(next_id());
         self.inner.buffers.borrow_mut().insert(
@@ -5911,6 +5993,7 @@ impl Runtime {
             BufferEntry {
                 node,
                 parent: Some(toplevel),
+                pixels,
             },
         );
         // SAFETY: as in `add_rect` — a freshly created, live node.
@@ -5966,13 +6049,21 @@ impl Runtime {
         // `add_buffer`'s — see that method's own comment and `buffer.rs`.
         let node = unsafe { sys::wlr_scene_buffer_create(band_tree.as_ptr(), buf) };
         // SAFETY: as for `add_buffer`.
-        unsafe { sys::wlr_buffer_drop(buf) };
+        let pixels = unsafe {
+            let pixels = PixelLock::new(buf);
+            sys::wlr_buffer_drop(buf);
+            pixels
+        };
         let node = NonNull::new(node)?;
         let id = BufferId(next_id());
-        self.inner
-            .buffers
-            .borrow_mut()
-            .insert(id, BufferEntry { node, parent: None });
+        self.inner.buffers.borrow_mut().insert(
+            id,
+            BufferEntry {
+                node,
+                parent: None,
+                pixels,
+            },
+        );
         // SAFETY: as in `add_rect` — a freshly created, live node.
         unsafe {
             self.record_node(
@@ -6034,8 +6125,19 @@ impl Runtime {
         // still reading the old buffer's data pointer — see this method's
         // own doc above.
         unsafe { sys::wlr_scene_buffer_set_buffer(node.as_ptr(), buf) };
-        // SAFETY: as above — releases this call's own producer reference.
-        unsafe { sys::wlr_buffer_drop(buf) };
+        // SAFETY: as above — releases this call's own producer reference, once
+        // there is a lock.
+        let pixels = unsafe {
+            let pixels = PixelLock::new(buf);
+            sys::wlr_buffer_drop(buf);
+            pixels
+        };
+        let old = {
+            let mut buffers = self.inner.buffers.borrow_mut();
+            let entry = buffers.get_mut(&buffer);
+            entry.and_then(|entry| std::mem::replace(&mut entry.pixels, pixels))
+        };
+        drop(old);
         Some(())
     }
 
@@ -12446,14 +12548,17 @@ impl Runtime {
         self.inner.graphics.borrow().as_ref().map(|g| g.scene)
     }
 
-    /// The renderer [`init_graphics`](Runtime::init_graphics) created, as a
-    /// **non-owning** view.
+    /// The renderer in use, as a **non-owning** view.
     ///
     /// `None` before `init_graphics` has run.
     ///
+    /// One that was lent out like this goes on to exist after
+    /// [`replace_renderer`](Runtime::replace_renderer) took it out of use, with
+    /// all its memory, for the sake of views that are still around. Ask
+    /// [`renderer_kind`](Runtime::renderer_kind) if that is all you want to know.
+    ///
     /// Borrowed rather than owned, and that is the whole point of the separate
-    /// type: this renderer is deliberately never destroyed (see `Graphics`' own
-    /// doc for why, and what a future `Drop` would have to do), so handing out
+    /// type: this renderer is the runtime's to destroy, so handing out
     /// a [`Renderer`](crate::Renderer) — which destroys what it holds — would
     /// make a double free one `drop` away. A renderer this crate's consumer
     /// owns comes from [`Renderer::autocreate`](crate::Renderer::autocreate)
@@ -12464,28 +12569,25 @@ impl Runtime {
     /// the same graphics.
     pub fn renderer_ref(&self) -> Option<RendererRef<'_>> {
         let raw = self.inner.graphics.borrow().as_ref().map(|g| g.renderer)?;
-        // SAFETY: `init_graphics` created this renderer and nothing destroys it
-        // — `Graphics` has no `Drop`, and wlroots never destroys a renderer it
-        // did not create — so it is live for the whole process, which outlives
-        // this borrow. The view cannot free it.
+        self.inner.renderer_lent.set(true);
+        // SAFETY: `retire_renderer` is what would destroy it, and does not once
+        // the flag above is set, so it is live for the whole process, which
+        // outlives this borrow. The view cannot free it.
         Some(unsafe { RendererRef::from_raw(raw.as_ptr()) })
     }
 
-    /// The allocator [`init_graphics`](Runtime::init_graphics) created, as a
-    /// **non-owning** view. `None` before `init_graphics` has run.
+    /// The allocator in use, as a **non-owning** view. `None` before
+    /// [`init_graphics`](Runtime::init_graphics) has run.
     ///
-    /// Borrowed for the same reason [`renderer_ref`](Runtime::renderer_ref) is.
+    /// Borrowed, and never freed once lent, for the same reason [`renderer_ref`](Runtime::renderer_ref) is.
     pub fn allocator_ref(&self) -> Option<AllocatorRef<'_>> {
         let raw = self.inner.graphics.borrow().as_ref().map(|g| g.allocator)?;
-        // SAFETY: as in `renderer_ref`; the allocator is created once by
-        // `init_graphics` and never destroyed.
+        self.inner.renderer_lent.set(true);
+        // SAFETY: as in `renderer_ref`; the flag is for both.
         Some(unsafe { AllocatorRef::from_raw(raw.as_ptr()) })
     }
 
-    /// The renderer's `events.lost` signal, for `backend.rs`'s per-run
-    /// listener. `None` before [`init_graphics`](Runtime::init_graphics) has
-    /// run — in which case there is no renderer to watch and no listener is
-    /// registered, exactly as for the optional globals.
+    /// The renderer in use, for this crate's own calls, which do not keep it.
     pub(crate) fn renderer_ptr(&self) -> Option<NonNull<sys::wlr_renderer>> {
         self.inner.graphics.borrow().as_ref().map(|g| g.renderer)
     }
@@ -15621,6 +15723,20 @@ impl Runtime {
         *self.inner.cursor_mapped_region.borrow_mut() = None;
         self.inner.cursor_image.set(CursorImage::Hidden);
         self.inner.cursor_hotspot.set((0, 0));
+    }
+
+    /// Set the cursor's image again after a switch of the renderer, which took
+    /// the old one along.
+    pub(crate) fn show_cursor_again(&self) {
+        let (Some(cursor), Some(shape)) = (self.cursor_ptr(), self.inner.applied_cursor.get())
+        else {
+            return;
+        };
+        // wlroots does nothing if told to set the image that it has.
+        // SAFETY: the runtime's own live cursor.
+        unsafe { sys::wlr_cursor_unset_image(cursor.as_ptr()) };
+        self.inner.applied_cursor.set(None);
+        self.apply_cursor(shape);
     }
 
     /// Record a keyboard the backend announced, for

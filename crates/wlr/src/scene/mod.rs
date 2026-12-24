@@ -67,6 +67,7 @@ mod surface;
 
 pub use buffer::{SceneBuffer, SceneBufferOptions};
 pub use damage::{DamageRing, DamageRingRef};
+pub(crate) use output::scene_timers_exist;
 pub use output::{SceneOutput, SceneOutputId, SceneOutputStateOptions, SceneTimer};
 pub use rect::SceneRect;
 pub use surface::SceneSurface;

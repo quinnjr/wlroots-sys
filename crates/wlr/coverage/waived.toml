@@ -165,11 +165,6 @@ note      = "Reachable only by implementing a wlroots vtable from Rust; see M13.
 milestone = "M13"
 
 [[waived]]
-symbol    = "wlr_buffer_lock"
-reason    = "internal"
-note      = "buffers arrive already owned (allocator hands out producer refs, swapchain hands out locked consumer refs); the crate never takes an extra lock on a borrowed buffer, so wlr_buffer_lock is unreachable."
-
-[[waived]]
 symbol    = "wlr_buffer_register_resource_interface"
 reason    = "not-yet"
 note      = "Installs a process-global wl_buffer vtable (wlr/interfaces/wlr_buffer.h) — the custom-vtable class M13 collects; also needs a public wl_resource surface the crate does not have."
@@ -191,17 +186,6 @@ milestone = "M10"
 symbol    = "wlr_button_state"
 reason    = "internal"
 note      = "Button state is read as wl_pointer_button_state off wlr_pointer_button_event; the wlr_button_state enum is never named."
-
-[[waived]]
-symbol    = "wlr_client_buffer"
-reason    = "internal"
-note      = "opaque to the safe API; a client buffer is viewed through its first-field base wlr_buffer (Buffer) and the scene objects holding that buffer, so the struct itself is never named."
-
-[[waived]]
-symbol    = "wlr_client_buffer_get"
-reason    = "not-yet"
-note      = "A downcast that returns NULL for anything but a client buffer, and every Buffer reachable today is compositor-produced; needs M10's wlr_surface.buffer source."
-milestone = "M10"
 
 [[waived]]
 symbol    = "wlr_color_manager_v1"
@@ -335,12 +319,6 @@ reason    = "not-yet"
 note      = "Colour-management protocol; layered on M5's render/color.h types."
 milestone = "M12"
 
-[[waived]]
-symbol    = "wlr_compositor_set_renderer"
-reason    = "not-yet"
-note      = "Tied to renderer-ownership design — which component owns and may re-point the compositor's renderer — the same bucket as begin_render_pass; re-homed to M13."
-milestone = "M13"
-
 
 [[waived]]
 symbol    = "wlr_cursor_detach_input_device"
@@ -371,11 +349,6 @@ note      = "The single image path is wlr_cursor_set_xcursor (Runtime::set_curso
 symbol    = "wlr_cursor_state"
 reason    = "internal"
 note      = "Opaque to the crate: x/y are own-tracked (CursorState.mapped_output plus the warp path, T1 ruling); the struct type itself is never named."
-
-[[waived]]
-symbol    = "wlr_cursor_unset_image"
-reason    = "superseded-by"
-note      = "Images change by setting another xcursor, never by unsetting (Runtime::set_cursor_shape persists until focus moves)."
 
 [[waived]]
 symbol    = "wlr_cursor_warp"
@@ -1128,25 +1101,7 @@ note      = "Buffer-sharing, screen capture and DRM lease protocols."
 milestone = "M10"
 
 [[waived]]
-symbol    = "wlr_linux_dmabuf_v1"
-reason    = "not-yet"
-note      = "Buffer-sharing, screen capture and DRM lease protocols."
-milestone = "M10"
-
-[[waived]]
 symbol    = "wlr_linux_dmabuf_v1_create"
-reason    = "not-yet"
-note      = "Buffer-sharing, screen capture and DRM lease protocols."
-milestone = "M10"
-
-[[waived]]
-symbol    = "wlr_linux_dmabuf_v1_create_with_renderer"
-reason    = "not-yet"
-note      = "Buffer-sharing, screen capture and DRM lease protocols."
-milestone = "M10"
-
-[[waived]]
-symbol    = "wlr_linux_dmabuf_v1_set_check_dmabuf_callback"
 reason    = "not-yet"
 note      = "Buffer-sharing, screen capture and DRM lease protocols."
 milestone = "M10"
