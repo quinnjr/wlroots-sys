@@ -31,7 +31,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wlr::{
-    Backend, CursorShape, Display, Error, LayerSurface, LayerSurfaceId, NodeId, Output, OutputId,
+    Backend, CursorShape, Display, Error, LayerSurface, LayerSurfaceId, Output, OutputId,
     RendererChoice, RendererKind, Runtime, Surface, ToplevelId, Until,
 };
 use wlr_sys as sys;
@@ -157,6 +157,7 @@ struct App {
     commits_wanted: usize,
     /// Leave the outputs alone. See `Foreign`.
     paused: bool,
+    opengl: Option<Foreign>,
     deadline: Instant,
     done: bool,
 }
@@ -181,6 +182,7 @@ impl App {
             commits: 0,
             commits_wanted: 0,
             paused: false,
+            opengl: None,
             deadline: Instant::now() + Duration::from_secs(20),
             done: false,
         }
@@ -244,6 +246,10 @@ impl wlr::OutputHandler for App {
         assert_eq!(rt.renderer_kind(), Some(kind), "it is in use by now");
         self.replaced.push(kind);
         self.paused = false;
+        if let Some(opengl) = self.opengl.take() {
+            assert!(!opengl.holds_the_window(self));
+            // Destroyed here, as the renderer that was replaced has been by now.
+        }
         // Only what is drawn from here on counts.
         self.latest.iter_mut().for_each(|shot| *shot = None);
         self.fresh = false;
@@ -578,15 +584,28 @@ fn decorate(runtime: &Runtime) {
     }
 }
 
-/// Put a buffer in the scene of which only the scene keeps anything.
-fn borrowed_buffer(runtime: &Runtime, buffer: &wlr::Buffer<'_>) -> NodeId {
+/// Put a pink buffer in the scene of which only the scene keeps anything.
+fn add_borrowed_buffer(runtime: &Runtime) {
+    let allocator = runtime.allocator_ref().expect("graphics");
+    let format = wlr::DrmFormat::new(
+        wlr::FourCc(u32::from_le_bytes(*b"XR24")),
+        [wlr::Modifier::LINEAR],
+    );
+    let buffer = allocator.create_buffer(32, 32, &format).expect("a buffer");
+    {
+        let mut mapped = buffer
+            .begin_data_ptr_access(wlr::DataPtrAccess::WRITE)
+            .expect("shared memory");
+        let pixels = mapped.data_mut().expect("writable");
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = shm_pixel(PINK, 0);
+        }
+    }
     let root = runtime.scene_root_node().expect("graphics");
-    let node = runtime.create_scene_buffer(root, Some(buffer));
+    let node = runtime.create_scene_buffer(root, Some(&buffer));
     let node = node.expect("a buffer node");
-    runtime
-        .set_node_position(node, 500, 300)
-        .expect("a live node");
-    node
+    let placed = runtime.set_node_position(node, 500, 300);
+    placed.expect("a live node");
 }
 
 struct Compositor<'d> {
@@ -827,24 +846,7 @@ fn the_cursor_and_borrowed_buffers_are_shown_again() {
     decorate(runtime);
     runtime.create_seat(&display, "seat0").expect("seat");
     runtime.set_cursor_shape(CursorShape::Text);
-    {
-        let allocator = runtime.allocator_ref().expect("graphics");
-        let format = wlr::DrmFormat::new(
-            wlr::FourCc(u32::from_le_bytes(*b"XR24")),
-            [wlr::Modifier::LINEAR],
-        );
-        let buffer = allocator.create_buffer(32, 32, &format).expect("a buffer");
-        {
-            let mut mapped = buffer
-                .begin_data_ptr_access(wlr::DataPtrAccess::WRITE)
-                .expect("shared memory");
-            let pixels = mapped.data_mut().expect("writable");
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                *pixel = shm_pixel(PINK, 0);
-            }
-        }
-        borrowed_buffer(runtime, &buffer);
-    }
+    add_borrowed_buffer(runtime);
 
     let mut app = App::new(runtime);
     app.on_lost = Some(RendererChoice::Pixman);
@@ -976,6 +978,32 @@ impl Foreign {
         Some(Foreign(renderer))
     }
 
+    /// Leave the node at a point as if it had been drawn with this renderer: a
+    /// GPU has a copy of the pixels, so the scene lets go of the buffer, and with
+    /// that nobody of wlroots' holds it.
+    fn upload_node(&self, app: &App, x: f64, y: f64) {
+        let node = buffer_node(app, x, y);
+        // SAFETY: as `scene_buffer_set_texture`, on a node that has been drawn, so
+        // that its listener is linked to the renderer of its texture. The scene
+        // finds it as it would after its own upload.
+        unsafe {
+            let texture = sys::wlr_texture_from_buffer(self.0, (*node).buffer);
+            assert!(!texture.is_null());
+            let private = &raw mut (*node).WLR_PRIVATE;
+            let link = &raw const (*private).renderer_destroy.link;
+            let (prev, next) = ((*link).prev, (*link).next);
+            (*prev).next = next;
+            (*next).prev = prev;
+            let old = std::mem::replace(&mut (*private).texture, texture);
+            sys::wl_signal_add(
+                &raw mut (*self.0).events.destroy,
+                &raw mut (*private).renderer_destroy,
+            );
+            // The CPU renderer's held the buffer.
+            sys::wlr_texture_destroy(old);
+        }
+    }
+
     /// Whether the client's window is one of its textures.
     fn holds_the_window(&self, app: &App) -> bool {
         // SAFETY: the window is there. Its buffer is null or live, and so is the
@@ -988,22 +1016,26 @@ impl Foreign {
     }
 }
 
-/// The surface of the client's window.
-fn window_surface(app: &App) -> *mut sys::wlr_surface {
+/// The buffer node at a point of the first output.
+fn buffer_node(app: &App, x: f64, y: f64) -> *mut sys::wlr_scene_buffer {
     // SAFETY: the scene of a live scene output is live, and what is found in it
     // is checked before it is taken for more than a node.
     unsafe {
         let scene = (*scene_output(&app.runtime, app.outputs[0])).scene;
         let root = &raw mut (*scene).tree.node;
-        let (x, y) = (&mut 0.0, &mut 0.0);
-        let node = sys::wlr_scene_node_at(root, 110.0, 110.0, x, y);
+        let node = sys::wlr_scene_node_at(root, x, y, &mut 0.0, &mut 0.0);
         assert!(!node.is_null());
-        assert_eq!(
-            (*node).type_,
-            sys::wlr_scene_node_type::WLR_SCENE_NODE_BUFFER
-        );
-        let buffer = sys::wlr_scene_buffer_from_node(node);
-        let surface = sys::wlr_scene_surface_try_from_buffer(buffer);
+        let kind = sys::wlr_scene_node_type::WLR_SCENE_NODE_BUFFER;
+        assert_eq!((*node).type_, kind);
+        sys::wlr_scene_buffer_from_node(node)
+    }
+}
+
+/// The surface of the client's window.
+fn window_surface(app: &App) -> *mut sys::wlr_surface {
+    // SAFETY: the node is live.
+    unsafe {
+        let surface = sys::wlr_scene_surface_try_from_buffer(buffer_node(app, 110.0, 110.0));
         assert!(!surface.is_null());
         (*surface).surface
     }
@@ -1025,7 +1057,14 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
     let display = Display::new().expect("display");
     let compositor = Compositor::new(&display);
     compositor.graphics();
-    decorate(&compositor.runtime);
+    let runtime = &compositor.runtime;
+    decorate(runtime);
+    add_borrowed_buffer(runtime);
+    // Hidden by the window, which covers it to the pixel.
+    let behind = runtime.add_rect(W as i32, H as i32, [1.0; 4]);
+    let behind = behind.expect("a rectangle");
+    runtime.set_rect_position(behind, 100, 100);
+    runtime.lower_rect_to_bottom(behind);
     let client = compositor.with_client();
 
     let mut app = App::new(&compositor.runtime);
@@ -1041,6 +1080,8 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
         app.step(move |app| {
             ask.answer();
             assert!(opengl.holds_the_window(app));
+            opengl.upload_node(app, 310.0, 310.0);
+            opengl.upload_node(app, 510.0, 310.0);
             // It got its buffer back and draws the next frame into it.
             ask.send(Ask::Scribble(RED));
             ask.answer();
@@ -1051,12 +1092,12 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
             } else {
                 app.replace(RendererChoice::Pixman);
             }
-            app.step(move |app| {
-                assert!(!opengl.holds_the_window(app));
-                // Destroys what is left of it, while the client is there.
-                drop(opengl);
-                let buffer = app.runtime.add_buffer(32, 32, &square(GREY)).expect("room");
-                app.runtime.set_buffer_position(buffer, 600, 300);
+            app.opengl = Some(opengl);
+            app.step(|app| {
+                // SAFETY: the node is live.
+                unsafe {
+                    sys::wlr_scene_buffer_set_opacity(buffer_node(app, 110.0, 110.0), 0.5);
+                }
             });
         });
     });
@@ -1066,12 +1107,26 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
         return None;
     }
 
-    let last = app.shots.len() - 1;
-    assert_decorated(&app, last);
+    let [.., switched, faded] = app.shots.as_slice() else {
+        panic!("two shots since the switch");
+    };
+    let (switched, faded) = (&switched[0], &faded[0]);
+    assert_decorated(&app, app.shots.len() - 2);
+    // The scene had let go of this one for good. A GPU that is gone had the only
+    // copy.
+    let borrowed = if lost { BLACK } else { PINK };
+    assert_eq!(switched.at(510, 310), borrowed);
+    // What the client left in the bytes that its format has no use for would show
+    // what is behind.
+    let window = switched.at(110, 110);
+    for (shown, full) in std::iter::zip(faded.at(110, 110), window).take(3) {
+        let half = i32::from(full) / 2 + 127;
+        assert!((i32::from(shown) - half).abs() <= 2, "{shown} of {full}");
+    }
     // Pixman's textures are the client's memory, which it was not given back.
-    assert_eq!(app.color(last, 10, 10), RED);
+    assert_eq!(switched.at(10, 10), RED);
     assert_eq!(app.unmapped, 0);
-    let colors = (app.color(0, 110, 110), app.color(last, 110, 110));
+    let colors = (app.color(0, 110, 110), window);
     compositor.end(client);
     Some(colors)
 }
