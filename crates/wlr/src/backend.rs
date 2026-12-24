@@ -12214,7 +12214,24 @@ unsafe fn enter_surface_under_cursor<S: Handlers>(
         // `surface` is live per the hit test's contract, which `send_enter`
         // upholds.
         Some((surface, sx, sy)) => unsafe {
+            // wlroots sends no motion to the point that the client was last told of, be it with
+            // the enter just now or before the window moved along with the cursor. But X11 has
+            // the cursor in one place on the screen, and gets it wrong without a motion. So it
+            // goes there from the next point, too near to matter.
+            let has_moved = runtime.inner.cursor_told_at.replace((x, y)) != (x, y);
             frame.send_enter(surface, sx, sy);
+            let state = &raw const (*seat).pointer_state;
+            #[cfg(wlr_has_xwayland)]
+            let is_x11 = !sys::wlr_xwayland_surface_try_from_wlr_surface(surface).is_null();
+            #[cfg(not(wlr_has_xwayland))]
+            let is_x11 = false;
+            if is_x11
+                && has_moved
+                && (*state).focused_surface == surface
+                && ((*state).sx, (*state).sy) == (sx, sy)
+            {
+                frame.send_motion(time_msec, sx + 1.0 / 256.0, sy);
+            }
             frame.send_motion(time_msec, sx, sy);
             surface
         },

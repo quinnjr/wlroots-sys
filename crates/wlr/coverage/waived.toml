@@ -2944,12 +2944,6 @@ note      = "Xwayland, feature-gated."
 milestone = "M12"
 
 [[waived]]
-symbol    = "wlr_xwayland_surface_try_from_wlr_surface"
-reason    = "not-yet"
-note      = "Xwayland, feature-gated."
-milestone = "M12"
-
-[[waived]]
 symbol    = "wlr_xwayland_surface_v1"
 reason    = "not-yet"
 note      = "Xwayland, feature-gated."

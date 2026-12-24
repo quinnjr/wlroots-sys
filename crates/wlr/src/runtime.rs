@@ -3196,6 +3196,8 @@ pub(crate) struct RuntimeInner {
     /// Whether [`Runtime::create_seat`] found an output layout to attach the
     /// cursor to. wlroots asserts one wherever it moves or maps the cursor.
     pub(crate) cursor_has_layout: std::cell::Cell<bool>,
+    /// Where the cursor was when its surface was last told where on it that is.
+    pub(crate) cursor_told_at: std::cell::Cell<(f64, f64)>,
     /// The xcursor theme manager, created alongside the seat. `None` exactly
     /// when `seat` is.
     pub(crate) xcursor: RefCell<Option<NonNull<sys::wlr_xcursor_manager>>>,
@@ -4354,6 +4356,7 @@ impl Runtime {
                 seat: RefCell::new(None),
                 cursor: RefCell::new(None),
                 cursor_has_layout: std::cell::Cell::new(false),
+                cursor_told_at: std::cell::Cell::new((0.0, 0.0)),
                 xcursor: RefCell::new(None),
                 cursor_image_loaded: std::cell::Cell::new(false),
                 named_cursor: std::cell::Cell::new(None),
