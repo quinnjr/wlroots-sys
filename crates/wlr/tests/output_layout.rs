@@ -198,3 +198,73 @@ fn layout_box_after_the_run_is_stale_and_misses_cleanly() {
     // miss cleanly (return `None`) rather than touch freed/reused memory.
     assert_eq!(runtime.schedule_frame(stale), None);
 }
+
+/// A compositor that moves its outputs can move the cursor with them: it goes
+/// to the point asked for, or the nearest one on an output.
+///
+/// Mutation checks: do nothing; let what is not finite through.
+#[test]
+fn the_cursor_goes_where_it_is_told_within_the_outputs() {
+    let _serial = common::headless_guard();
+    headless_env_two_outputs();
+    struct App {
+        runtime: wlr::Runtime,
+        outputs: Vec<wlr::OutputId>,
+        turns: u32,
+    }
+    impl wlr::OutputHandler for App {
+        fn new_output(&mut self, output: &wlr::Output<'_>) {
+            let _ = output.enable_with_preferred_mode();
+            self.runtime.init_output(output).expect("in the layout");
+            self.outputs.push(output.id());
+        }
+    }
+    impl wlr::ToplevelHandler for App {}
+    impl wlr::SeatHandler for App {}
+    impl wlr::FdHandler for App {}
+    impl wlr::LoopHandler for App {
+        fn should_stop(&mut self) -> bool {
+            self.turns += 1;
+            if self.outputs.len() < 2 {
+                return self.turns > 8;
+            }
+            let runtime = &self.runtime;
+            let moved = runtime.set_output_position(self.outputs[0], 0, 0);
+            assert!(moved.is_some());
+            let (_, _, width, height) = runtime.output_layout_box(self.outputs[0]).expect("a box");
+            assert!(
+                runtime
+                    .set_output_position(self.outputs[1], width, 0)
+                    .is_some()
+            );
+
+            let right = f64::from(width) + 30.0;
+            runtime.warp_cursor(right, 40.0);
+            assert_eq!(runtime.pointer_position(), (right, 40.0));
+            for (x, y) in [(f64::NAN, 1.0), (1.0, f64::INFINITY)] {
+                runtime.warp_cursor(x, y);
+                assert_eq!(runtime.pointer_position(), (right, 40.0));
+            }
+            runtime.warp_cursor(20.0, f64::from(height) + 500.0);
+            let (x, y) = runtime.pointer_position();
+            assert_eq!(x, 20.0);
+            assert!(
+                (f64::from(height) - 1.0..f64::from(height)).contains(&y),
+                "{y}"
+            );
+            true
+        }
+    }
+    let display = wlr::Display::new().expect("display");
+    let runtime = wlr::Runtime::new().expect("runtime");
+    let backend = wlr::Backend::autocreate(&display.event_loop()).expect("backend");
+    runtime.init_graphics(&display, &backend).expect("graphics");
+    runtime.create_seat(&display, "seat0").expect("seat");
+    let mut app = App {
+        runtime: runtime.clone(),
+        outputs: Vec::new(),
+        turns: 0,
+    };
+    let _ = backend.run_all(&display, &mut app, &runtime, wlr::Until::Turns(12));
+    assert_eq!(app.outputs.len(), 2);
+}

@@ -9758,8 +9758,16 @@ impl Runtime {
     /// always moves the cursor rather than no-op'ing on an out-of-bounds
     /// target). Passes a null device so no device mapping re-constrains the
     /// already-computed target. A no-op with no seat cursor, or one with no
-    /// layout.
-    pub(crate) fn warp_cursor(&self, x: f64, y: f64) {
+    /// layout, and for coordinates that are not finite.
+    ///
+    /// For a compositor that moves its outputs: the cursor stays where it is
+    /// in the layout, which is then on another output or none. Only the cursor
+    /// moves. No motion is announced and the pointer focus stays as it is
+    /// until the next one.
+    pub fn warp_cursor(&self, x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let Some(cursor) = self.placed_cursor_ptr() else {
             return;
         };
