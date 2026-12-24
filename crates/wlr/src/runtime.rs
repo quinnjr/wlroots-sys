@@ -9829,7 +9829,7 @@ impl Runtime {
 
     /// Warp the cursor to the layout point `(x, y)`, clamping to the nearest
     /// in-layout point if it falls outside the output layout
-    /// ([`wlr_cursor_warp_closest`], which — unlike [`wlr_cursor_warp`] —
+    /// (`wlr_cursor_warp_closest`, which — unlike `wlr_cursor_warp` —
     /// always moves the cursor rather than no-op'ing on an out-of-bounds
     /// target). Passes a null device so no device mapping re-constrains the
     /// already-computed target. A no-op with no seat cursor, or one with no
