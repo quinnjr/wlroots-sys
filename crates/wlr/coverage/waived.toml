@@ -81,12 +81,6 @@ note      = "Reachable only by implementing a wlroots vtable from Rust; see M13.
 milestone = "M13"
 
 [[waived]]
-symbol    = "wlr_backend_get_drm_fd"
-reason    = "not-yet"
-note      = "Backend-specific construction and the interfaces milestone."
-milestone = "M13"
-
-[[waived]]
 symbol    = "wlr_backend_impl"
 reason    = "interface-impl-only"
 note      = "Reachable only by implementing a wlroots vtable from Rust; see M13."

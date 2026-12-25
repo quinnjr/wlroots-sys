@@ -119,6 +119,7 @@ mod security_context;
 mod session_lock;
 mod subsurface;
 mod surface;
+mod surface_buffers;
 mod tearing;
 #[cfg(test)]
 mod test_support;

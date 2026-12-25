@@ -46,6 +46,7 @@ const RED: Color = [200, 0, 0, 255];
 const YELLOW: Color = [200, 200, 0, 255];
 const PINK: Color = [200, 0, 200, 255];
 const GREY: Color = [90, 90, 90, 255];
+const WHITE: Color = [255; 4];
 
 /// What an output shows.
 struct Shot {
@@ -185,6 +186,16 @@ struct App {
     /// Leave the outputs alone. See `Foreign`.
     paused: bool,
     opengl: Option<Foreign>,
+    /// How many frames had something new to show.
+    frames: usize,
+    /// The first damage from now on destroys the scene output of this one.
+    destroys: Option<OutputId>,
+    destroyed: Option<OutputId>,
+    /// How many of the renderers to come are lost as soon as they are in use.
+    losses_to_come: usize,
+    /// How often `should_stop` was asked, now and at each switch.
+    turns: usize,
+    replaced_at: Vec<usize>,
     deadline: Instant,
     done: bool,
 }
@@ -210,6 +221,12 @@ impl App {
             commits_wanted: 0,
             paused: false,
             opengl: None,
+            frames: 0,
+            destroys: None,
+            destroyed: None,
+            losses_to_come: 0,
+            turns: 0,
+            replaced_at: Vec::new(),
             deadline: Instant::now() + Duration::from_secs(20),
             done: false,
         }
@@ -228,7 +245,8 @@ impl App {
     fn ready(&self) -> bool {
         (self.fresh || self.paused)
             && self.outputs.len() >= 2
-            && self.latest.iter().all(Option::is_some)
+            && std::iter::zip(&self.outputs, &self.latest)
+                .all(|(id, shot)| shot.is_some() || self.destroyed == Some(*id))
             && self.toplevels.len() + self.layers.len() >= self.windows_wanted
             && self.replaced.len() >= self.replacements_wanted
             && self.commits >= self.commits_wanted
@@ -250,16 +268,31 @@ impl wlr::OutputHandler for App {
     }
 
     fn frame(&mut self, output: &Output<'_>) {
-        if self.paused {
+        let id = output.id();
+        if self.paused || self.destroyed == Some(id) {
             return;
         }
-        let id = output.id();
         let which = self.outputs.iter().position(|known| *known == id);
         let shot = draw(&self.runtime, id);
+        self.frames += usize::from(shot.is_some());
         if let (Some(which), Some(shot)) = (which, shot) {
             self.latest[which] = Some(shot);
             self.fresh |= which == 0;
         }
+    }
+
+    fn output_damaged(&mut self, _output: &Output<'_>, _damage: wlr::Region) {
+        let Some(other) = self.destroys.take() else {
+            return;
+        };
+        assert!(
+            self.replaced.len() >= self.replacements_wanted,
+            "no handler runs in the middle of a switch"
+        );
+        let id = self.runtime.scene_output(other).expect("in the scene");
+        let destroyed = self.runtime.destroy_scene_output(id);
+        destroyed.expect("nobody borrows it");
+        self.destroyed = Some(other);
     }
 
     fn renderer_lost(&mut self, rt: &Runtime) {
@@ -272,9 +305,14 @@ impl wlr::OutputHandler for App {
     fn renderer_replaced(&mut self, rt: &Runtime, kind: RendererKind) {
         assert_eq!(rt.renderer_kind(), Some(kind), "it is in use by now");
         self.replaced.push(kind);
+        self.replaced_at.push(self.turns);
+        if self.losses_to_come > 0 {
+            self.losses_to_come -= 1;
+            lose(rt, self.outputs[0]);
+        }
         self.paused = false;
         if let Some(opengl) = self.opengl.take() {
-            assert!(!opengl.holds_the_window(self));
+            assert!(!opengl.holds_the_window());
             // Destroyed here, as the renderer that was replaced has been by now.
         }
         // Only what is drawn from here on counts.
@@ -313,6 +351,7 @@ impl wlr::FdHandler for App {}
 
 impl wlr::LoopHandler for App {
     fn should_stop(&mut self) -> bool {
+        self.turns += 1;
         if self.ready() {
             // Taken here, where nothing is being drawn, and every client that is
             // waited for has been heard.
@@ -341,12 +380,17 @@ const W: u32 = 64;
 const H: u32 = 48;
 
 enum Ask {
-    /// Overwrite the pixels of every window without telling the server.
+    /// Overwrite the pixels of every window without telling the server, but for
+    /// those of `CommitOther`.
     Scribble(Color),
     /// Name the globals that a client connecting now would find.
     Globals,
     /// Give the toplevel a new shm buffer of this colour.
     Commit(Color),
+    /// The same with another buffer, as a client that has two of them.
+    CommitOther(Color),
+    /// Destroy the buffer of `Commit`, and commit without one.
+    Forget,
     /// Give the toplevel a dmabuf, or what passes for one.
     CommitDmabuf,
     /// Say something and wait for the answer.
@@ -445,13 +489,13 @@ fn idle_client(
     queue.roundtrip(&mut state).expect("acknowledged");
 
     let frame = (W * H * 4) as usize;
-    let file = common::create_shm_backing(shm_path, frame as u64 * 3);
+    let file = common::create_shm_backing(shm_path, frame as u64 * 4);
     let fill = |index: usize, color: Color, fourth: u8| {
         let pixels = shm_pixel(color, fourth).repeat((W * H) as usize);
         file.write_all_at(&pixels, (index * frame) as u64)
             .expect("draw");
     };
-    let pool = shm.create_pool(file.as_fd(), frame as i32 * 3, &qh, ());
+    let pool = shm.create_pool(file.as_fd(), frame as i32 * 4, &qh, ());
     let buffer = |index: usize, format| {
         let (width, height) = (W as i32, H as i32);
         let offset = (index * frame) as i32;
@@ -467,7 +511,8 @@ fn idle_client(
     fill(1, layer_color, 255);
     let first = buffer(0, wl_shm::Format::Xrgb8888);
     let second = buffer(1, wl_shm::Format::Argb8888);
-    let third = buffer(2, wl_shm::Format::Xrgb8888);
+    let mut third = buffer(2, wl_shm::Format::Xrgb8888);
+    let fourth = buffer(3, wl_shm::Format::Xrgb8888);
     show(&window, &first);
     show(&panel, &second);
     queue.roundtrip(&mut state).expect("shown");
@@ -490,6 +535,17 @@ fn idle_client(
             Ask::Commit(color) => {
                 fill(2, color, 0);
                 show(&window, &third);
+                queue.roundtrip(&mut state).expect("still connected");
+            }
+            Ask::CommitOther(color) => {
+                fill(3, color, 0);
+                show(&window, &fourth);
+                queue.roundtrip(&mut state).expect("still connected");
+            }
+            Ask::Forget => {
+                third.destroy();
+                third = buffer(2, wl_shm::Format::Xrgb8888);
+                window.commit();
                 queue.roundtrip(&mut state).expect("still connected");
             }
             Ask::CommitDmabuf => {
@@ -867,6 +923,86 @@ fn outputs_that_come_during_and_after_a_switch_use_the_new_renderer() {
     assert_eq!(app.color(3, 610, 310), RED);
 }
 
+#[test]
+fn a_handler_that_destroys_an_output_waits_for_the_switch_to_end() {
+    let _serial = common::headless_guard();
+    headless("pixman");
+    let display = Display::new().expect("display");
+    let compositor = Compositor::new(&display);
+    compositor.graphics();
+    decorate(&compositor.runtime);
+    let mut app = App::new(&compositor.runtime);
+    app.step(|app| {
+        app.replace(RendererChoice::Pixman);
+        app.destroys = Some(app.outputs[1]);
+    });
+    compositor.run(&mut app);
+    assert_eq!(app.destroyed, Some(app.outputs[1]));
+    assert_eq!(app.shots[1].len(), 1);
+    assert_eq!(app.color(1, 310, 310), YELLOW);
+}
+
+/// The event loop goes on between two switches.
+#[test]
+fn renderers_that_are_lost_at_once_do_not_hold_up_the_clients() {
+    let _serial = common::headless_guard();
+    headless("pixman");
+    let display = Display::new().expect("display");
+    let compositor = Compositor::new(&display);
+    compositor.graphics();
+    decorate(&compositor.runtime);
+    let mut app = App::new(&compositor.runtime);
+    app.on_lost = Some(RendererChoice::Pixman);
+    app.step(|app| {
+        app.losses_to_come = 9;
+        app.replace(RendererChoice::Pixman);
+        app.replacements_wanted += 9;
+    });
+    compositor.run(&mut app);
+    assert_eq!((app.lost, app.replaced.len()), (9, 10));
+    for three in app.replaced_at.windows(3) {
+        assert!(three[0] < three[2], "{:?}", app.replaced_at);
+    }
+    assert_decorated(&app, 1);
+}
+
+/// As after a switch from a GPU that drew 16-bit floats, which pixman does not.
+#[test]
+fn an_output_in_a_format_that_is_not_known_any_more_gets_the_usual_one() {
+    let _serial = common::headless_guard();
+    headless("pixman");
+    let display = Display::new().expect("display");
+    let compositor = Compositor::new(&display);
+    compositor.graphics();
+    decorate(&compositor.runtime);
+    fn format(app: &App, output: usize) -> *mut u32 {
+        let scene_output = scene_output(&app.runtime, app.outputs[output]);
+        // SAFETY: a live scene output's output is live.
+        unsafe { &raw mut (*(*scene_output).output).render_format }
+    }
+    let known = u32::from_le_bytes(*b"XR30");
+    let mut app = App::new(&compositor.runtime);
+    app.step(move |app| {
+        // SAFETY: as above. Nothing is drawn before the switch.
+        unsafe {
+            format(app, 0).write(u32::from_le_bytes(*b"AB4H"));
+            format(app, 1).write(known);
+        }
+        app.replace(RendererChoice::Pixman);
+    });
+    app.step(move |app| {
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(format(app, 0).read(), u32::from_le_bytes(*b"XR24"));
+            assert_eq!(format(app, 1).read(), known);
+        }
+        let buffer = app.runtime.add_buffer(32, 32, &square(RED)).expect("room");
+        app.runtime.set_buffer_position(buffer, 600, 300);
+    });
+    compositor.run(&mut app);
+    assert_decorated(&app, 1);
+}
+
 /// A buffer that the consumer gave to the scene and let go of, and the cursor.
 #[test]
 fn the_cursor_and_borrowed_buffers_are_shown_again() {
@@ -986,7 +1122,11 @@ fn a_switch_outside_of_a_run_happens_in_the_next_one() {
 /// but the drivers. It has no buffers to draw an output into, so those stay with
 /// pixman, and nothing may be drawn as long as the two are mixed. That is the
 /// state a switch finds: textures of the renderer that goes.
-struct Foreign(*mut sys::wlr_renderer);
+struct Foreign {
+    renderer: *mut sys::wlr_renderer,
+    /// That of the client's window.
+    surface: *mut sys::wlr_surface,
+}
 
 impl Foreign {
     /// `None` where there is no OpenGL. Leaves the outputs alone if there is.
@@ -999,16 +1139,19 @@ impl Foreign {
             sys::wlr_renderer_autocreate((*output).backend)
         };
         if renderer.is_null() {
+            assert!(
+                ["WLR_REQUIRE_GL", "WLR_REQUIRE_DRM"].map(std::env::var_os) == [None, None],
+                "this needs OpenGL, if only on the CPU"
+            );
             eprintln!("skipping: no OpenGL here");
             return None;
         }
         app.paused = true;
         // SAFETY: the window is there, and its compositor is live. Nothing is
         // drawn while paused.
-        unsafe {
-            sys::wlr_compositor_set_renderer((*window_surface(app)).compositor, renderer);
-        }
-        Some(Foreign(renderer))
+        let surface = window_surface(app);
+        unsafe { sys::wlr_compositor_set_renderer((*surface).compositor, renderer) };
+        Some(Foreign { renderer, surface })
     }
 
     /// Leave the node at a point as if it had been drawn with this renderer: a
@@ -1020,7 +1163,7 @@ impl Foreign {
         // that its listener is linked to the renderer of its texture. The scene
         // finds it as it would after its own upload.
         unsafe {
-            let texture = sys::wlr_texture_from_buffer(self.0, (*node).buffer);
+            let texture = sys::wlr_texture_from_buffer(self.renderer, (*node).buffer);
             assert!(!texture.is_null());
             let private = &raw mut (*node).WLR_PRIVATE;
             let link = &raw const (*private).renderer_destroy.link;
@@ -1029,7 +1172,7 @@ impl Foreign {
             (*next).prev = prev;
             let old = std::mem::replace(&mut (*private).texture, texture);
             sys::wl_signal_add(
-                &raw mut (*self.0).events.destroy,
+                &raw mut (*self.renderer).events.destroy,
                 &raw mut (*private).renderer_destroy,
             );
             // The CPU renderer's held the buffer.
@@ -1038,13 +1181,16 @@ impl Foreign {
     }
 
     /// Whether the client's window is one of its textures.
-    fn holds_the_window(&self, app: &App) -> bool {
+    fn holds_the_window(&self) -> bool {
         // SAFETY: the window is there. Its buffer is null or live, and so is the
         // texture of that.
         unsafe {
-            let buffer = (*window_surface(app)).buffer;
-            assert!(!buffer.is_null() && !(*buffer).texture.is_null());
-            (*(*buffer).texture).renderer == self.0
+            let buffer = (*self.surface).buffer;
+            if buffer.is_null() {
+                return false;
+            }
+            assert!(!(*buffer).texture.is_null());
+            (*(*buffer).texture).renderer == self.renderer
         }
     }
 }
@@ -1078,13 +1224,22 @@ impl Drop for Foreign {
     fn drop(&mut self) {
         // SAFETY: made here, and nothing uses it any more: wlroots asserts that
         // nobody listens.
-        unsafe { sys::wlr_renderer_destroy(self.0) };
+        unsafe { sys::wlr_renderer_destroy(self.renderer) };
     }
 }
 
-/// Run a client whose window is an OpenGL texture when the switch to the CPU
-/// comes, and return the colours of the window before it and after.
-fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
+/// What the window's client did before the switch to the CPU, and what is to be
+/// seen of the window then: `None` for nothing but what is behind it.
+struct Case {
+    lost: bool,
+    /// Each comes with one commit of the window, by when it is one of OpenGL's
+    /// textures.
+    asks: Vec<Ask>,
+    window: Option<Color>,
+}
+
+fn from_an_opengl_texture(case: Case) {
+    let _serial = common::headless_guard();
     headless("pixman");
     common::isolated_runtime_dir();
     let display = Display::new().expect("display");
@@ -1100,7 +1255,8 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
     runtime.lower_rect_to_bottom(behind);
     let client = compositor.with_client();
 
-    let mut app = App::new(&compositor.runtime);
+    let Case { lost, asks, window } = case;
+    let mut app = App::new(runtime);
     app.windows_wanted = 2;
     let ask = Rc::clone(&client);
     app.step(move |app| {
@@ -1108,11 +1264,21 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
             app.fresh = true;
             return;
         };
-        app.commits_wanted = app.commits + 1;
-        ask.send(Ask::Commit(PINK));
+        app.opengl = Some(opengl);
+        for one in asks {
+            let ask = Rc::clone(&ask);
+            app.step(move |app| {
+                app.commits_wanted = app.commits + 1;
+                ask.send(one);
+                let ask = Rc::clone(&ask);
+                app.script.push_front(Box::new(move |_| {
+                    ask.answer();
+                }));
+            });
+        }
         app.step(move |app| {
-            ask.answer();
-            assert!(opengl.holds_the_window(app));
+            let opengl = app.opengl.as_ref().expect("made above");
+            assert!(opengl.holds_the_window());
             opengl.upload_node(app, 310.0, 310.0);
             opengl.upload_node(app, 510.0, 310.0);
             // It got its buffer back and draws the next frame into it.
@@ -1125,22 +1291,28 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
             } else {
                 app.replace(RendererChoice::Pixman);
             }
-            app.opengl = Some(opengl);
-            app.step(|app| {
-                // SAFETY: both nodes are live. A move has the scene find out anew
-                // what is hidden behind it.
+            app.step(move |app| {
+                // A move has the scene find out anew what is hidden behind it.
+                // SAFETY: the nodes are live.
                 unsafe {
-                    let borrowed = buffer_node(app, 510.0, 310.0);
-                    sys::wlr_scene_node_set_position(&raw mut (*borrowed).node, 510, 300);
-                    sys::wlr_scene_buffer_set_opacity(buffer_node(app, 110.0, 110.0), 0.5);
+                    if !lost {
+                        let borrowed = buffer_node(app, 510.0, 310.0);
+                        sys::wlr_scene_node_set_position(&raw mut (*borrowed).node, 510, 300);
+                    }
+                    if window.is_some() {
+                        let node = buffer_node(app, 110.0, 110.0);
+                        sys::wlr_scene_buffer_set_opacity(node, 0.5);
+                    }
                 }
+                let more = app.runtime.add_buffer(32, 32, &square(GREY)).expect("room");
+                app.runtime.set_buffer_position(more, 600, 300);
             });
         });
     });
     compositor.run(&mut app);
     if app.replaced.is_empty() {
         compositor.end(client);
-        return None;
+        return;
     }
 
     let [.., switched, faded] = app.shots.as_slice() else {
@@ -1150,43 +1322,94 @@ fn from_an_opengl_texture(lost: bool) -> Option<(Color, Color)> {
     assert_decorated(&app, app.shots.len() - 2);
     // The scene had let go of this one for good. A GPU that is gone had the only
     // copy.
-    let borrowed = if lost { BLACK } else { PINK };
+    let borrowed = if lost { WHITE } else { PINK };
     assert_eq!(switched.at(510, 310), borrowed);
     if !lost {
         assert_eq!(faded.at(515, 310), PINK, "opaque wherever it is");
     }
+    assert_eq!(switched.at(110, 110), window.unwrap_or(WHITE));
     // What the client left in the bytes that its format has no use for would show
     // what is behind.
-    let window = switched.at(110, 110);
-    for (shown, full) in std::iter::zip(faded.at(110, 110), window).take(3) {
-        let half = i32::from(full) / 2 + 127;
-        assert!((i32::from(shown) - half).abs() <= 2, "{shown} of {full}");
+    if let Some(window) = window {
+        for (shown, full) in std::iter::zip(faded.at(110, 110), window).take(3) {
+            let half = i32::from(full) / 2 + 127;
+            assert!((i32::from(shown) - half).abs() <= 2, "{shown} of {full}");
+        }
     }
     // Pixman's textures are the client's memory, which it was not given back.
     assert_eq!(switched.at(10, 10), RED);
     assert_eq!(app.unmapped, 0);
-    let colors = (app.color(0, 110, 110), window);
+
+    // Nothing is new from here on, and so nothing is drawn.
+    let quiet = |what: &str| {
+        let mut app = App::new(&compositor.runtime);
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            let turn = Until::Turns(1);
+            let ran = compositor
+                .backend
+                .run_all(&display, &mut app, &compositor.runtime, turn);
+            ran.expect("run_all");
+        }
+        assert!(app.frames <= 2, "{} frames after {what}", app.frames);
+    };
+    quiet("the switch");
+    client.send(Ask::Forget);
+    quiet("a commit without a buffer");
+    client.answer();
     compositor.end(client);
-    Some(colors)
 }
 
 /// The client may be half way through its next frame, in the very memory that the
 /// texture was made from, so that is not what is to be shown.
 #[test]
 fn an_opengl_texture_is_read_back() {
-    let _serial = common::headless_guard();
-    if let Some(colors) = from_an_opengl_texture(false) {
-        assert_eq!(colors, (GREEN, PINK));
-    }
+    from_an_opengl_texture(Case {
+        lost: false,
+        asks: vec![Ask::Commit(PINK)],
+        window: Some(PINK),
+    });
+}
+
+/// The scene asks the client's buffer whether it is opaque, and one that is gone
+/// says no.
+#[test]
+fn a_window_whose_buffer_is_gone_stays_opaque() {
+    from_an_opengl_texture(Case {
+        lost: false,
+        asks: vec![Ask::Commit(PINK), Ask::Forget],
+        window: Some(PINK),
+    });
 }
 
 /// Unless there is nobody left to ask.
 #[test]
 fn a_lost_opengl_texture_is_made_from_the_clients_memory() {
-    let _serial = common::headless_guard();
-    if let Some(colors) = from_an_opengl_texture(true) {
-        assert_eq!(colors, (GREEN, RED));
-    }
+    from_an_opengl_texture(Case {
+        lost: true,
+        asks: vec![Ask::Commit(PINK)],
+        window: Some(RED),
+    });
+}
+
+/// The second goes into the texture that was made from the first, and only that
+/// one is known to wlroots.
+#[test]
+fn the_newest_of_two_buffers_is_what_a_lost_texture_is_made_from() {
+    from_an_opengl_texture(Case {
+        lost: true,
+        asks: vec![Ask::Commit(PINK), Ask::CommitOther(BLUE)],
+        window: Some(BLUE),
+    });
+}
+
+#[test]
+fn a_window_with_nothing_left_of_it_is_not_drawn_over_and_over() {
+    from_an_opengl_texture(Case {
+        lost: true,
+        asks: vec![Ask::Commit(PINK), Ask::Forget],
+        window: None,
+    });
 }
 
 // --- on a render node ------------------------------------------------------
@@ -1271,7 +1494,11 @@ fn from_opengl_to_the_cpu_and_back() {
     }
     assert_eq!(app.color(0, 110, 110), GREEN);
     assert_eq!(app.color(1, 110, 110), GREEN, "read back from the GPU");
-    assert_eq!(app.color(2, 110, 110), GREEN, "a dmabuf cannot be shown");
+    // It cannot be shown. wlroots kept the last contents until 0.20.3.
+    // SAFETY: only returns a number.
+    let keeps_contents = unsafe { sys::wlr_version_get_micro() } < 3;
+    let window = if keeps_contents { GREEN } else { BLACK };
+    assert_eq!(app.color(2, 110, 110), window);
     assert_eq!(app.color(2, 610, 310), GREY);
     assert_eq!(app.color(3, 110, 110), PINK, "shared memory can");
     assert_eq!(app.color(4, 110, 110), PINK, "uploaded to the GPU");

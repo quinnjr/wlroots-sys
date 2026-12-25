@@ -244,9 +244,12 @@ failures.
   through the new `OutputHandler::renderer_lost` instead.
 - `RendererRef<'_>` and `AllocatorRef<'_>`, from `Runtime::renderer_ref()` and
   `Runtime::allocator_ref()` — **non-owning** views of the pair
-  `Runtime::init_graphics` creates and deliberately never frees. They carry the
-  same queries with no `Drop` and no way to acquire one, because handing out an
-  owning type for those would put a double free one `drop` away.
+  `Runtime::init_graphics` creates, which only `Runtime::replace_renderer` ever
+  frees. They carry the same queries with no `Drop` and no way to acquire one,
+  because handing out an owning type for those would put a double free one `drop`
+  away. A pair that was lent out through either is **leaked** when it is
+  replaced, as a view of it may still be around: a compositor that switches asks
+  `Runtime::renderer_kind()` instead.
 - `Texture<'r>` — borrows the renderer that made it, which is how wlroots'
   "textures must be destroyed separately" stops being a rule to remember and
   becomes a compile error (`tests/ui/texture_outlives_renderer.rs`).

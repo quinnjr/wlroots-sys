@@ -2407,6 +2407,13 @@ pub(crate) struct RuntimeInner {
     /// out the pair in use, which can then never be freed.
     pub(crate) renderer_lent: std::cell::Cell<bool>,
 
+    /// The buffers that the clients' surfaces show. See `surface_buffers.rs`.
+    pub(crate) surface_buffers:
+        RefCell<HashMap<NonNull<sys::wlr_surface>, Box<crate::surface_buffers::SurfaceBuffers>>>,
+
+    /// The listeners that fill it.
+    pub(crate) compositor_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
+
     /// The `linux-dmabuf` global that is on offer. Display-owned.
     pub(crate) linux_dmabuf: std::cell::Cell<Option<NonNull<sys::wlr_linux_dmabuf_v1>>>,
 
@@ -4289,6 +4296,8 @@ impl Runtime {
                 pending_renderer: RefCell::new(None),
                 lost_delivery: std::cell::Cell::new(None),
                 lost_watch: RefCell::new(None),
+                surface_buffers: RefCell::new(HashMap::new()),
+                compositor_watch: RefCell::new(None),
                 renderer_is_lost: std::cell::Cell::new(false),
                 renderer_lent: std::cell::Cell::new(false),
                 linux_dmabuf: std::cell::Cell::new(None),
@@ -4862,10 +4871,10 @@ impl Runtime {
             self.inner.linux_dmabuf.set(linux_dmabuf);
 
             let compositor = sys::wlr_compositor_create(display.as_ptr(), 6, renderer.as_ptr());
-            if compositor.is_null() {
-                return Err(Error::Create("wlr_compositor_create"));
-            }
-            *self.inner.compositor.borrow_mut() = NonNull::new(compositor);
+            let compositor =
+                NonNull::new(compositor).ok_or(Error::Create("wlr_compositor_create"))?;
+            *self.inner.compositor.borrow_mut() = Some(compositor);
+            crate::surface_buffers::watch_compositor(self, compositor);
             // Display-owned like the compositor and `wlr_data_device_manager`,
             // so there is nothing this crate destroys; the pointer is kept
             // so the `wlr_subcompositor` type stays referenced by the safe
@@ -12579,7 +12588,10 @@ impl Runtime {
     /// The allocator in use, as a **non-owning** view. `None` before
     /// [`init_graphics`](Runtime::init_graphics) has run.
     ///
-    /// Borrowed, and never freed once lent, for the same reason [`renderer_ref`](Runtime::renderer_ref) is.
+    /// Borrowed, for the same reason [`renderer_ref`](Runtime::renderer_ref) is,
+    /// and like that one, once lent out, never freed: after
+    /// [`replace_renderer`](Runtime::replace_renderer) both the old allocator and
+    /// the old renderer stay in memory.
     pub fn allocator_ref(&self) -> Option<AllocatorRef<'_>> {
         let raw = self.inner.graphics.borrow().as_ref().map(|g| g.allocator)?;
         self.inner.renderer_lent.set(true);

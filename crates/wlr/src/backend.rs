@@ -4618,6 +4618,16 @@ unsafe fn bound_of(l: *mut sys::wl_listener) -> *mut Bound {
     l.cast::<Bound>()
 }
 
+/// What [`Registration::link_bare`] was given as `session` for this listener.
+///
+/// # Safety
+///
+/// As for [`bound_of`].
+pub(crate) unsafe fn context_of(l: *mut sys::wl_listener) -> *const () {
+    // SAFETY: forwarded.
+    unsafe { (*bound_of(l)).session }
+}
+
 /// The type-erased `session` pointer a [`Registration`] was linked with.
 ///
 /// The counterpart of [`bound_of`] for callbacks installed with
@@ -5266,6 +5276,10 @@ unsafe extern "C" fn on_pointer_grab_end<S: Handlers>(
 /// goes on until a round has neither.
 fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
     let runtime = session.runtime;
+    // Once, or a renderer that is lost whenever it draws would keep the clients
+    // waiting for as long as the handler makes another. That one is for the next
+    // call, which comes without blocking, as it does whenever a handler ran.
+    switch_renderer(session);
     loop {
         let delivered = session.dispatcher.delivered();
         runtime.end_finished_popup_grab();
@@ -5282,8 +5296,6 @@ fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
         // `RuntimeInner::pending_foreign_toplevel_destroys`.
         runtime.drain_pending_foreign_toplevel_destroys();
         deliver_grab_end(session);
-        // Before the frames it asks for are.
-        switch_renderer(session);
         // libwayland does this itself just before it waits, with no regard to
         // what comes of it. wlroots asks for frames this way, and reports some
         // as presented. All of the above can add to it.
@@ -5301,9 +5313,16 @@ fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
 
 /// Put a renderer to use that a handler asked for, and tell the handler.
 fn switch_renderer<S>(session: &Session<'_, S>) {
+    // As a handler frame: the switch emits signals from the middle of its walks,
+    // and a handler that destroyed an output or a node then would free what they
+    // go on to. What they cause is delivered after `RendererReplaced`.
+    //
     // SAFETY: `settle` runs between the turns of the loop, when no handler is
     // running and no wlroots call is on the stack.
-    let Some(kind) = (unsafe { session.runtime.apply_pending_renderer() }) else {
+    let replaced = session
+        .dispatcher
+        .in_handler_frame(|| unsafe { session.runtime.apply_pending_renderer() });
+    let Some(kind) = replaced else {
         return;
     };
     let deliver = session.deliver;

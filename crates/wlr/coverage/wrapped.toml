@@ -69,6 +69,11 @@ module = "backend"
 item   = "Backend::autocreate"
 
 [[wrapped]]
+symbol = "wlr_backend_get_drm_fd"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
 symbol = "wlr_backend_start"
 module = "backend"
 item   = "Backend::run_all"

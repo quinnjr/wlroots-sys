@@ -29,6 +29,10 @@ use crate::{Backend, Error, Region, RendererKind, Result, Runtime, sys};
 /// meaning nothing.
 const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
 
+/// `DRM_FORMAT_XRGB8888`: what outputs are drawn in unless told otherwise. Every
+/// renderer knows it.
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+
 /// Which renderer [`Runtime::init_graphics_with`] and
 /// [`Runtime::replace_renderer`] make.
 ///
@@ -308,22 +312,26 @@ unsafe fn upload_source(
     }
 }
 
-/// Give `client` a texture of `renderer` in place of the one it has. `opaque`
-/// says that its fourth channel means nothing.
+/// Give `client` a texture of `renderer` in place of the one it has, and say
+/// whether it has one now. `opaque` says that its fourth channel means nothing,
+/// and `shown` is the client's buffer that it shows, if that is known.
 ///
 /// Left alone where there are no pixels to be had, for the old renderer's
-/// `destroy` to take its texture away.
+/// `destroy` to take its texture away. No node may show it then: the scene asks
+/// for another frame whenever there is no texture to draw, without end.
 ///
 /// # Safety
 ///
-/// Both must be live, `client`'s texture null or of a renderer that is still
-/// live, which must work unless `lost`, and no mapping of its source open.
+/// `renderer`, `client` and `shown` must be live, `client`'s texture null or of a
+/// renderer that is still live, which must work unless `lost`, and no mapping of
+/// `shown` or of its source open.
 unsafe fn move_client_buffer(
     renderer: NonNull<sys::wlr_renderer>,
     client: NonNull<sys::wlr_client_buffer>,
+    shown: Option<NonNull<sys::wlr_buffer>>,
     opaque: bool,
     lost: bool,
-) {
+) -> bool {
     let client = client.as_ptr();
     // SAFETY: the caller guarantees the buffer. Its `renderer_destroy` listener
     // is linked, if only to itself, from its creation until it is freed, with
@@ -332,8 +340,11 @@ unsafe fn move_client_buffer(
     // made it. The texture belongs to it alone.
     unsafe {
         let old = (*client).texture;
-        if old.is_null() || (*old).renderer == renderer.as_ptr() {
-            return;
+        if old.is_null() {
+            return false;
+        }
+        if (*old).renderer == renderer.as_ptr() {
+            return true;
         }
         // What is shown now, if it can still be asked for. The client's buffer
         // may hold half of its next frame.
@@ -352,18 +363,80 @@ unsafe fn move_client_buffer(
                 pixels.as_ptr().cast(),
             );
         }
+        // One of another size was committed since, and could not be uploaded.
+        let size = ((*client).base.width, (*client).base.height);
+        let shown = shown.filter(|shown| {
+            let shown = shown.as_ptr();
+            ((*shown).width, (*shown).height) == size
+        });
+        if texture.is_null()
+            && let Some(shown) = shown
+        {
+            texture = upload_source(renderer, shown.as_ptr());
+        }
+        // The first that was uploaded into the texture, which may be old.
         if texture.is_null() && !(*client).source.is_null() {
             texture = upload_source(renderer, (*client).source);
         }
         if texture.is_null() {
-            return;
+            return false;
         }
         let listener = &raw mut (*client).WLR_PRIVATE.renderer_destroy;
         crate::backend::remove_listener(listener);
         (*client).texture = texture;
         sys::wlr_texture_destroy(old);
         sys::wl_signal_add(&raw mut (*renderer.as_ptr()).events.destroy, listener);
+        true
     }
+}
+
+/// Whether `renderer` can draw into buffers of `format`.
+///
+/// # Safety
+///
+/// `renderer` must be live.
+unsafe fn draws_format(renderer: NonNull<sys::wlr_renderer>, format: u32) -> bool {
+    // SAFETY: the caller guarantees the renderer, whose set lives as long. That
+    // one is null for a renderer that draws nothing.
+    unsafe {
+        let Some(formats) = (*(*renderer.as_ptr()).WLR_PRIVATE.impl_).get_render_formats else {
+            return false;
+        };
+        let formats = formats(renderer.as_ptr());
+        !formats.is_null() && !sys::wlr_drm_format_set_get(formats, format).is_null()
+    }
+}
+
+/// Whether `renderer` can make a texture of `buffer`.
+///
+/// # Safety
+///
+/// Both must be live, and no mapping of `buffer` open.
+unsafe fn takes_buffer(renderer: NonNull<sys::wlr_renderer>, buffer: *mut sys::wlr_buffer) -> bool {
+    // SAFETY: forwarded; the texture is not used by anybody else.
+    unsafe {
+        let texture = sys::wlr_texture_from_buffer(renderer.as_ptr(), buffer);
+        let is_taken = !texture.is_null();
+        sys::wlr_texture_destroy(texture);
+        is_taken
+    }
+}
+
+/// The device number of the node that `renderer` draws with.
+///
+/// # Safety
+///
+/// `renderer` must be live.
+unsafe fn device_of(renderer: NonNull<sys::wlr_renderer>) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: forwarded; the descriptor is the renderer's, which outlives the
+    // borrow, and is not negative.
+    let fd = unsafe {
+        let fd = sys::wlr_renderer_get_drm_fd(renderer.as_ptr());
+        (fd >= 0).then(|| std::os::fd::BorrowedFd::borrow_raw(fd))?
+    };
+    let node = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+    Some(node.metadata().ok()?.rdev())
 }
 
 /// Collect the buffer nodes under `node`, hidden ones too.
@@ -417,8 +490,8 @@ unsafe fn scene_outputs(scene: NonNull<sys::wlr_scene>) -> Vec<NonNull<sys::wlr_
     found
 }
 
-/// Have `scene_output` drawn anew from edge to edge, and stop it from waiting
-/// for a fence that `renderer` never signals.
+/// Have `scene_output` drawn anew from edge to edge, with fences if `renderer`
+/// signals them and without if it never does.
 ///
 /// # Safety
 ///
@@ -431,7 +504,9 @@ unsafe fn refresh_scene_output(
     // SAFETY: the caller guarantees both, and a scene output's output is live.
     // The timelines are the scene output's own references, or null, which
     // `wlr_scene_output_destroy` and the frame code both check for; they are
-    // given up as the former does it. The damage lives through the emission.
+    // given up as the former does it, and unreferencing null does nothing. The
+    // points go on counting, which suits a new timeline too. The damage lives
+    // through the emission.
     unsafe {
         // Made at its creation if the renderer of the time could signal them. A
         // frame then waits for one whatever renderer drew it, and with one that
@@ -446,6 +521,23 @@ unsafe fn refresh_scene_output(
                 if !old.is_null() {
                     sys::wlr_drm_syncobj_timeline_signal(old, u64::MAX);
                     sys::wlr_drm_syncobj_timeline_unref(old);
+                }
+            }
+        } else if (*scene_output).WLR_PRIVATE.in_timeline.is_null() {
+            // As `wlr_scene_output_create` makes them. It works without, too, so
+            // that they cannot be made is no failure here.
+            let private = &raw mut (*scene_output).WLR_PRIVATE;
+            let backend = (*(*scene_output).output).backend;
+            let fd = sys::wlr_backend_get_drm_fd(backend);
+            if fd >= 0 && (*backend).features.timeline {
+                let in_timeline = sys::wlr_drm_syncobj_timeline_create(fd);
+                let out_timeline = sys::wlr_drm_syncobj_timeline_create(fd);
+                if in_timeline.is_null() || out_timeline.is_null() {
+                    sys::wlr_drm_syncobj_timeline_unref(in_timeline);
+                    sys::wlr_drm_syncobj_timeline_unref(out_timeline);
+                } else {
+                    (*private).in_timeline = in_timeline;
+                    (*private).out_timeline = out_timeline;
                 }
             }
         }
@@ -491,14 +583,20 @@ impl Runtime {
     /// working one:
     ///
     /// ```no_run
-    /// # struct App { quit: bool }
+    /// # struct App { quit: bool, losses: u32 }
     /// use wlr::{RendererChoice, RendererKind, Runtime};
     ///
     /// impl wlr::OutputHandler for App {
     ///     fn renderer_lost(&mut self, rt: &Runtime) {
-    ///         // The GPU again if it is back, else the CPU.
+    ///         // The GPU again if it is back, else the CPU. That for good if the
+    ///         // GPU does not stay, as it might be lost by every frame.
+    ///         self.losses += 1;
+    ///         let first = match self.losses {
+    ///             1 => RendererChoice::Auto,
+    ///             _ => RendererChoice::Pixman,
+    ///         };
     ///         let replaced = rt
-    ///             .replace_renderer(RendererChoice::Auto)
+    ///             .replace_renderer(first)
     ///             .or_else(|_| rt.replace_renderer(RendererChoice::Pixman));
     ///         if let Err(error) = replaced {
     ///             eprintln!("no renderer: {error}");
@@ -521,7 +619,8 @@ impl Runtime {
     /// next one, when no handler is running; then
     /// [`renderer_replaced`](crate::OutputHandler::renderer_replaced) is called.
     /// That makes this safe to call from any handler, `renderer_lost` included.
-    /// Until then [`renderer_kind`](Runtime::renderer_kind) and
+    /// Clients are served between two switches, even if every new renderer is lost
+    /// at once. Until then [`renderer_kind`](Runtime::renderer_kind) and
     /// [`commit_output`](Runtime::commit_output) go on with the old one. Another
     /// call before that takes the place of this one.
     ///
@@ -532,15 +631,19 @@ impl Runtime {
     /// # What becomes of what is on the screen
     ///
     /// * Outputs, also ones that come later, use the new renderer, and are drawn
-    ///   anew in full.
+    ///   anew in full. One that was given a format with
+    ///   [`OutputState::set_render_format`](crate::OutputState::set_render_format)
+    ///   which the new renderer cannot draw goes back to `XRGB8888`.
     /// * Windows, popups, layer surfaces and lock surfaces stay mapped, and keep
     ///   their contents without the client doing anything: read back from the old
     ///   renderer, or if that is lost, from the shared memory the client drew
     ///   into.
-    /// * That leaves nothing to show for a **dmabuf** after a loss, for a client
-    ///   that has destroyed its buffer, and for a pixel format the CPU renderer
-    ///   does not know. Such a window is mapped but empty until the client
-    ///   commits a buffer the new renderer can take.
+    /// * After a loss that leaves nothing to show for a **dmabuf**, for a client
+    ///   that has destroyed its buffer, and for a pixel format the new renderer
+    ///   does not know. Without a loss the same goes for a dmabuf in a format that
+    ///   a GPU can only sample (external-only, as video often is), which cannot be
+    ///   read back. Such a window is mapped but invisible, with what is behind it
+    ///   in its place, until the client commits a buffer the new renderer can take.
     /// * Buffers of [`add_buffer`](Runtime::add_buffer) and its relatives are
     ///   shown again from a copy this crate keeps. One given to
     ///   [`create_scene_buffer`](Runtime::create_scene_buffer) or
@@ -554,9 +657,18 @@ impl Runtime {
     /// The CPU renderer cannot read a dmabuf. The `linux-dmabuf` global is
     /// withdrawn, so that clients started from now on use shared memory. Clients
     /// that already bound it are not told, because the protocol has no way to:
-    /// they stay connected and keep getting frame callbacks, but their window
-    /// keeps showing its last contents, or none after a loss, until they are
-    /// restarted or a GPU renderer is back.
+    /// they stay connected and mapped. A client that draws nothing new keeps its
+    /// contents as said above. The next dmabuf it commits cannot be shown: from
+    /// wlroots 0.20.3 on its window is invisible then, and before it keeps
+    /// showing the last contents. That ends when the client is restarted or a GPU
+    /// renderer is back.
+    ///
+    /// The `wl_shm` global is not touched, and goes on naming the formats of the
+    /// renderer that [`init_graphics`](Runtime::init_graphics) made. Every
+    /// renderer takes `ARGB8888`, `XRGB8888` and most others with 8 bits per
+    /// channel. A buffer in one of the rest that only the first renderer knew,
+    /// such as 16-bit floats after a switch to the CPU, or `BGRA8888` after one
+    /// from it to OpenGL, cannot be shown either, with the same result.
     ///
     /// # Errors
     ///
@@ -656,7 +768,7 @@ impl Runtime {
         self.watch_renderer();
 
         // SAFETY: both pairs are live until the last step. The scene, the
-        // compositor and the table entries are live, as their owners guarantee,
+        // compositor and the outputs are live, as their owners guarantee,
         // and nobody is walking or drawing any of it, as this function's caller
         // guarantees. No mapping is open, which was asked above.
         unsafe {
@@ -678,6 +790,13 @@ impl Runtime {
                         renderer.as_ptr(),
                     );
                     debug_assert!(fits, "the output was checked against this pair");
+                    // What a consumer had it drawn in, such as one with 16 bits
+                    // per channel. With one that the renderer does not know every
+                    // commit fails, and nothing says so before that.
+                    let format = &raw mut (*output.as_ptr()).render_format;
+                    if !draws_format(renderer, *format) {
+                        *format = DRM_FORMAT_XRGB8888;
+                    }
                 }
             }
             self.move_dmabufs(old_renderer, renderer);
@@ -707,9 +826,33 @@ impl Runtime {
         lost: bool,
     ) {
         // SAFETY: the caller guarantees the scene and that its nodes stay. A
-        // node's buffer is live or null. A surface's row goes before the surface
-        // does, and its buffer is live or null too.
+        // node's buffer is live or null, and so is a surface's, which leaves the
+        // table before it is freed.
         unsafe {
+            // First, as only a surface still knows whether its buffer was opaque
+            // and which one it was. Also those that no node shows, such as a
+            // cursor's.
+            let surfaces: Vec<_> = {
+                let surfaces = self.inner.surface_buffers.borrow();
+                let shown = surfaces
+                    .iter()
+                    .map(|(raw, buffers)| (*raw, buffers.shown()));
+                shown.collect()
+            };
+            for (surface, shown) in surfaces {
+                let surface = surface.as_ptr();
+                let Some(client) = NonNull::new((*surface).buffer) else {
+                    continue;
+                };
+                let opaque = (*surface).WLR_PRIVATE.opaque;
+                if !move_client_buffer(renderer, client, shown, opaque, lost) {
+                    // As wlroots leaves a surface whose upload failed. The lock is
+                    // the surface's own.
+                    (*surface).buffer = std::ptr::null_mut();
+                    sys::wlr_buffer_unlock(&raw mut (*client.as_ptr()).base);
+                }
+            }
+
             let mut nodes = Vec::new();
             buffer_nodes(&raw mut (*scene.as_ptr()).tree.node, &mut nodes);
             for node in nodes {
@@ -719,15 +862,21 @@ impl Runtime {
                 if !buffer.is_null()
                     && let Some(client) = NonNull::new(sys::wlr_client_buffer_get(buffer))
                 {
-                    move_client_buffer(renderer, client, opaque, lost);
+                    if !move_client_buffer(renderer, client, None, opaque, lost) {
+                        sys::wlr_scene_buffer_set_buffer(raw, std::ptr::null_mut());
+                    }
                     continue;
                 }
                 let texture = (*raw).WLR_PRIVATE.texture;
-                if texture.is_null() || self.keeps_pixels_of(node) {
-                    // Uploaded from the buffer that the node has, if any.
+                if (texture.is_null() && buffer.is_null()) || self.keeps_pixels_of(node) {
+                    // Nothing to show, or uploaded from the buffer when drawn.
                     continue;
                 }
-                let read = if lost { None } else { read_back(texture) };
+                let read = if lost || texture.is_null() {
+                    None
+                } else {
+                    read_back(texture)
+                };
                 if let Some((width, height, mut pixels)) = read {
                     if opaque {
                         for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -742,23 +891,15 @@ impl Runtime {
                     let copy = create_pixel_buffer(width, height, &pixels);
                     sys::wlr_scene_buffer_set_buffer(raw, copy);
                     sys::wlr_buffer_drop(copy);
-                } else if !buffer.is_null() {
+                } else if !buffer.is_null() && takes_buffer(renderer, buffer) {
                     // Somebody holds it, which may be the old texture only. Set
                     // again, it is the node's until the next upload.
                     let held = PixelLock::new(buffer);
                     sys::wlr_scene_buffer_set_buffer(raw, buffer);
                     drop(held);
-                }
-            }
-            // Those that no node shows, such as a drag icon's or a cursor's.
-            let surfaces: Vec<_> = {
-                let surfaces = self.inner.surfaces.borrow();
-                surfaces.values().map(|entry| entry.raw).collect()
-            };
-            for surface in surfaces {
-                let surface = surface.as_ptr();
-                if let Some(client) = NonNull::new((*surface).buffer) {
-                    move_client_buffer(renderer, client, (*surface).WLR_PRIVATE.opaque, lost);
+                } else {
+                    // Told, the scene shows what is behind it.
+                    sys::wlr_scene_buffer_set_buffer(raw, std::ptr::null_mut());
                 }
             }
         }
@@ -793,8 +934,10 @@ impl Runtime {
         // SAFETY: forwarded. The display is the one the graphics were made on,
         // which outlives them.
         unsafe {
-            // The same GPU back again offers the same formats.
-            let same = crate::render::kind_of(old.as_ptr()) == crate::render::kind_of(new.as_ptr());
+            // The same GPU back again offers the same formats. Not another one of
+            // the machine's.
+            let same = crate::render::kind_of(old.as_ptr()) == crate::render::kind_of(new.as_ptr())
+                && device_of(old) == device_of(new);
             if same && self.inner.linux_dmabuf.get().is_some() == imports_dmabufs(new) {
                 return;
             }
