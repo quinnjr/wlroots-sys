@@ -1996,12 +1996,6 @@ note      = "Buffer-sharing, screen capture and DRM lease protocols."
 milestone = "M10"
 
 [[waived]]
-symbol    = "wlr_single_pixel_buffer_v1_try_from_buffer"
-reason    = "not-yet"
-note      = "Buffer-sharing, screen capture and DRM lease protocols."
-milestone = "M10"
-
-[[waived]]
 symbol    = "wlr_surface_accepts_tablet_v2"
 reason    = "internal"
 note      = "The per-tablet tablet object is wlroots-internal; this crate exposes no handle for it."

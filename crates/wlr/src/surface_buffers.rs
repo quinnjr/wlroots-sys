@@ -21,6 +21,10 @@ use crate::{Runtime, sys};
 struct WeakBuffer(Box<Watched>);
 
 struct Watched {
+    /// R, G, B and A of a buffer that has only that, one of
+    /// `wp_single_pixel_buffer_manager_v1`. A client need not keep it, and
+    /// wlroots goes on to draw it from memory just the same.
+    pixel: Option<[u8; 4]>,
     buffer: Cell<Option<NonNull<sys::wlr_buffer>>>,
     destroy: RefCell<Option<Registration>>,
 }
@@ -30,7 +34,15 @@ impl WeakBuffer {
     ///
     /// `buffer` must be live.
     unsafe fn new(buffer: NonNull<sys::wlr_buffer>) -> Self {
+        // SAFETY: the caller guarantees the buffer; null says it is another kind.
+        let single =
+            unsafe { sys::wlr_single_pixel_buffer_v1_try_from_buffer(buffer.as_ptr()).as_ref() };
+        let pixel = single.map(|single| {
+            [single.r, single.g, single.b, single.a]
+                .map(|full| (u64::from(full) * 0xff / u64::from(u32::MAX)) as u8)
+        });
         let watched = Box::new(Watched {
+            pixel,
             buffer: Cell::new(Some(buffer)),
             destroy: RefCell::new(None),
         });
@@ -60,6 +72,15 @@ unsafe extern "C" fn on_buffer_destroy(l: *mut sys::wl_listener, _: *mut std::ff
     }
 }
 
+/// Where to get from what a surface shows, but for its texture.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shown {
+    /// The client's buffer, if there still is one.
+    pub(crate) buffer: Option<NonNull<sys::wlr_buffer>>,
+    /// All of its pixels, if that is one. R, G, B and A.
+    pub(crate) pixel: Option<[u8; 4]>,
+}
+
 /// The buffers of one surface.
 pub(crate) struct SurfaceBuffers {
     runtime: *const RuntimeInner,
@@ -74,9 +95,15 @@ pub(crate) struct SurfaceBuffers {
 }
 
 impl SurfaceBuffers {
-    /// The buffer whose pixels are on the screen, if the client still has it.
-    pub(crate) fn shown(&self) -> Option<NonNull<sys::wlr_buffer>> {
-        self.shown.borrow().as_ref()?.0.buffer.get()
+    /// What is known of the pixels that are on the screen.
+    pub(crate) fn shown(&self) -> Shown {
+        match self.shown.borrow().as_ref() {
+            Some(WeakBuffer(watched)) => Shown {
+                buffer: watched.buffer.get(),
+                pixel: watched.pixel,
+            },
+            None => Shown::default(),
+        }
     }
 }
 

@@ -23,6 +23,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::buffer::{DRM_FORMAT_ABGR8888, create_pixel_buffer};
+use crate::surface_buffers::Shown;
 use crate::{Backend, Error, Region, RendererKind, Result, Runtime, sys};
 
 /// `DRM_FORMAT_XBGR8888`: as [`DRM_FORMAT_ABGR8888`], with the fourth byte
@@ -314,7 +315,7 @@ unsafe fn upload_source(
 
 /// Give `client` a texture of `renderer` in place of the one it has, and say
 /// whether it has one now. `opaque` says that its fourth channel means nothing,
-/// and `shown` is the client's buffer that it shows, if that is known.
+/// and `shown` is what is known of the client's buffer that it shows.
 ///
 /// Left alone where there are no pixels to be had, for the old renderer's
 /// `destroy` to take its texture away. No node may show it then: the scene asks
@@ -322,13 +323,13 @@ unsafe fn upload_source(
 ///
 /// # Safety
 ///
-/// `renderer`, `client` and `shown` must be live, `client`'s texture null or of a
-/// renderer that is still live, which must work unless `lost`, and no mapping of
-/// `shown` or of its source open.
+/// `renderer`, `client` and `shown.buffer` must be live, `client`'s texture null
+/// or of a renderer that is still live, which must work unless `lost`, and no
+/// mapping of `shown.buffer` or of its source open.
 unsafe fn move_client_buffer(
     renderer: NonNull<sys::wlr_renderer>,
     client: NonNull<sys::wlr_client_buffer>,
-    shown: Option<NonNull<sys::wlr_buffer>>,
+    shown: Shown,
     opaque: bool,
     lost: bool,
 ) -> bool {
@@ -365,14 +366,23 @@ unsafe fn move_client_buffer(
         }
         // One of another size was committed since, and could not be uploaded.
         let size = ((*client).base.width, (*client).base.height);
-        let shown = shown.filter(|shown| {
-            let shown = shown.as_ptr();
-            ((*shown).width, (*shown).height) == size
+        let buffer = shown.buffer.filter(|buffer| {
+            let buffer = buffer.as_ptr();
+            ((*buffer).width, (*buffer).height) == size
         });
         if texture.is_null()
-            && let Some(shown) = shown
+            && let Some(buffer) = buffer
         {
-            texture = upload_source(renderer, shown.as_ptr());
+            texture = upload_source(renderer, buffer.as_ptr());
+        }
+        // The scene draws this one without a texture, but not in a node that is
+        // made from now on, and takes a buffer without one for a failed upload.
+        if texture.is_null()
+            && let Some(pixel) = shown.pixel.filter(|_| size == (1, 1))
+        {
+            let data = pixel.as_ptr().cast();
+            let format = DRM_FORMAT_ABGR8888;
+            texture = sys::wlr_texture_from_pixels(renderer.as_ptr(), format, 4, 1, 1, data);
         }
         // The first that was uploaded into the texture, which may be old.
         if texture.is_null() && !(*client).source.is_null() {
@@ -639,8 +649,8 @@ impl Runtime {
     ///   renderer, or if that is lost, from the shared memory the client drew
     ///   into.
     /// * After a loss that leaves nothing to show for a **dmabuf**, for a client
-    ///   that has destroyed its buffer, and for a pixel format the new renderer
-    ///   does not know. Without a loss the same goes for a dmabuf in a format that
+    ///   that has destroyed its buffer (unless that was a single pixel), and for a
+    ///   pixel format the new renderer does not know. Without a loss the same goes for a dmabuf in a format that
     ///   a GPU can only sample (external-only, as video often is), which cannot be
     ///   read back. Such a window is mapped but invisible, with what is behind it
     ///   in its place, until the client commits a buffer the new renderer can take.
@@ -862,7 +872,7 @@ impl Runtime {
                 if !buffer.is_null()
                     && let Some(client) = NonNull::new(sys::wlr_client_buffer_get(buffer))
                 {
-                    if !move_client_buffer(renderer, client, None, opaque, lost) {
+                    if !move_client_buffer(renderer, client, Shown::default(), opaque, lost) {
                         sys::wlr_scene_buffer_set_buffer(raw, std::ptr::null_mut());
                     }
                     continue;
@@ -955,7 +965,8 @@ impl Runtime {
     /// Those that have can still send buffers. wlroots would test them on the
     /// GPU that is gone, and disconnect a client whose buffer fails: Mesa asks
     /// in the way that has no other answer (`create_immed`). So they all pass,
-    /// and the upload fails instead, which only keeps the window as it is.
+    /// and the upload fails instead, which leaves the client connected: its window
+    /// is invisible then, or before wlroots 0.20.3 stays as it is.
     ///
     /// # Safety
     ///

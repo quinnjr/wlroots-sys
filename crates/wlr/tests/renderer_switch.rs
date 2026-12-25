@@ -28,6 +28,8 @@ use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wlr::{
@@ -389,6 +391,8 @@ enum Ask {
     Commit(Color),
     /// The same with another buffer, as a client that has two of them.
     CommitOther(Color),
+    /// Give the toplevel a buffer of a single pixel, stretched, and destroy that.
+    CommitPixel(Color),
     /// Destroy the buffer of `Commit`, and commit without one.
     Forget,
     /// Give the toplevel a dmabuf, or what passes for one.
@@ -469,7 +473,12 @@ fn idle_client(
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
     let dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1> = globals.bind(&qh, 3..=3, ()).ok();
 
+    let viewporter: wp_viewporter::WpViewporter = globals.bind(&qh, 1..=1, ()).expect("viewporter");
+    let pixels: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 =
+        globals.bind(&qh, 1..=1, ()).expect("single pixels");
+
     let window = compositor.create_surface(&qh, ());
+    let viewport = viewporter.get_viewport(&window, &qh, ());
     let xdg = wm_base.get_xdg_surface(&window, &qh, ());
     let _toplevel = xdg.get_toplevel(&qh, ());
     window.commit();
@@ -540,6 +549,14 @@ fn idle_client(
             Ask::CommitOther(color) => {
                 fill(3, color, 0);
                 show(&window, &fourth);
+                queue.roundtrip(&mut state).expect("still connected");
+            }
+            Ask::CommitPixel(color) => {
+                let [r, g, b, a] = color.map(|part| u32::from(part) * 0x0101_0101);
+                let pixel = pixels.create_u32_rgba_buffer(r, g, b, a, &qh, ());
+                viewport.set_destination(W as i32, H as i32);
+                show(&window, &pixel);
+                pixel.destroy();
                 queue.roundtrip(&mut state).expect("still connected");
             }
             Ask::Forget => {
@@ -619,6 +636,9 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Client {
 delegate_noop!(Client: wl_compositor::WlCompositor);
 delegate_noop!(Client: wl_shm_pool::WlShmPool);
 delegate_noop!(Client: zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(Client: wp_viewporter::WpViewporter);
+delegate_noop!(Client: wp_viewport::WpViewport);
+delegate_noop!(Client: wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_buffer::WlBuffer);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
@@ -721,6 +741,9 @@ impl<'d> Compositor<'d> {
         let (runtime, display) = (&self.runtime, self.display);
         runtime.create_xdg_shell(display, 6).expect("xdg shell");
         runtime.create_layer_shell(display, 4).expect("layer shell");
+        runtime.create_viewporter(display).expect("viewporter");
+        let pixels = runtime.create_single_pixel_buffer_manager(display);
+        pixels.expect("single pixels");
         let socket = display.add_socket_auto().expect("socket");
         Rc::new(Idle::spawn(&socket, GREEN, BLUE))
     }
@@ -1256,6 +1279,7 @@ fn from_an_opengl_texture(case: Case) {
     let client = compositor.with_client();
 
     let Case { lost, asks, window } = case;
+    let pixel = matches!(asks.last(), Some(Ask::CommitPixel(_)));
     let mut app = App::new(runtime);
     app.windows_wanted = 2;
     let ask = Rc::clone(&client);
@@ -1302,6 +1326,15 @@ fn from_an_opengl_texture(case: Case) {
                     if window.is_some() {
                         let node = buffer_node(app, 110.0, 110.0);
                         sys::wlr_scene_buffer_set_opacity(node, 0.5);
+                        if pixel {
+                            // As in a node that is made only now, for which the
+                            // scene has not remembered the colour.
+                            assert!(!(*node).buffer.is_null(), "still shown");
+                            let buffer = sys::wlr_buffer_lock((*node).buffer);
+                            sys::wlr_scene_buffer_set_buffer(node, std::ptr::null_mut());
+                            sys::wlr_scene_buffer_set_buffer(node, buffer);
+                            sys::wlr_buffer_unlock(buffer);
+                        }
                     }
                 }
                 let more = app.runtime.add_buffer(32, 32, &square(GREY)).expect("room");
@@ -1331,9 +1364,11 @@ fn from_an_opengl_texture(case: Case) {
     // What the client left in the bytes that its format has no use for would show
     // what is behind.
     if let Some(window) = window {
-        for (shown, full) in std::iter::zip(faded.at(110, 110), window).take(3) {
+        // In the middle, as a single pixel is blurred towards the edges.
+        let middle = faded.at(100 + W / 2, 100 + H / 2);
+        for (shown, full) in std::iter::zip(middle, window).take(3) {
             let half = i32::from(full) / 2 + 127;
-            assert!((i32::from(shown) - half).abs() <= 2, "{shown} of {full}");
+            assert!((i32::from(shown) - half).abs() <= 4, "{shown} of {full}");
         }
     }
     // Pixman's textures are the client's memory, which it was not given back.
@@ -1399,6 +1434,16 @@ fn the_newest_of_two_buffers_is_what_a_lost_texture_is_made_from() {
     from_an_opengl_texture(Case {
         lost: true,
         asks: vec![Ask::Commit(PINK), Ask::CommitOther(BLUE)],
+        window: Some(BLUE),
+    });
+}
+
+/// A client may destroy this kind of buffer at once and count on its colour.
+#[test]
+fn a_window_of_a_single_pixel_keeps_its_colour() {
+    from_an_opengl_texture(Case {
+        lost: true,
+        asks: vec![Ask::CommitPixel(BLUE)],
         window: Some(BLUE),
     });
 }

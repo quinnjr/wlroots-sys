@@ -1789,6 +1789,11 @@ module = "runtime"
 item   = "Runtime::create_single_pixel_buffer_manager"
 
 [[wrapped]]
+symbol = "wlr_single_pixel_buffer_v1_try_from_buffer"
+module = "surface_buffers"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
 symbol = "wlr_subcompositor"
 module = "runtime"
 item   = "Runtime::init_graphics"
