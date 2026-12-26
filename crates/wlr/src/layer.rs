@@ -361,11 +361,18 @@ impl<'h> LayerSurface<'h> {
             .unwrap_or_default()
     }
 
-    /// The process that connected the client of this surface, unless it has no
-    /// number in the compositor's pid namespace.
+    /// The process that made the client's socket, unless it has no number in the
+    /// compositor's pid namespace.
     ///
-    /// That a process has this number shows what it is only for as long as it
-    /// runs, and for one in a sandbox it may be who started that. See
+    /// That need not be the one that uses the connection now. A process can
+    /// connect, leave the connection to a child, and then run a program that you
+    /// trust in its own place. Of a socket pair (`WAYLAND_SOCKET`) it is whoever
+    /// made the pair, which may be the compositor. And once the process has
+    /// ended, another one can get its number.
+    ///
+    /// So to look up which program the process runs proves nothing. What you can
+    /// rely on is that it is a child that you started yourself, have not reaped
+    /// yet, and that connects by itself. For one in a sandbox see
     /// [`security_context`](Self::security_context).
     ///
     /// Added in 0.20.43.
@@ -385,7 +392,10 @@ impl<'h> LayerSurface<'h> {
     ///
     /// Never one without
     /// [`create_security_context_manager`](crate::Runtime::create_security_context_manager),
-    /// so `None` does not show that the client is outside of any sandbox.
+    /// so `None` does not show that the client is outside of any sandbox. It is
+    /// `None` as well while the client disconnects. So ask in
+    /// [`new_layer_surface`](crate::ToplevelHandler::new_layer_surface), and
+    /// remember the answer.
     ///
     /// Added in 0.20.43.
     #[must_use]
