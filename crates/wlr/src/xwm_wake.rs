@@ -35,6 +35,17 @@
 //! goes for a wlroots with the fix. As it is the window manager's own connection
 //! that is used, an Xwayland without clients still ends when it is due.
 //!
+//! # Never waiting for X
+//!
+//! `xcb_flush` waits until everything is written, and the X server may not be
+//! reading, as it is busy or stopped. So as wlroots does, this
+//! writes only if the socket has room, and otherwise says that the wake is
+//! still to be sent, for the loop to come back soon.
+//!
+//! Room for some of it is room for all. Linux reports a socket as writable while
+//! at most a quarter of its buffer is taken, which is 208 KiB unless configured
+//! otherwise, and libxcb holds back 16 KiB at most.
+//!
 //! # Why the xcb functions are declared here
 //!
 //! `wlr-sys` binds `wlr_.*` only, so `xcb_connection_t` is bound but no xcb
@@ -43,7 +54,7 @@
 //! `crates/wlr/build.rs` probes `xcb` to put `-lxcb` on the link line.
 
 use std::cell::Cell;
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_short, c_uint, c_ulong, c_void};
 use std::ptr::NonNull;
 
 use crate::sys;
@@ -81,9 +92,43 @@ unsafe extern "C" {
         event_mask: u32,
         event: *const c_char,
     ) -> VoidCookie;
+    fn xcb_get_file_descriptor(c: *mut sys::xcb_connection_t) -> c_int;
     fn xcb_flush(c: *mut sys::xcb_connection_t) -> c_int;
     // Since libxcb 1.14.
     fn xcb_total_read(c: *mut sys::xcb_connection_t) -> u64;
+}
+
+/// `struct pollfd`.
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+// From `<poll.h>`.
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
+}
+
+const POLLOUT: c_short = 4;
+
+/// Whether what libxcb has to write can be written without waiting.
+///
+/// # Safety
+///
+/// `conn` must be a live connection without an error.
+unsafe fn has_room(conn: *mut sys::xcb_connection_t) -> bool {
+    // SAFETY: the caller guarantees the connection, which owns the descriptor, and
+    // `poll` is given one entry.
+    unsafe {
+        let mut socket = PollFd {
+            fd: xcb_get_file_descriptor(conn),
+            events: POLLOUT,
+            revents: 0,
+        };
+        poll(&raw mut socket, 1, 0) == 1 && socket.revents & POLLOUT != 0
+    }
 }
 
 /// `XCB_CLIENT_MESSAGE`.
@@ -186,23 +231,29 @@ unsafe extern "C" fn on_event(
 /// Make wlroots' window manager handle whatever libxcb may have queued for it.
 /// See the module docs. Does nothing while the window manager isn't running.
 ///
+/// Returns whether that is still to be done, as X takes nothing at the moment.
+/// Then call this again soon, whether or not anything happens.
+///
 /// # Safety
 ///
 /// `xwayland` must be a live `wlr_xwayland` that [`watch`] was given, used on the
 /// event-loop thread outside its handling of X11 events.
-pub(crate) unsafe fn wake_xwm(xwayland: NonNull<sys::wlr_xwayland>) {
+#[must_use]
+pub(crate) unsafe fn wake_xwm(xwayland: NonNull<sys::wlr_xwayland>) -> bool {
     // SAFETY: per this function's contract; the connection, when there is
     // one, is the window manager's own and lives as long as `xwayland`'s xwm.
     unsafe {
         let conn = sys::wlr_xwayland_get_xwm_connection(xwayland.as_ptr());
-        wake_if_read(conn, &*(*xwayland.as_ptr()).data.cast::<Watch>());
+        wake_if_read(conn, &*(*xwayland.as_ptr()).data.cast::<Watch>())
     }
 }
 
+/// [`wake_xwm`] for its connection.
+///
 /// # Safety
 ///
 /// `conn` must be null or a live connection, and `watch` be kept for it.
-unsafe fn wake_if_read(conn: *mut sys::xcb_connection_t, watch: &Watch) {
+unsafe fn wake_if_read(conn: *mut sys::xcb_connection_t, watch: &Watch) -> bool {
     // SAFETY: the caller guarantees the connection. The setup and the screens in
     // it are its own, and live as long.
     unsafe {
@@ -210,19 +261,22 @@ unsafe fn wake_if_read(conn: *mut sys::xcb_connection_t, watch: &Watch) {
             // The next one counts from zero.
             watch.handled.set(0);
             watch.woken.set(None);
-            return;
+            return false;
         }
         let read = xcb_total_read(conn);
         if read == watch.handled.get() || Some(read) == watch.woken.get() {
-            return;
+            return false;
         }
         let setup = xcb_get_setup(conn);
         if setup.is_null() {
-            return;
+            return false;
         }
         let screens = xcb_setup_roots_iterator(setup);
         if screens.rem < 1 || screens.data.is_null() {
-            return;
+            return false;
+        }
+        if !has_room(conn) {
+            return true;
         }
         let event = wake_message((*screens.data).root);
         xcb_send_event(
@@ -236,6 +290,7 @@ unsafe fn wake_if_read(conn: *mut sys::xcb_connection_t, watch: &Watch) {
         // Not from before: what that read came ahead of the wake, which another
         // one would only read into the queue again.
         watch.woken.set(Some(xcb_total_read(conn)));
+        false
     }
 }
 
@@ -244,6 +299,7 @@ mod tests {
     use std::io::{ErrorKind, Read, Write};
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     use super::*;
 
@@ -298,12 +354,61 @@ mod tests {
         /// How many wakes `watch` has it send.
         fn wakes(&mut self, watch: &Watch) -> usize {
             // SAFETY: the connection is live, and the only one of `watch`.
-            unsafe { wake_if_read(self.conn, watch) };
+            let unsent = unsafe { wake_if_read(self.conn, watch) };
+            assert!(!unsent, "there is room");
+            self.received()
+        }
+
+        /// How many events it has sent since the last time.
+        fn received(&mut self) -> usize {
             let mut sent = Vec::new();
             let end = self.server.read_to_end(&mut sent).expect_err("still open");
             assert_eq!(end.kind(), ErrorKind::WouldBlock);
             assert_eq!(sent.len() % 44, 0, "`SendEvent`s");
             sent.len() / 44
+        }
+    }
+
+    impl Fake {
+        /// Send an event, but for writing it.
+        fn send(&self) {
+            // SAFETY: the connection is live, and an event has 32 bytes.
+            unsafe { xcb_send_event(self.conn, 0, 1, 0, wake_message(1).as_ptr().cast()) };
+        }
+
+        fn has_room(&self) -> bool {
+            // SAFETY: the connection is live.
+            unsafe { has_room(self.conn) }
+        }
+
+        /// Write events until there is no more room, and return how many.
+        fn fill(&self) -> usize {
+            let mut sent = 0;
+            while self.has_room() {
+                self.send();
+                // SAFETY: the connection is live, and there is room.
+                unsafe { xcb_flush(self.conn) };
+                sent += 1;
+            }
+            sent
+        }
+
+        /// What [`wake_if_read`] returns, and whether it did so by itself. If not,
+        /// the server makes room after a while.
+        fn wakes_at_once(&self, watch: &Watch) -> (bool, bool) {
+            let mut server = self.server.try_clone().expect("another");
+            let (done, is_done) = std::sync::mpsc::channel();
+            let rescue = std::thread::spawn(move || {
+                let in_time = is_done.recv_timeout(Duration::from_secs(5)).is_ok();
+                if !in_time {
+                    let _ = server.read_to_end(&mut Vec::new());
+                }
+                in_time
+            });
+            // SAFETY: the connection is live, and the only one of `watch`.
+            let unsent = unsafe { wake_if_read(self.conn, watch) };
+            let _ = done.send(());
+            (unsent, rescue.join().expect("the rescue"))
         }
     }
 
@@ -335,6 +440,45 @@ mod tests {
         watch.handled.set(1);
         watch.woken.set(Some(before));
         assert_eq!(x.wakes(&watch), 1);
+    }
+
+    #[test]
+    fn a_wake_waits_for_room_without_blocking() {
+        let mut x = Fake::new();
+        let watch = Watch::new();
+        watch.handled.set(1);
+        let sent = x.fill();
+        // This has to wait, too.
+        x.send();
+        for _ in 0..3 {
+            assert_eq!(x.wakes_at_once(&watch), (true, true));
+        }
+        assert_eq!(watch.woken.get(), None);
+        assert_eq!(x.received(), sent, "nothing was written");
+
+        assert_eq!(x.wakes(&watch), 2, "what waited, and the wake");
+        assert_eq!(x.wakes(&watch), 0);
+    }
+
+    /// The least room there can be, for the most that libxcb keeps.
+    #[test]
+    fn a_wake_that_finds_room_takes_all_that_waits_along() {
+        let mut x = Fake::new();
+        let watch = Watch::new();
+        watch.handled.set(1);
+        let mut sent = x.fill();
+        let mut one = [0; 44];
+        while !x.has_room() {
+            x.server.read_exact(&mut one).expect("there is more");
+            sent -= 1;
+        }
+        // Of 16384 bytes, with the wake.
+        let waiting = 16384 / 44 - 1;
+        for _ in 0..waiting {
+            x.send();
+        }
+        assert_eq!(x.wakes_at_once(&watch), (false, true));
+        assert_eq!(x.received(), sent + waiting + 1);
     }
 
     #[test]

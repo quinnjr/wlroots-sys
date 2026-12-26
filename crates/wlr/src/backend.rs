@@ -2358,16 +2358,26 @@ impl<'d> Backend<'d> {
             if let Some(0) = remaining {
                 return Ok(());
             }
-            let timeout = if idle && remaining.is_none() { -1 } else { 0 };
             // Whatever ran since the last turn, and in it, may have left X11 events
             // where nothing looks at them.
             //
             // SAFETY: the display owns the `wlr_xwayland`, and is live for this
             // call. No wlroots call is on the stack here.
             #[cfg(wlr_has_xwayland)]
-            if let Some(xwayland) = runtime.xwayland_ptr() {
-                unsafe { crate::xwm_wake::wake_xwm(xwayland) };
-            }
+            let come_back = runtime
+                .xwayland_ptr()
+                .is_some_and(|xwayland| unsafe { crate::xwm_wake::wake_xwm(xwayland) });
+            #[cfg(not(wlr_has_xwayland))]
+            let come_back = false;
+            let timeout = if !idle || remaining.is_some() {
+                0
+            } else if come_back {
+                // Milliseconds, until X may take something again. Nothing says when
+                // it does.
+                10
+            } else {
+                -1
+            };
             // Called directly via `wl_event_loop_dispatch`, rather than
             // through `EventLoop::dispatch`, so a signal landing mid-poll
             // (`EINTR`) can be retried with the same timeout instead of

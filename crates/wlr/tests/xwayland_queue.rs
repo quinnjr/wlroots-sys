@@ -15,14 +15,17 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::x11::{Client, skip};
+use rustix::process::{Pid, Signal, getpid, kill_process, set_child_subreaper};
 use wlr::{Backend, Box2D, Display, Interest, Readiness, Runtime, SourceId, Until};
 use wlr::{XwaylandSurface, XwaylandSurfaceId};
 
 /// Whether wlroots asked X about the message that has it look, to log it.
 static LOGGED: AtomicBool = AtomicBool::new(false);
+/// How many times an Xwayland ended and wlroots prepared for the next.
+static ENDED: AtomicU32 = AtomicU32::new(0);
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -42,6 +45,8 @@ struct App<'r> {
     new: Option<XwaylandSurfaceId>,
     /// Do not wait for events.
     busy: bool,
+    /// How many times to write to X.
+    writes: u32,
     turns: Arc<AtomicU32>,
     done: bool,
 }
@@ -78,7 +83,9 @@ impl wlr::LoopHandler for App<'_> {
             // This writes to X, and libxcb reads what has come while it does. The
             // window is there already, or X would have something to say to it.
             let place = Box2D::new(0, 0, 200, 200);
-            self.runtime.configure_xwayland_surface(window, place);
+            for _ in 0..self.writes {
+                self.runtime.configure_xwayland_surface(window, place);
+            }
             if self.busy {
                 // Something for the next write, which is that of the message that
                 // has wlroots look. That is only for a loop that turns meanwhile:
@@ -109,6 +116,13 @@ struct Side {
 impl Side {
     fn expect(&self, what: Told) {
         assert_eq!(self.hears.recv_timeout(LONG), Ok(what));
+    }
+
+    /// How many turns the loop makes in half a second.
+    fn turns(&self) -> u32 {
+        let before = self.turns.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        self.turns.load(Ordering::Relaxed) - before
     }
 
     /// Have the window be mapped at a time when wlroots does not handle events,
@@ -145,6 +159,9 @@ enum How {
     Lazy,
     /// As `Eager`, and the loop never blocks.
     Busy,
+    /// As `Eager`, and so much is written that the socket is full if X does not
+    /// read.
+    Full,
 }
 
 /// Run `client` in a thread against a compositor with Xwayland.
@@ -156,8 +173,13 @@ fn with_client(how: How, client: impl FnOnce(&Side) + Send + 'static) {
         if line.contains("unhandled x11 client message 0 ") {
             LOGGED.store(true, Ordering::Relaxed);
         }
+        if line.contains("Restarting Xwayland (lazy)") {
+            ENDED.fetch_add(1, Ordering::Relaxed);
+        }
     };
     wlr::init_logging(wlr::LogLevel::Debug, Some(log));
+    // wlroots starts Xwayland by way of a process that ends.
+    set_child_subreaper(Some(getpid())).expect("Linux");
     let _dir = common::isolated_runtime_dir();
     let display = Display::new().expect("display");
     let backend = Backend::autocreate(&display.event_loop()).expect("backend");
@@ -195,6 +217,9 @@ fn with_client(how: How, client: impl FnOnce(&Side) + Send + 'static) {
         go_on: goes_on,
         new: None,
         busy: how == How::Busy,
+        // Twice what the socket holds, so that some is left for later, and less
+        // than what libxcb puts off without waiting.
+        writes: if how == How::Full { 150 } else { 1 },
         turns,
         done: false,
     };
@@ -219,9 +244,7 @@ fn an_event_that_was_read_by_a_flush_is_handled() {
         side.map_while_held(&mut client);
 
         std::thread::sleep(Duration::from_millis(500));
-        let before = side.turns.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(500));
-        let turns = side.turns.load(Ordering::Relaxed) - before;
+        let turns = side.turns();
         assert!(turns <= 2, "{turns} turns with nothing to do");
         assert!(!LOGGED.load(Ordering::Relaxed), "wlroots is not bothered");
     });
@@ -236,17 +259,101 @@ fn an_event_is_handled_though_the_loop_does_not_wait_for_any() {
     });
 }
 
+/// The Xwayland of this test, which does nothing until this is dropped.
+struct Stopped(Pid);
+
+impl Stopped {
+    /// It is a child of this process, as that is where those go whose parent
+    /// ended. See `with_client`.
+    fn xwayland(display: &str) -> Self {
+        let own = getpid().as_raw_nonzero().to_string();
+        let processes = std::fs::read_dir("/proc").expect("/proc");
+        let mut children = processes.flatten().filter_map(|process| {
+            let stat = std::fs::read_to_string(process.path().join("stat")).ok()?;
+            // The name is in parentheses, and then come the state and the parent.
+            let (_, tail) = stat.rsplit_once(')')?;
+            let ours = tail.split_whitespace().nth(1)? == own;
+            let line = std::fs::read(process.path().join("cmdline")).ok()?;
+            // That of the last test may not have ended yet.
+            let same = line.split(|byte| *byte == 0).nth(1)? == display.as_bytes();
+            let id = process.file_name().to_str()?.parse().ok()?;
+            Pid::from_raw(id).filter(|_| ours && same)
+        });
+        let child = children.next().expect("Xwayland is a child");
+        assert_eq!(children.next(), None, "there is one");
+        kill_process(child, Signal::STOP).expect("it is ours");
+        Self(child)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = kill_process(self.0, Signal::CONT);
+    }
+}
+
+/// While X reads nothing from the window manager, the compositor goes on.
+#[test]
+fn an_x_server_that_does_not_read_holds_nothing_up() {
+    with_client(How::Full, |side| {
+        let mut client = Client::connect(&side.display);
+        let create = client.create();
+        client.x.write_all(&create).expect("send");
+        side.expect(Told::Held);
+        let map = Client::request(8, 0, &[client.window]);
+        client.x.write_all(&map).expect("send");
+        client.atom("WM_NAME");
+        let stopped = Stopped::xwayland(&side.display);
+        side.go_on.send(()).expect("held");
+
+        std::thread::sleep(Duration::from_millis(500));
+        let turns = side.turns();
+        assert!(turns >= 5, "{turns} turns: it waits for X");
+        assert!(turns <= 100, "{turns} turns: it spins");
+        assert!(side.hears.try_recv().is_err(), "X did read");
+
+        drop(stopped);
+        let told = side.hears.recv_timeout(Duration::from_secs(5));
+        assert_eq!(told, Ok(Told::Mapped));
+        std::thread::sleep(Duration::from_millis(500));
+        let turns = side.turns();
+        assert!(turns <= 2, "{turns} turns with nothing to do");
+    });
+}
+
+/// Whether the Xwayland of `display` was told how long to stay without clients.
+/// wlroots cannot tell one that is too old, which ends at once then.
+fn waits_for_clients(display: &str) -> bool {
+    let processes = std::fs::read_dir("/proc").expect("/proc");
+    processes.flatten().any(|process| {
+        let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line);
+        let words: Vec<_> = line.split('\0').collect();
+        let delay = words.iter().position(|word| *word == "-terminate");
+        words.get(1) == Some(&display)
+            && delay.is_some_and(|at| words[at + 1].parse::<u32>().is_ok())
+    })
+}
+
 /// An Xwayland that starts on demand ends when it had no client for 10 seconds,
 /// and the next one is looked after just the same.
 #[test]
 fn an_xwayland_without_clients_ends_and_starts_again() {
     with_client(How::Lazy, |side| {
-        for _ in 0..2 {
+        for ended in 1..=2 {
             let mut client = Client::connect(&side.display);
             side.expect(Told::Ready);
             side.map_while_held(&mut client);
+            if !waits_for_clients(&side.display) {
+                skip("this wlroots knows no Xwayland that waits for clients");
+                return;
+            }
             drop(client);
-            std::thread::sleep(Duration::from_secs(12));
+            let limit = Instant::now() + Duration::from_secs(60);
+            while ENDED.load(Ordering::Relaxed) < ended {
+                assert!(Instant::now() < limit, "it is still there");
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     });
 }
