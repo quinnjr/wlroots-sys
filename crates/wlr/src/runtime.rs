@@ -10657,6 +10657,8 @@ impl Runtime {
         // by the display and destroyed with it, so this crate never frees it.
         let raw = unsafe { sys::wlr_xwayland_create(display.as_ptr(), compositor.as_ptr(), lazy) };
         let raw = NonNull::new(raw).ok_or(Error::Create("wlr_xwayland_create"))?;
+        // SAFETY: it was made just now, and no event has been handled yet.
+        unsafe { crate::xwm_wake::watch(raw) };
         *self.inner.xwayland.borrow_mut() = Some(raw);
         Ok(())
     }

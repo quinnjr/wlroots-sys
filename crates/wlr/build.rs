@@ -80,6 +80,7 @@ fn main() {
     // wlroots links libxcb but keeps it off our link line.
     if env::var("DEP_WLROOTS_HAVE_XWAYLAND").as_deref() == Ok("true") {
         pkg_config::Config::new()
+            .atleast_version("1.14")
             .probe("xcb")
             .expect("wlr with xwayland requires xcb; wlroots' xwayland links it");
     }

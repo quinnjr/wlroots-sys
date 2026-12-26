@@ -94,8 +94,9 @@ trybuild = "1.0"
 static_assertions = "1.1"
 # Borrowed-fd I/O for the fd-source tests and examples. A dev-dependency
 # only: the crate itself never reads a consumer's fd, it only hands the
-# borrow to `FdHandler::fd_ready`.
-rustix = { version = "1", features = ["pipe", "std"] }
+# borrow to `FdHandler::fd_ready`. `process` is for the test that stops an
+# Xwayland of its own for a while.
+rustix = { version = "1", features = ["pipe", "process", "std"] }
 # A real client for the client-driven harness: the six-leg standard had no
 # way to connect a Wayland client to the display, so commit/ack sequencing
 # could not be reached. Dev-dependency only; the crate wraps the server.
