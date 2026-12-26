@@ -126,6 +126,7 @@ mod tearing;
 #[cfg(test)]
 mod test_support;
 mod toplevel;
+mod virtual_input;
 mod xdg_activation;
 mod xdg_dialog;
 mod xdg_foreign;
@@ -151,6 +152,7 @@ pub use ext_workspace::{
 };
 pub use foreign_toplevel::{ForeignToplevelHandle, ForeignToplevelId, ForeignToplevelState};
 pub use geom::{Box2D, FBox, Subpixel, Transform};
+pub use global_filter::{GlobalRequest, SecurityContextRef};
 pub use handler::{
     AppliedHead, FdHandler, Handlers, LoopHandler, OutputHandler, SeatHandler, ToplevelHandler,
 };
@@ -183,7 +185,6 @@ pub use render::{
 pub use render::{Gles2, Gles2TextureAttribs};
 #[cfg(wlr_has_vulkan_renderer)]
 pub use render::{Vk, VkImageAttribs};
-pub use global_filter::{GlobalRequest, SecurityContextRef};
 pub use renderer_switch::RendererChoice;
 pub use runtime::{
     Band, CommittedImeState, CommittedTextInputState, ConstraintId, ConstraintLifetime,
@@ -209,6 +210,7 @@ pub use subsurface::SubsurfaceParentState;
 pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
 pub use tearing::{TearingControl, TearingHint};
 pub use toplevel::{Edges, Toplevel, ToplevelId, ToplevelRequested, ToplevelState, WmCapabilities};
+pub use virtual_input::{VirtualDevice, VirtualInput};
 pub use xdg_activation::ActivationTokenHandle;
 pub use xdg_dialog::Dialog;
 pub use xdg_foreign::{ForeignExportInfo, ForeignExported};

@@ -1491,6 +1491,58 @@ pub trait SeatHandler {
         true
     }
 
+    /// The locker asks to unlock the session. Return whether to let it. If not, the
+    /// session stays locked, as after a locker that died: nothing of the desktop is
+    /// shown or gets any input, not for a moment, and another locker may take over.
+    ///
+    /// The one that is refused is not told, as the protocol has nothing for that. Its
+    /// request ends the lock for it, with its surfaces. So start another one, or the
+    /// user has no way in. This is for when the machine is about to sleep, say, and
+    /// must not wake up unlocked.
+    ///
+    /// Asked before anything of the unlock takes effect, and so before
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed). Not asked while no
+    /// run is there: the locker is let then. Defaulted to `true`.
+    ///
+    /// Added in 0.20.43.
+    fn session_unlock_requested(&mut self) -> bool {
+        true
+    }
+
+    /// Whether a keyboard or a pointer that a client brought along counts while the
+    /// session is locked. Only by this does one, so that no program can try passwords
+    /// at the lock screen, or give the seat its own keymap. **Up to 0.20.42 all of
+    /// them did.**
+    ///
+    /// Let that of a lock screen's own on-screen keyboard, for one, and know it by
+    /// [`security_context`](crate::VirtualInput::security_context): see
+    /// [`VirtualInput::pid`](crate::VirtualInput::pid) for what the process does not
+    /// prove.
+    ///
+    /// One that does not count is not the seat's keyboard, and nothing that is done
+    /// with it goes anywhere: not to the lock screen, not to
+    /// [`key`](SeatHandler::key) and its like, and not to idle clients as activity.
+    /// The seat's keyboard is the last of the others then, with its own keymap and
+    /// modifiers. If there is no other, the seat has none, and the lock screen, which
+    /// has the focus all the same, gets the keys of the first that is plugged in.
+    ///
+    /// What such a device has down as the session is locked is let go of: right after
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed) you are told of the
+    /// release, at a time of 0. After the unlock all of them count again. You are not
+    /// told of the release of what was pressed meanwhile.
+    ///
+    /// Asked about each as a locker takes the lock, before `session_lock_changed`, and
+    /// about one that is made while the session is locked, before
+    /// [`virtual_keyboard_created`](SeatHandler::virtual_keyboard_created). The answer
+    /// is for as long as that locker has the lock, and after it if it dies. Defaulted
+    /// to `false`.
+    ///
+    /// Added in 0.20.43.
+    fn virtual_input_while_locked(&mut self, input: &crate::VirtualInput) -> bool {
+        let _ = input;
+        false
+    }
+
     /// The session's lock state changed. `locked = true` when a locker takes a
     /// lock (the compositor should suspend its own focus/layout work and stop
     /// painting normal chrome); `locked = false` **only** on a genuine

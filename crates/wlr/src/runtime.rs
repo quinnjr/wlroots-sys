@@ -859,6 +859,7 @@ pub(crate) struct KeyboardEntry {
 /// run's input entry) is reachable — never the virtual keyboard itself.
 pub(crate) struct VirtualKeyboardEntry {
     pub(crate) keyboard: NonNull<sys::wlr_keyboard>,
+    pub(crate) source: crate::virtual_input::VirtualSource,
 }
 
 /// One tracked `wlr_virtual_pointer_v1`: the embedded `wlr_pointer` its
@@ -866,6 +867,8 @@ pub(crate) struct VirtualKeyboardEntry {
 /// [`VirtualKeyboardEntry`].
 pub(crate) struct VirtualPointerEntry {
     pub(crate) pointer: NonNull<sys::wlr_pointer>,
+    pub(crate) source: crate::virtual_input::VirtualSource,
+    pub(crate) buttons: RefCell<crate::virtual_input::VirtualButtons>,
 }
 
 /// One tracked `wlr_transient_seat_v1` seat request.
@@ -2614,6 +2617,11 @@ pub(crate) struct RuntimeInner {
     /// [`Runtime::forget_virtual_pointers_for_pointer`]).
     pub(crate) virtual_pointers: RefCell<HashMap<usize, VirtualPointerEntry>>,
 
+    /// What the seat could do for a virtual device alone that went while the
+    /// session was locked. It still can until that ends: a client has no say in
+    /// what the lock screen has.
+    pub(crate) kept_capabilities: std::cell::Cell<u32>,
+
     /// The `wp_transient_seat_manager_v1` global, once created — lets a
     /// client ask for a seat of its own (per-test seat isolation in a
     /// harness, e.g.), which the compositor answers with
@@ -2893,12 +2901,10 @@ pub(crate) struct RuntimeInner {
     /// `extern "C"` frames that must not be able to fail on a borrow.
     pub(crate) pointer_grab: std::cell::Cell<Option<PointerGrab>>,
 
-    /// The number of currently live `wlr_idle_inhibitor_v1` objects, tracked
-    /// so [`Runtime::refresh_idle_inhibited`] knows whether to gate the idle
-    /// notifier. `backend.rs`'s `on_new_idle_inhibitor`/
-    /// `on_idle_inhibitor_destroy` are the only writers, incrementing and
-    /// (saturating) decrementing respectively.
-    pub(crate) idle_inhibitors: std::cell::Cell<usize>,
+    /// The surface of each idle inhibitor there is, with the listener that takes it
+    /// out. The surface is live, as the inhibitor goes with it.
+    pub(crate) idle_inhibitors:
+        RefCell<Vec<(NonNull<sys::wlr_surface>, crate::backend::Registration)>>,
 
     /// The `ext_session_lock_manager_v1` global, once created — lets a locker
     /// (e.g. a lock screen) lock the session. `Option`, same rationale as the
@@ -4248,6 +4254,19 @@ unsafe fn scene_output_can_render(
     }
 }
 
+/// Whether `surface` is one of a lock screen's, or on one.
+///
+/// # Safety
+///
+/// `surface` must be live.
+unsafe fn is_of_lock_screen(surface: NonNull<sys::wlr_surface>) -> bool {
+    // SAFETY: the caller's, and a root surface is live as long as what is on it.
+    unsafe {
+        let root = sys::wlr_surface_get_root_surface(surface.as_ptr());
+        !sys::wlr_session_lock_surface_v1_try_from_wlr_surface(root).is_null()
+    }
+}
+
 /// Whether `resource` is an object of the `interface` a client can bind.
 /// wlroots' `*_from_resource` lookups assert it rather than answer null.
 ///
@@ -4338,6 +4357,7 @@ impl Runtime {
                 virtual_pointer_manager: RefCell::new(None),
                 virtual_keyboards: RefCell::new(HashMap::new()),
                 virtual_pointers: RefCell::new(HashMap::new()),
+                kept_capabilities: std::cell::Cell::new(0),
                 transient_seat_manager: RefCell::new(None),
                 transient_seats: RefCell::new(HashMap::new()),
                 transient_seat_gen: std::cell::Cell::new(0),
@@ -4374,7 +4394,7 @@ impl Runtime {
                 pointer_grab: std::cell::Cell::new(None),
                 idle_notifier: RefCell::new(None),
                 idle_inhibit_manager: RefCell::new(None),
-                idle_inhibitors: std::cell::Cell::new(0),
+                idle_inhibitors: RefCell::new(Vec::new()),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
                 security_context_manager_alive: std::cell::Cell::new(false),
@@ -10187,12 +10207,17 @@ impl Runtime {
         unsafe { sys::wlr_idle_notifier_v1_notify_activity(notifier.as_ptr(), seat.as_ptr()) };
     }
 
-    /// Create the `zwp_idle_inhibit_manager_v1` global. A client (e.g. a
-    /// video player) can bind it to inhibit idling for as long as one of its
-    /// surfaces is visible; `backend.rs`'s `on_new_idle_inhibitor`/
-    /// `on_idle_inhibitor_destroy` track how many inhibitors are currently
-    /// live and re-gate [`create_idle_notifier`](Runtime::create_idle_notifier)'s
-    /// notifier accordingly. Errors if called twice.
+    /// Create the `zwp_idle_inhibit_manager_v1` global. With it a client, e.g. a
+    /// video player, keeps those that
+    /// [`create_idle_notifier`](Runtime::create_idle_notifier) is for from taking
+    /// the session for idle. Errors if called twice.
+    ///
+    /// Each inhibitor counts for as long as it is there, whether its surface can be
+    /// seen or not. But while the session is locked only those of the lock screen
+    /// count, since 0.20.43: nothing else can be seen then, for which the protocol
+    /// has an inhibitor do nothing. The others count again after the unlock. As
+    /// either changes whether the session can be idle, the time until it is begins
+    /// anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10213,15 +10238,17 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
-    /// Gate the idle notifier on whether any idle inhibitor is currently
-    /// live. Called from `backend.rs` every time `idle_inhibitors` changes —
-    /// on a new inhibitor and on one being destroyed. A no-op with no idle
-    /// notifier (a consumer that never calls
-    /// [`create_idle_notifier`](Runtime::create_idle_notifier) pays nothing
-    /// for it), regardless of whether an idle-inhibit manager exists.
+    /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
+    /// another one or one less, and when others count. wlroots begins the time until
+    /// someone is idle anew if that changes something, and only then.
     pub(crate) fn refresh_idle_inhibited(&self) {
         if let Some(notifier) = self.idle_notifier() {
-            let inhibited = self.inner.idle_inhibitors.get() > 0;
+            let inhibitors = self.inner.idle_inhibitors.borrow();
+            let inhibited = inhibitors.iter().any(|(surface, _)| {
+                // SAFETY: the surface is live. This only reads it and its role.
+                !self.is_session_locked() || unsafe { is_of_lock_screen(*surface) }
+            });
+            drop(inhibitors);
             // SAFETY: `notifier` is display-owned and lives as long as this
             // runtime.
             unsafe { sys::wlr_idle_notifier_v1_set_inhibited(notifier.as_ptr(), inhibited) };
@@ -11727,6 +11754,7 @@ impl Runtime {
             raw: lock,
             _watch: watch,
         });
+        self.refresh_idle_inhibited();
         // No normal client keeps keyboard focus across a lock. A popup or drag
         // grab would: it drops the clear below, and the lock surface's enter.
         self.end_explicit_grabs();
@@ -11840,6 +11868,8 @@ impl Runtime {
     pub(crate) fn record_lock_surface(&self, entry: LockSurfaceEntry) {
         self.inner.lock_surfaces.borrow_mut().push(entry);
         self.arrange_lock_surfaces();
+        // The surface may have had one before it was this.
+        self.refresh_idle_inhibited();
         self.focus_a_lock_surface();
     }
 
@@ -12143,6 +12173,8 @@ impl Runtime {
         // A locker *dying* never reaches here (`forget_session_lock` keeps the
         // session locked), so the desktop correctly stays hidden after a crash.
         self.show_desktop();
+        self.readmit_virtual_input();
+        self.refresh_idle_inhibited();
     }
 
     /// Give the keyboard focus to a lock surface's underlying `wlr_surface`.
@@ -12197,11 +12229,17 @@ impl Runtime {
         // emission; `keyboard` is its inline first field, so borrowing it
         // borrows the live object. Only the address is stored, never read.
         let keyboard = unsafe { NonNull::new_unchecked(&raw mut (*vk.as_ptr()).keyboard) };
+        let id = VirtualKeyboardId(key);
+        let device = crate::VirtualDevice::Keyboard(id);
+        // SAFETY: as above, and it is of a live resource.
+        let source = unsafe {
+            crate::virtual_input::VirtualSource::of(self, (*vk.as_ptr()).resource, device)
+        };
         self.inner
             .virtual_keyboards
             .borrow_mut()
-            .insert(key, VirtualKeyboardEntry { keyboard });
-        VirtualKeyboardId(key)
+            .insert(key, VirtualKeyboardEntry { keyboard, source });
+        id
     }
 
     /// The [`VirtualKeyboardId`] for a live `wlr_virtual_keyboard_v1` this
@@ -12296,11 +12334,22 @@ impl Runtime {
         // SAFETY: as for `record_virtual_keyboard` — `pointer` is the live
         // object's inline field; only the address is stored, never read.
         let pointer = unsafe { NonNull::new_unchecked(&raw mut (*vp.as_ptr()).pointer) };
-        self.inner
-            .virtual_pointers
-            .borrow_mut()
-            .insert(key, VirtualPointerEntry { pointer });
-        VirtualPointerId(key)
+        let id = VirtualPointerId(key);
+        let device = crate::VirtualDevice::Pointer(id);
+        // SAFETY: as above, and it is of a live resource.
+        let source = unsafe {
+            crate::virtual_input::VirtualSource::of(self, (*vp.as_ptr()).resource, device)
+        };
+        let buttons = RefCell::default();
+        self.inner.virtual_pointers.borrow_mut().insert(
+            key,
+            VirtualPointerEntry {
+                pointer,
+                source,
+                buttons,
+            },
+        );
+        id
     }
 
     /// The [`VirtualPointerId`] for a live `wlr_virtual_pointer_v1` this
@@ -15720,7 +15769,10 @@ impl Runtime {
     /// Whether this runtime currently has a live keyboard. Used to decide
     /// whether the seat should advertise the keyboard capability.
     pub(crate) fn has_keyboard(&self) -> bool {
-        !self.inner.keyboards.borrow().is_empty()
+        let keyboards = self.inner.keyboards.borrow();
+        keyboards
+            .iter()
+            .any(|it| self.keyboard_is_announced(it.raw))
     }
 
     /// Record a pointer the backend announced, for
@@ -15744,7 +15796,8 @@ impl Runtime {
     /// of gating on: a seat with no pointer attached was still telling
     /// clients it had one.
     pub(crate) fn has_pointer(&self) -> bool {
-        !self.inner.pointers.borrow().is_empty()
+        let pointers = self.inner.pointers.borrow();
+        pointers.iter().any(|it| self.pointer_is_announced(*it))
     }
 
     /// Record a touch device the backend announced, for

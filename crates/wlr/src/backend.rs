@@ -1341,17 +1341,6 @@ struct Session<'r, S> {
     /// emission, before wlroots frees the signals these are linked into.
     scene_buffers: RefCell<HashMap<NodeId, SceneBufferListeners>>,
 
-    /// This run's destroy listener on every idle inhibitor currently live,
-    /// keyed by the `destroy` listener's own address (as `usize`) — NOT the
-    /// inhibitor object's, because wlroots emits the inhibitor's `destroy`
-    /// signal with its **surface** as `data` (not the inhibitor), so the
-    /// handler recovers its key from the firing `wl_listener` `l` instead. The
-    /// map still serves `drags`' role: `on_idle_inhibitor_destroy` must find
-    /// and remove one specific inhibitor's entry synchronously, the moment that
-    /// inhibitor is destroyed, without touching any other live inhibitor's
-    /// listener.
-    idle_inhibitors: RefCell<HashMap<usize, Registration>>,
-
     /// This run's destroy listener on every shortcuts inhibitor currently
     /// live, keyed by the `destroy` listener's own address (as `usize`) —
     /// same discipline as `idle_inhibitors` (wlroots emits with surface as
@@ -2226,7 +2215,6 @@ impl<'d> Backend<'d> {
             inputs: RefCell::new(HashMap::new()),
             drags: RefCell::new(HashMap::new()),
             scene_buffers: RefCell::new(HashMap::new()),
-            idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
@@ -5982,86 +5970,51 @@ unsafe extern "C" fn on_scene_buffer_node_destroy<S: Handlers>(
     }
 }
 
-/// A client bound `zwp_idle_inhibit_manager_v1` and requested an inhibitor on
-/// one of its surfaces. Counts it in [`RuntimeInner::idle_inhibitors`] and
-/// re-gates the idle notifier via
-/// [`Runtime::refresh_idle_inhibited`](crate::Runtime::refresh_idle_inhibited),
-/// then links a destroy listener on the inhibitor's own `events.destroy`,
-/// keyed in `Session::idle_inhibitors` by that destroy listener's own address
-/// — NOT the inhibitor pointer, because wlroots emits the inhibitor's
-/// `destroy` signal with its **surface** as the signal `data`, not the
-/// inhibitor. Mirrors the session-lock keying discipline: the destroy handler
-/// recovers the same key from the `wl_listener` `l` it is handed.
+/// A client wants one of its surfaces to keep the session from being idle. The
+/// runtime knows of it for as long as it is there, in a run or not.
 unsafe extern "C" fn on_new_idle_inhibitor<S: Handlers>(
     l: *mut sys::wl_listener,
     data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: wlroots invokes this only for the listener linked into
-    // `wlr_idle_inhibit_manager_v1.events.new_inhibitor`, whose `session` is
-    // the `*const Session<'_, S>` paired with this instantiation. The signal
-    // carries a live `*mut wlr_idle_inhibitor_v1`.
+    // SAFETY: linked by `register_toplevel_and_input`, whose `session` is paired
+    // with this instantiation. The signal carries a live inhibitor, whose surface
+    // outlives it. The runtime outlives its own table, which holds the
+    // registration.
     unsafe {
-        let bound = bound_of(l);
-        let session = (*bound).session.cast::<Session<'_, S>>();
+        let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
         let inhibitor = data.cast::<sys::wlr_idle_inhibitor_v1>();
-
-        runtime
-            .inner
-            .idle_inhibitors
-            .set(runtime.inner.idle_inhibitors.get() + 1);
-        runtime.refresh_idle_inhibited();
-
-        // Linked on the inhibitor's own `events.destroy`. No `alive`
-        // backstop: as for the drag icon this mirrors, the inhibitor cannot
-        // be freed by anything other than the destroy this very listener
-        // watches, so there is no "owner died first" case to guard against.
+        let Some(surface) = NonNull::new((*inhibitor).surface) else {
+            return;
+        };
         let destroy = Registration::link_bare(
             &raw mut (*inhibitor).events.destroy,
-            on_idle_inhibitor_destroy::<S>,
-            (*bound).session,
+            on_idle_inhibitor_destroy,
+            Rc::as_ptr(&runtime.inner).cast::<()>(),
             std::ptr::null(),
         );
-        // Key by the destroy listener's own address, not the inhibitor
-        // pointer: wlroots emits the inhibitor's `destroy` with its surface as
-        // `data`, so the destroy handler recovers the key from the `l` it is
-        // handed (equal to this address), never from the signal `data`.
-        let key = destroy.listener_addr();
-        (*session).idle_inhibitors.borrow_mut().insert(key, destroy);
+        let mut inhibitors = runtime.inner.idle_inhibitors.borrow_mut();
+        inhibitors.push((surface, destroy));
+        drop(inhibitors);
+        runtime.refresh_idle_inhibited();
     }
 }
 
-/// The idle inhibitor is about to be freed. Decrements
-/// [`RuntimeInner::idle_inhibitors`] (saturating — this handler and
-/// `on_new_idle_inhibitor` are the only writers, so it never underflows in
-/// practice, but a stray double-fire must not panic) and re-gates the idle
-/// notifier, then removes this inhibitor's entry from
-/// `Session::idle_inhibitors`, which unlinks this very listener — sound for
-/// the same reason `on_drag_destroy` unlinking itself is:
-/// `wl_signal_emit_mutable` has already advanced its cursor past the firing
-/// listener before this callback runs.
-unsafe extern "C" fn on_idle_inhibitor_destroy<S: Handlers>(
+/// An idle inhibitor goes. The signal carries its surface, so it is known by the
+/// listener.
+unsafe extern "C" fn on_idle_inhibitor_destroy(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
-    // SAFETY: linked by `on_new_idle_inhibitor` into this inhibitor's own
-    // `events.destroy`; the inhibitor is still live memory for this emission.
-    // wlroots emits this signal with the inhibitor's **surface** as `data`
-    // (NOT the inhibitor), so identity comes from `l` — the address of this
-    // handler's own listener, under which `on_new_idle_inhibitor` keyed the
-    // `idle_inhibitors` entry — never from the signal `data`.
+    // SAFETY: linked by `on_new_idle_inhibitor`, whose `session` is the runtime that
+    // holds the registration, and so is live. It is unlinked here, which wlroots
+    // has moved on from.
     unsafe {
-        let bound = bound_of(l);
-        let session = (*bound).session.cast::<Session<'_, S>>();
-        let runtime = (*session).runtime;
-        runtime
-            .inner
-            .idle_inhibitors
-            .set(runtime.inner.idle_inhibitors.get().saturating_sub(1));
+        let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
+        let mut inhibitors = runtime.inner.idle_inhibitors.borrow_mut();
+        inhibitors.retain(|(_, destroy)| destroy.listener_addr() != l as usize);
+        drop(inhibitors);
         runtime.refresh_idle_inhibited();
-        let key = l as usize;
-        let removed = (*session).idle_inhibitors.borrow_mut().remove(&key);
-        drop(removed);
     }
 }
 
@@ -7117,17 +7070,18 @@ pub(crate) fn release_input_method_keys(runtime: &Runtime) {
 ///
 /// Not while the session is locked: this tells the grab which modifiers are
 /// down. [`on_session_unlock`] catches up.
-unsafe fn resync_input_method_grab_keyboard<S: Handlers>(
-    session: *const Session<'_, S>,
+///
+/// # Safety
+///
+/// `kb` must be the seat's live keyboard.
+pub(crate) unsafe fn resync_input_method_grab_keyboard(
+    runtime: &Runtime,
     kb: *mut sys::wlr_keyboard,
 ) {
-    // SAFETY: `kb` is the just-attached live keyboard the caller established
-    // on the seat; the table borrow is taken inside `input_method_grab` and
-    // released before return.
-    unsafe {
-        if let Some(grab) = key_receiving_grab((*session).runtime) {
-            sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
-        }
+    if let Some(grab) = key_receiving_grab(runtime) {
+        // SAFETY: the caller guarantees the keyboard. The grab is live, as its
+        // destroy listener takes it out first.
+        unsafe { sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb) };
     }
 }
 
@@ -8450,6 +8404,7 @@ unsafe extern "C" fn on_new_session_lock<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::SessionLockChanged(true), deliver);
+        let_go_of_refused_input(session);
     }
 }
 
@@ -8505,6 +8460,11 @@ unsafe fn accept_session_lock<S: Handlers>(
         if !take_session_lock(runtime, lock) {
             return false;
         }
+        // Each time, as it may be another locker, which brought them along.
+        for device in runtime.virtual_devices() {
+            ask_about_virtual_input(session, device);
+        }
+        runtime.settle_seat_keyboard();
         let had_touch = runtime.cancel_all_touch();
         if let Some(seat) = runtime.seat_ptr() {
             // The pointer left its surface, and a constraint goes with it.
@@ -8751,6 +8711,9 @@ unsafe fn resume_session_lock<S: Handlers>(session: *const Session<'_, S>) {
                 refresh_pointer_focus(session);
             }
         }
+        if locked {
+            let_go_of_refused_input(session);
+        }
         let Some(lock) = runtime.session_lock_ptr() else {
             return;
         };
@@ -8772,9 +8735,8 @@ unsafe fn resume_session_lock<S: Handlers>(session: *const Session<'_, S>) {
     }
 }
 
-/// The runtime's own listener on the active lock's `unlock`, which hears it in
-/// a run or not: the only thing that ends the locked state. A run's
-/// [`on_session_unlock`] comes after it, and tells the handler.
+/// The runtime's own listener on the active lock's `unlock`, for the time that no
+/// run has one. A run's is [`on_session_unlock`], which asks the handler.
 unsafe extern "C" fn on_watched_session_unlock(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
@@ -8783,13 +8745,20 @@ unsafe extern "C" fn on_watched_session_unlock(
     // that holds the registration, and so is live.
     unsafe {
         let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
-        // The window that the pointer is on next did not see it begin.
-        crate::runtime::GesturePhase::cancel_all(&runtime);
-        // One that a client took meanwhile would keep the focus from the
-        // window that is to have it.
-        runtime.end_explicit_grabs();
-        runtime.unlock_session();
+        if !runtime.inner.run_takes_locks.get() {
+            end_session_lock(&runtime);
+        }
     }
+}
+
+/// The locker unlocks, and may: the only thing that ends the locked state.
+fn end_session_lock(runtime: &Runtime) {
+    // The window that the pointer is on next did not see it begin.
+    crate::runtime::GesturePhase::cancel_all(runtime);
+    // One that a client took meanwhile would keep the focus from the window that
+    // is to have it.
+    runtime.end_explicit_grabs();
+    runtime.unlock_session();
 }
 
 /// The runtime's own listener on the active lock's `destroy`, which hears it in
@@ -9128,11 +9097,13 @@ unsafe extern "C" fn on_session_lock_surface_destroy<S: Handlers>(
     }
 }
 
-/// The active locker asked to **unlock** the session — a genuine unlock, the
-/// only path that clears the lock. [`on_watched_session_unlock`] has just left
-/// the session unlocked; this notifies the handler via
-/// `session_lock_changed(false)`. The compositor re-establishes its own focus
-/// from that callback.
+/// The active locker asked to **unlock** the session. If the handler lets it,
+/// this does so, and notifies the handler via `session_lock_changed(false)`. The
+/// compositor re-establishes its own focus from that callback.
+///
+/// If not, there is nothing to be done here: its lock is destroyed right after
+/// this, by its own request, and [`on_session_lock_destroy`] finds the session
+/// still locked, as with a locker that died.
 unsafe extern "C" fn on_session_unlock<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
@@ -9145,6 +9116,16 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
+        let may = (*session).dispatcher.ask(
+            &*session,
+            |state| state.session_unlock_requested(),
+            (*session).deliver,
+        );
+        // Without an answer it is a no.
+        if !may.unwrap_or(false) {
+            return;
+        }
+        end_session_lock(runtime);
 
         // Its modifiers were zeroed for the lock, and its keyboard may have
         // changed since.
@@ -9171,10 +9152,11 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
 /// (the client's own teardown) or when the locker dies. These two must be told
 /// apart:
 ///
-/// - **After a genuine unlock** ([`on_watched_session_unlock`] ran first): the
+/// - **After a genuine unlock** ([`end_session_lock`] ran first): the
 ///   session is already unlocked; this just finishes the teardown.
 ///
-/// - **Without an unlock** (the locker crashed or was killed): the session
+/// - **Without an unlock** (the locker crashed or was killed, or the handler
+///   did not let it): the session
 ///   **stays locked**. `session_locked` is left `true`, the lock band stays in place
 ///   (now blank — the dead client's surface trees are dropped, but input is
 ///   still refused to every normal client by the focus/hit-test gates), and
@@ -11081,6 +11063,7 @@ pub(crate) fn update_seat_capabilities(runtime: &Runtime) {
     if runtime.has_touch() || runtime.test_touch_enabled() {
         caps |= WL_SEAT_CAPABILITY_TOUCH;
     }
+    caps |= runtime.inner.kept_capabilities.get();
     // SAFETY: the seat is this runtime's own (created by `create_seat`) and
     // live for as long as this runtime can be used.
     unsafe { sys::wlr_seat_set_capabilities(seat.as_ptr(), caps) };
@@ -11163,6 +11146,11 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
         let kb = &raw mut (*vk.as_ptr()).keyboard;
         let device = &raw mut (*vk.as_ptr()).keyboard.base;
         let runtime = (*session).runtime;
+        // First, so that it is known not to count while the session is locked.
+        let id = runtime.record_virtual_keyboard(vk);
+        if runtime.is_session_locked() {
+            ask_about_virtual_input(session, crate::VirtualDevice::Keyboard(id));
+        }
 
         // Single-seat assumption: the injected keyboard is attached to this
         // runtime's only seat, not to `(*vk).seat` (the seat the client named
@@ -11183,15 +11171,9 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
         // client's own keymap to `kb`. Serial minting (enter/key) does not
         // depend on a keymap.
         sys::wlr_keyboard_set_repeat_info(kb, 25, 600);
-        if let Some(seat) = runtime.seat_ptr() {
-            sys::wlr_seat_set_keyboard(seat.as_ptr(), kb);
-            // A grab held across this attach would otherwise keep the old (or
-            // no) keyboard: re-point it at the one just established.
-            resync_input_method_grab_keyboard(session, kb);
-            runtime.check_keymap_of_held_keys();
-        }
         let kb_nn = NonNull::new_unchecked(kb);
         runtime.record_keyboard(kb_nn);
+        runtime.settle_seat_keyboard();
 
         let listeners = vec![
             Registration::link(
@@ -11236,12 +11218,10 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
 
         update_seat_capabilities(runtime);
 
-        // Mint the stable id from the `data` object (creation = data) and
-        // announce it. No borrow is held: the table insert above ended its
-        // borrow, so a handler reaching back into the virtual-keyboard
-        // table on the event cannot deadlock.
+        // No borrow is held: the table insert above ended its borrow, so a
+        // handler reaching back into the virtual-keyboard table on the event
+        // cannot deadlock.
         {
-            let id = runtime.record_virtual_keyboard(vk);
             let deliver = (*session).deliver;
             (*session).dispatcher.emit(
                 &*session,
@@ -11296,6 +11276,11 @@ unsafe extern "C" fn on_new_virtual_pointer<S: Handlers>(
         let pointer = &raw mut (*vp.as_ptr()).pointer;
         let device = &raw mut (*vp.as_ptr()).pointer.base;
         let runtime = (*session).runtime;
+        // As for a virtual keyboard.
+        let id = runtime.record_virtual_pointer(vp);
+        if runtime.is_session_locked() {
+            ask_about_virtual_input(session, crate::VirtualDevice::Pointer(id));
+        }
 
         // Single-seat assumption: the injected pointer is attached to this
         // runtime's only cursor, not routed by `(*event).suggested_seat` (the
@@ -11365,11 +11350,9 @@ unsafe extern "C" fn on_new_virtual_pointer<S: Handlers>(
 
         update_seat_capabilities(runtime);
 
-        // Mint the stable id from the event's object (creation = data) and
-        // announce it. No borrow is held, for the reason the virtual
-        // keyboard path above gives.
+        // No borrow is held, for the reason the virtual keyboard path above
+        // gives.
         {
-            let id = runtime.record_virtual_pointer(vp);
             let deliver = (*session).deliver;
             (*session).dispatcher.emit(
                 &*session,
@@ -11652,16 +11635,12 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                     }
                     sys::wlr_keyboard_set_repeat_info(kb, 25, 600);
 
-                    if let Some(seat) = runtime.seat_ptr() {
-                        sys::wlr_seat_set_keyboard(seat.as_ptr(), kb);
-                        // A grab held across this attach would otherwise keep
-                        // the old (or no) keyboard: re-point it at the one
-                        // just established.
-                        resync_input_method_grab_keyboard(session, kb);
-                        runtime.check_keymap_of_held_keys();
-                    }
                     let kb_nn = NonNull::new_unchecked(kb);
+                    // One of an earlier run may have been there, whose going
+                    // nobody heard of.
+                    runtime.forget_virtual_keyboards_for_keyboard(kb_nn);
                     runtime.record_keyboard(kb_nn);
+                    runtime.settle_seat_keyboard();
                     keyboard = Some(kb_nn);
 
                     listeners.push(Registration::link(
@@ -11693,6 +11672,8 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                 let raw_pointer = sys::wlr_pointer_from_input_device(device);
                 if !raw_pointer.is_null() {
                     let p_nn = NonNull::new_unchecked(raw_pointer);
+                    // As for a keyboard.
+                    runtime.forget_virtual_pointers_for_pointer(p_nn);
                     runtime.record_pointer(p_nn);
                     pointer = Some(p_nn);
 
@@ -11995,6 +11976,7 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
         // every listener in `_listeners`, all before this call returns.
         let removed = (*session).inputs.borrow_mut().remove(&key);
         if let Some(entry) = removed {
+            keep_capabilities_of(runtime, &entry);
             if let Some(kb) = entry.keyboard {
                 runtime.forget_keys_of(kb);
                 runtime.forget_keyboard(kb);
@@ -12004,6 +11986,9 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
                 // its tracking entry (the same backstop discipline the
                 // tablet-tool table keeps below).
                 runtime.forget_virtual_keyboards_for_keyboard(kb);
+                // wlroots only takes this one from the seat, which would leave
+                // it without a keyboard, and what is typed on others unheard.
+                runtime.settle_seat_keyboard();
             }
             if let Some(p) = entry.pointer {
                 runtime.forget_pointer(p);
@@ -12041,6 +12026,94 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
     }
 }
 
+/// A device goes. If the session is locked and a client brought it along, the seat
+/// goes on saying that it has the like.
+fn keep_capabilities_of(runtime: &Runtime, device: &InputDevice) {
+    if !runtime.is_session_locked() {
+        return;
+    }
+    let mut kept = runtime.inner.kept_capabilities.get();
+    let of_client = |kb: &NonNull<_>| runtime.is_virtual_keyboard(*kb);
+    if device.keyboard.as_ref().is_some_and(of_client) && runtime.has_keyboard() {
+        kept |= WL_SEAT_CAPABILITY_KEYBOARD;
+    }
+    let of_client = |pointer: &NonNull<_>| runtime.is_virtual_pointer(*pointer);
+    if device.pointer.as_ref().is_some_and(of_client) && runtime.has_pointer() {
+        kept |= WL_SEAT_CAPABILITY_POINTER;
+    }
+    runtime.inner.kept_capabilities.set(kept);
+}
+
+/// Ask the handler whether a virtual device counts while the session is locked.
+/// Without an answer it does not.
+///
+/// # Safety
+///
+/// `session` must be this run's.
+unsafe fn ask_about_virtual_input<S: Handlers>(
+    session: *const Session<'_, S>,
+    device: crate::VirtualDevice,
+) {
+    // SAFETY: the runtime outlives the session.
+    unsafe {
+        let runtime = (*session).runtime;
+        let Some(input) = runtime.virtual_input(device) else {
+            return;
+        };
+        let question = |state: &mut S| state.virtual_input_while_locked(&input);
+        let answer = (*session)
+            .dispatcher
+            .ask(&*session, question, (*session).deliver);
+        runtime.allow_virtual_input(device, answer.unwrap_or(false));
+    }
+}
+
+/// Tell the handler that the virtual devices which do not count while the session
+/// is locked have let go of what they had down. The clients and the seat know no
+/// button or key of theirs any more, as the focus went from the desktop.
+///
+/// The handler knows that it is locked: what it does for a key that is let go of
+/// would otherwise still be done to the desktop.
+///
+/// # Safety
+///
+/// `session` must be this run's.
+unsafe fn let_go_of_refused_input<S: Handlers>(session: *const Session<'_, S>) {
+    // SAFETY: the runtime outlives the session. The keyboards are live, and stay
+    // so: only their clients end them. No borrow is held over the calls.
+    unsafe {
+        let runtime = (*session).runtime;
+        let deliver = (*session).deliver;
+        let (keys, buttons) = runtime.let_go_of_refused();
+        for (kb, keycode) in keys {
+            let event = Event::Key {
+                queued: None,
+                keycode,
+                keysym: keysym_for_keycode(kb.as_ptr(), keycode),
+                modifiers_raw: sys::wlr_keyboard_get_modifiers(kb.as_ptr()),
+                pressed: false,
+                time_msec: 0,
+            };
+            (*session).dispatcher.emit(&*session, event, deliver);
+        }
+        let position = runtime.cursor_ptr().map(|cursor| {
+            let cursor = cursor.as_ptr();
+            ((*cursor).x, (*cursor).y)
+        });
+        let (x, y) = position.unwrap_or_default();
+        for button in buttons {
+            let event = Event::PointerButton {
+                x_milli: (x * 1000.0) as i64,
+                y_milli: (y * 1000.0) as i64,
+                button,
+                pressed: false,
+                time_msec: 0,
+            };
+            (*session).dispatcher.emit(&*session, event, deliver);
+        }
+    }
+}
+
 unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut std::ffi::c_void) {
     // SAFETY: linked by `on_new_input` into a live keyboard's `events.key`,
     // whose data is a `wlr_keyboard_key_event`; the keyboard is live for the
@@ -12049,12 +12122,16 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_keyboard_key_event>();
-        (*session).runtime.notify_seat_activity();
         let BoundKind::Keyboard(source) = (*bound).kind else {
             return;
         };
+        let counts = (*session).runtime.keyboard_counts(source);
         let source = (source.as_ptr() as usize, (*ev).keycode);
         let pressed = (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED;
+        if !(*session).runtime.admit_key(source, pressed, counts) {
+            return;
+        }
+        (*session).runtime.notify_seat_activity();
         // Before anything returns: a release that this misses costs the next press.
         let repeated = (*session).runtime.note_key(source, pressed);
         let Some(seat) = (*session).runtime.seat_ptr() else {
@@ -12187,14 +12264,19 @@ unsafe extern "C" fn on_keymap<S: Handlers>(
 
 unsafe extern "C" fn on_modifiers<S: Handlers>(
     l: *mut sys::wl_listener,
-    _data: *mut std::ffi::c_void,
+    data: *mut std::ffi::c_void,
 ) {
     // SAFETY: linked by `on_new_input` into a live keyboard's
-    // `events.modifiers`. No handler is called; this only forwards state the
-    // focused client needs to interpret the keys it is being sent.
+    // `events.modifiers`, whose data is that. No handler is called; this only
+    // forwards state the focused client needs to interpret the keys it is
+    // being sent.
     unsafe {
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
+        let source = NonNull::new(data.cast::<sys::wlr_keyboard>());
+        if source.is_some_and(|it| !(*session).runtime.keyboard_counts(it)) {
+            return;
+        }
         let Some(seat) = (*session).runtime.seat_ptr() else {
             return;
         };
@@ -12654,6 +12736,9 @@ unsafe extern "C" fn on_pointer_motion<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_pointer_motion_event>();
         let runtime = (*session).runtime;
+        if !runtime.pointer_counts((*ev).pointer) {
+            return;
+        }
         runtime.notify_seat_activity();
         let Some(cursor) = runtime.cursor_ptr() else {
             return;
@@ -12759,6 +12844,9 @@ unsafe extern "C" fn on_pointer_motion_absolute<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_pointer_motion_absolute_event>();
         let runtime = (*session).runtime;
+        if !runtime.pointer_counts((*ev).pointer) {
+            return;
+        }
         runtime.notify_seat_activity();
         let Some(cursor) = runtime.cursor_ptr() else {
             return;
@@ -12863,6 +12951,10 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_pointer_button_event>();
         let runtime = (*session).runtime;
+        let pressed = (*ev).state == sys::wl_pointer_button_state::WL_POINTER_BUTTON_STATE_PRESSED;
+        if !runtime.note_button((*ev).pointer, (*ev).button, pressed) {
+            return;
+        }
         runtime.notify_seat_activity();
         let Some(cursor) = runtime.cursor_ptr() else {
             return;
@@ -12870,7 +12962,6 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
         runtime.ensure_cursor_image();
 
         let (x, y) = ((*cursor.as_ptr()).x, (*cursor.as_ptr()).y);
-        let pressed = (*ev).state == sys::wl_pointer_button_state::WL_POINTER_BUTTON_STATE_PRESSED;
 
         // The frame every seat forward below goes through — the relay
         // handlers never touch the raw notifies.
@@ -12961,6 +13052,9 @@ unsafe extern "C" fn on_pointer_axis<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_pointer_axis_event>();
         let runtime = (*session).runtime;
+        if !runtime.pointer_counts((*ev).pointer) {
+            return;
+        }
         runtime.notify_seat_activity();
         let Some(cursor) = runtime.cursor_ptr() else {
             return;
@@ -13999,7 +14093,6 @@ fn session_with_dispatcher<'r, S>(
         surfaces: RefCell::new(HashMap::new()),
         inputs: RefCell::new(HashMap::new()),
         drags: RefCell::new(HashMap::new()),
-        idle_inhibitors: RefCell::new(HashMap::new()),
         shortcuts_inhibitors: RefCell::new(HashMap::new()),
         tablet_tools: RefCell::new(HashMap::new()),
         session_locks: RefCell::new(HashMap::new()),
@@ -16900,7 +16993,6 @@ mod tests {
                 surfaces: RefCell::new(HashMap::new()),
                 inputs: RefCell::new(HashMap::new()),
                 drags: RefCell::new(HashMap::new()),
-                idle_inhibitors: RefCell::new(HashMap::new()),
                 shortcuts_inhibitors: RefCell::new(HashMap::new()),
                 tablet_tools: RefCell::new(HashMap::new()),
                 session_locks: RefCell::new(HashMap::new()),
@@ -17082,7 +17174,6 @@ mod tests {
             popups: RefCell::new(HashMap::new()),
             surfaces: RefCell::new(HashMap::new()),
             inputs: RefCell::new(HashMap::new()),
-            idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
@@ -17141,7 +17232,6 @@ mod tests {
             popups: RefCell::new(HashMap::new()),
             surfaces: RefCell::new(HashMap::new()),
             inputs: RefCell::new(HashMap::new()),
-            idle_inhibitors: RefCell::new(HashMap::new()),
             shortcuts_inhibitors: RefCell::new(HashMap::new()),
             tablet_tools: RefCell::new(HashMap::new()),
             session_locks: RefCell::new(HashMap::new()),
@@ -17216,7 +17306,6 @@ mod tests {
                 surfaces: RefCell::new(HashMap::new()),
                 inputs: RefCell::new(HashMap::new()),
                 drags: RefCell::new(HashMap::new()),
-                idle_inhibitors: RefCell::new(HashMap::new()),
                 shortcuts_inhibitors: RefCell::new(HashMap::new()),
                 tablet_tools: RefCell::new(HashMap::new()),
                 session_locks: RefCell::new(HashMap::new()),

@@ -196,8 +196,11 @@ pub(crate) struct KeyQueue {
     hold: Option<Hold>,
     /// Keys that are down, of which no client is told: not of the release either.
     withheld: KeySet,
-    /// All keys that are down.
+    /// All keys that are down, but for those that are `refused`.
     down: KeySet,
+    /// Keys of virtual keyboards that were pressed, or let go for them, while the
+    /// session was locked. Nobody is told of the release.
+    refused: KeySet,
     /// What the modifiers were ahead of `entries`, if there are any.
     before: ModifierState,
     next: u64,
@@ -400,6 +403,7 @@ impl KeyQueue {
         });
         queued
             .chain(self.withheld.0.iter().copied())
+            .chain(self.refused.0.iter().copied())
             .filter(|(source, _)| *source == keyboard)
             .map(|(_, keycode)| keycode)
             .collect()
@@ -687,6 +691,7 @@ impl Runtime {
         queue.entries.clear();
         queue.withheld = KeySet::default();
         queue.down = KeySet::default();
+        queue.refused = KeySet::default();
         queue.running = running;
     }
 
@@ -706,6 +711,33 @@ impl Runtime {
         let mut queue = self.inner.key_queue.borrow_mut();
         queue.withheld.0.retain(|key| key.0 != gone);
         queue.down.0.retain(|key| key.0 != gone);
+        queue.refused.0.retain(|key| key.0 != gone);
+    }
+
+    /// `keyboard` lets go of all of its keys, though it says so only later. Returns
+    /// which they are.
+    pub(crate) fn let_go_of_keys(&self, keyboard: NonNull<sys::wlr_keyboard>) -> Vec<u32> {
+        let source = keyboard.as_ptr() as usize;
+        let mut queue = self.inner.key_queue.borrow_mut();
+        let queue = &mut *queue;
+        let down = queue.down.0.iter().copied();
+        let of_it: Vec<Key> = down.filter(|key| key.0 == source).collect();
+        for key in &of_it {
+            queue.down.remove(*key);
+            queue.withheld.remove(*key);
+            queue.refused.insert(*key);
+        }
+        of_it.into_iter().map(|key| key.1).collect()
+    }
+
+    /// Whether to go on with a key. `counts` tells whether its keyboard does now.
+    pub(crate) fn admit_key(&self, key: Key, pressed: bool, counts: bool) -> bool {
+        let mut queue = self.inner.key_queue.borrow_mut();
+        let was_refused = queue.refused.remove(key);
+        if pressed && !counts {
+            queue.refused.insert(key);
+        }
+        counts && (pressed || !was_refused)
     }
 
     /// A keyboard sent a key, by its own address. Returns whether that is another
