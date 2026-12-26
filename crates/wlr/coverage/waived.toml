@@ -2584,11 +2584,6 @@ reason    = "internal"
 note      = "Theme-image buffers are never extracted; images reach the cursor only through wlr_cursor_set_xcursor."
 
 [[waived]]
-symbol    = "wlr_xcursor_manager_theme"
-reason    = "internal"
-note      = "Manager-internals list node (scale, theme, link); never named - the manager is used, never inspected."
-
-[[waived]]
 symbol    = "wlr_xcursor_theme_get_cursor"
 reason    = "internal"
 note      = "Theme-to-image resolution happens inside wlr_cursor_set_xcursor; the crate never looks a cursor up itself."

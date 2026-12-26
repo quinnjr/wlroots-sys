@@ -549,7 +549,11 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 
 ### New
 
-- `Runtime::set_cursor_theme` chooses the theme and the size of the cursor's images, before `create_seat` or while running. If the theme has no ordinary pointer, it returns an error and the old one stays.
+- `Runtime::set_cursor_theme` chooses the theme and the size of the cursor's images, before `create_seat` or while running. If there is no such theme, it is the one named `default`. If the theme has cursors but no ordinary pointer, it returns an error and the old one stays.
+
+### Fixed
+
+- A seat that was created after `destroy_seat` had no cursor to be seen, and the cursor theme of the one before was never freed.
 
 No public signatures changed.
 
