@@ -180,13 +180,10 @@ fn a_client_commits_a_security_context() {
         "a live client with no attached context misses"
     );
 
-    // A live `wl_client` lookup that returns `Some` is infeasible without new
-    // plumbing, and deliberately so. The accepted connection's server-side
-    // `wl_client` is observable only through a libwayland global filter
-    // (`wl_display_set_global_filter`): `Display` exposes no such hook — its
-    // surface is `new` / `add_socket_auto` / `flush_clients` / `event_loop` /
-    // `dispatch` — and the raw display pointer it would take is `pub(crate)`,
-    // so a test cannot install one either. `spawn_security_context` returns
+    // A live `wl_client` lookup that returns `Some` is infeasible here. No
+    // handler is given the accepted connection's server-side `wl_client`, and
+    // the filter of `Runtime::set_global_filter`, which looks it up, only
+    // tells what it found: see `global_filter.rs`. `spawn_security_context` returns
     // only `ClientThread<()>` and the server never exposes the sandbox
     // connection's `wl_client` anywhere else, and `lookup_security_context`'s
     // contract requires a null-or-live pointer (a disconnected/dangling

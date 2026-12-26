@@ -374,8 +374,9 @@ mod tests {
     impl FdProbe {
         /// The probe, and the write end to hand to whatever is under test.
         fn new() -> (FdProbe, OwnedFd) {
-            let (read, write) =
-                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).expect("pipe");
+            // Another test may start a program meanwhile, which is not to inherit it.
+            let flags = rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC;
+            let (read, write) = rustix::pipe::pipe_with(flags).expect("pipe");
             (FdProbe { read }, write)
         }
 
@@ -388,6 +389,21 @@ mod tests {
                 // Data (nothing ever writes here) or "would block": still open.
                 Ok(_) | Err(_) => false,
             }
+        }
+    }
+
+    impl FdProbe {
+        /// As [`writer_closed`](Self::writer_closed), but a child that another test
+        /// has forked has its copy until it runs its program, so wait for that.
+        fn writer_closes(&self) -> bool {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !self.writer_closed() {
+                if std::time::Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            true
         }
     }
 
@@ -432,7 +448,7 @@ mod tests {
         assert!(!probe.writer_closed());
         drop(attrs);
 
-        assert!(probe.writer_closed(), "the plane descriptor stayed open");
+        assert!(probe.writer_closes(), "the plane descriptor stayed open");
         assert!(
             !untouched.writer_closed(),
             "an unrelated descriptor was closed"
@@ -471,7 +487,7 @@ mod tests {
             "a borrowed view must not close its fds"
         );
         drop(write);
-        assert!(probe.writer_closed());
+        assert!(probe.writer_closes());
     }
 
     #[test]
@@ -519,7 +535,7 @@ mod tests {
             Some(Error::Operation("DmabufAttributes::new"))
         );
         for probe in &probes {
-            assert!(probe.writer_closed());
+            assert!(probe.writer_closes());
         }
     }
 
@@ -539,7 +555,7 @@ mod tests {
             "the dup should still hold the pipe open"
         );
         drop(owned);
-        assert!(probe.writer_closed());
+        assert!(probe.writer_closes());
     }
 
     #[test]
@@ -579,6 +595,6 @@ mod tests {
             "the clone owns its own copy of the descriptor"
         );
         drop(cloned);
-        assert!(probe.writer_closed());
+        assert!(probe.writer_closes());
     }
 }

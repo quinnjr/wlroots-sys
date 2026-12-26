@@ -12,6 +12,8 @@ use crate::{Error, Result, sys};
 /// An owned Wayland display.
 pub struct Display {
     raw: NonNull<sys::wl_display>,
+    /// Goes after `raw`, which calls it.
+    pub(crate) global_filter: std::cell::OnceCell<Box<crate::global_filter::GlobalFilter>>,
 }
 
 impl Display {
@@ -40,7 +42,10 @@ impl Display {
             )
         };
         let raw = NonNull::new(raw).ok_or(Error::Create("wl_display_create"))?;
-        Ok(Display { raw })
+        Ok(Display {
+            raw,
+            global_filter: std::cell::OnceCell::new(),
+        })
     }
 
     /// Create a Wayland socket with the first free `wayland-N` name and
@@ -267,6 +272,27 @@ impl Drop for Display {
 pub struct EventLoop<'d> {
     raw: NonNull<sys::wl_event_loop>,
     _display: PhantomData<&'d Display>,
+}
+
+/// The event loop of `display`.
+///
+/// # Safety
+///
+/// `display` must be live.
+pub(crate) unsafe fn event_loop_of(
+    display: *mut sys::wayland_sys::server::wl_display,
+) -> *mut sys::wayland_sys::server::wl_event_loop {
+    use sys::wayland_sys::ffi_dispatch;
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+    // SAFETY: the caller guarantees the display.
+    unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_display_get_event_loop,
+            display
+        )
+    }
 }
 
 impl<'d> EventLoop<'d> {
