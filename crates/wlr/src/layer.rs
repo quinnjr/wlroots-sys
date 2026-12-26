@@ -343,6 +343,60 @@ impl<'h> LayerSurface<'h> {
         self.id
     }
 
+    /// What the client says that this surface is for: a panel, a launcher, a
+    /// wallpaper. Copied out, and with a replacement character for what is not
+    /// UTF-8.
+    ///
+    /// Any client may say anything here, so this alone does not tell whose
+    /// surface it is. For that, see [`pid`](Self::pid) and
+    /// [`security_context`](Self::security_context).
+    ///
+    /// Added in 0.20.43.
+    #[must_use]
+    pub fn namespace(&self) -> String {
+        // SAFETY: the handle's lifetime guarantees the layer surface is live,
+        // and wlroots gives each one a copy of the string that it keeps for as
+        // long.
+        unsafe { crate::runtime::copy_nullable_string((*self.raw.as_ptr()).namespace) }
+            .unwrap_or_default()
+    }
+
+    /// The process that connected the client of this surface, unless it has no
+    /// number in the compositor's pid namespace.
+    ///
+    /// That a process has this number shows what it is only for as long as it
+    /// runs, and for one in a sandbox it may be who started that. See
+    /// [`security_context`](Self::security_context).
+    ///
+    /// Added in 0.20.43.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        // SAFETY: the handle's lifetime guarantees the layer surface is live, so
+        // its `resource` is null or a live `wl_resource`.
+        unsafe {
+            let client = crate::security_context::client_of((*self.raw.as_ptr()).resource)?;
+            crate::security_context::credentials(client).0
+        }
+        .filter(|pid| *pid != 0)
+    }
+
+    /// The security context that a sandbox attached to the connection of this
+    /// surface's client. `runtime` is the one that runs.
+    ///
+    /// Never one without
+    /// [`create_security_context_manager`](crate::Runtime::create_security_context_manager),
+    /// so `None` does not show that the client is outside of any sandbox.
+    ///
+    /// Added in 0.20.43.
+    #[must_use]
+    pub fn security_context(&self, runtime: &crate::Runtime) -> Option<crate::SecurityContext> {
+        // SAFETY: as `pid`, and a client that has a live resource is live.
+        unsafe {
+            let client = crate::security_context::client_of((*self.raw.as_ptr()).resource)?;
+            runtime.lookup_security_context(client.as_ptr())
+        }
+    }
+
     /// The output the client asked to be placed on, if it named one.
     ///
     /// `None` when the client left `output` unset in its
