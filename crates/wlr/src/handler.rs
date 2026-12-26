@@ -1340,6 +1340,11 @@ pub trait SeatHandler {
     /// or the matching release never reaches the client and it will believe
     /// the key is still held.
     ///
+    /// Also called for a second press of a key that has not been released, which
+    /// a client with a virtual keyboard may send. That one is not forwarded,
+    /// whatever you return, as `wl_keyboard` has no such thing. Up to 0.20.42 it
+    /// was.
+    ///
     /// # A key that comes while another handler runs
     ///
     /// Events are queued behind a handler that is already running (see
