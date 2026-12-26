@@ -111,6 +111,7 @@ mod popup;
 mod presentation;
 mod region;
 mod render;
+mod renderer_switch;
 mod runtime;
 mod scene;
 mod seat;
@@ -118,6 +119,7 @@ mod security_context;
 mod session_lock;
 mod subsurface;
 mod surface;
+mod surface_buffers;
 mod tearing;
 #[cfg(test)]
 mod test_support;
@@ -170,7 +172,7 @@ pub use render::{
     ColorTransform, DMABUF_MAX_PLANES, DmabufAttributes, DmabufAttributesRef, DmabufPlane,
     DrmFormat, DrmFormatRef, DrmFormatSet, DrmFormatSetRef, Egl, FilterMode, FourCc, LockedBuffer,
     Modifier, NamedPrimaries, OwnedBuffer, Pixman, ReadPixels, RectOptions, RenderColor,
-    RenderPass, RenderTimer, Renderer, RendererFeatures, RendererRef, SWAPCHAIN_CAP,
+    RenderPass, RenderTimer, Renderer, RendererFeatures, RendererKind, RendererRef, SWAPCHAIN_CAP,
     ShmAttributesRef, Swapchain, SwapchainRef, SyncFlags, SyncTimeline, SyncWaiter, Texture,
     TextureOptions, TransferFunction, TransferFunctions,
 };
@@ -178,6 +180,7 @@ pub use render::{
 pub use render::{Gles2, Gles2TextureAttribs};
 #[cfg(wlr_has_vulkan_renderer)]
 pub use render::{Vk, VkImageAttribs};
+pub use renderer_switch::RendererChoice;
 pub use runtime::{
     Band, CommittedImeState, CommittedTextInputState, ConstraintId, ConstraintLifetime,
     ConstraintSurface, ConstraintType, CursorId, CursorImage, CursorState, GestureId, ImePreedit,
