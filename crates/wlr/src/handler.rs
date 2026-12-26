@@ -140,10 +140,11 @@ pub trait OutputHandler {
     /// created can no longer be used.
     ///
     /// Every texture, swapchain and in-flight render pass derived from it is
-    /// invalid too. wlroots offers no recovery call: the only correct response
-    /// is to tear the graphics stack down and build a new one, which for this
-    /// crate today means ending the run and starting over. Ignoring it leaves a
-    /// compositor drawing into a renderer that will fail every call.
+    /// invalid too. Call
+    /// [`Runtime::replace_renderer`](crate::Runtime::replace_renderer) from here,
+    /// whose doc has an example: clients stay connected and their windows
+    /// mapped. Ignoring it leaves a compositor drawing into a renderer that will
+    /// fail every call.
     ///
     /// `rt` is the runtime the run was given, so an implementor does not have
     /// to have kept a clone of it to react. Added in 0.20.19.
@@ -164,18 +165,26 @@ pub trait OutputHandler {
     /// it, or poll [`Renderer::is_lost`](crate::Renderer::is_lost) on a
     /// renderer you own.
     ///
-    /// **Call [`Runtime::init_graphics`](crate::Runtime::init_graphics) before
-    /// [`Backend::run_all`](crate::Backend::run_all), not from inside a
-    /// handler.** The listener behind this method is linked once, when the run
-    /// registers its listeners, and only if a renderer exists by then. A run
-    /// whose graphics are initialised later — from inside
-    /// [`new_output`](OutputHandler::new_output), say — gets a renderer nobody
-    /// is watching, and this method is never called for the rest of that run.
-    /// The run still works; the notification is simply absent, which is the
-    /// hard kind of absence to notice, since a lost renderer is rare and its
-    /// symptom is every later draw failing rather than a missing callback.
+    /// Since 0.20.42 this is delivered for a renderer that was made during the
+    /// run too, be it by [`Runtime::init_graphics`](crate::Runtime::init_graphics)
+    /// from a handler or by a switch. Before, nobody was listening to those.
     fn renderer_lost(&mut self, rt: &crate::Runtime) {
         let _ = rt;
+    }
+
+    /// The renderer that
+    /// [`Runtime::replace_renderer`](crate::Runtime::replace_renderer) made is in
+    /// use now, and the old one is gone. `kind` is what it returned.
+    ///
+    /// The place to set anew what the old renderer took along: the image of an
+    /// [`OutputCursor`](crate::OutputCursor), and after a loss the buffers given
+    /// to [`Runtime::set_scene_buffer`](crate::Runtime::set_scene_buffer). Every
+    /// output gets a [`frame`](OutputHandler::frame) by itself.
+    ///
+    /// Do not call `replace_renderer` from here unconditionally: that would go on
+    /// forever. Added in 0.20.42.
+    fn renderer_replaced(&mut self, rt: &crate::Runtime, kind: crate::RendererKind) {
+        let _ = (rt, kind);
     }
 
     /// An observed scene buffer node is now displayed on `scene_output`.

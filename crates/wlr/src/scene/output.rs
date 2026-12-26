@@ -391,9 +391,23 @@ pub struct SceneTimer {
     inner: Box<std::cell::UnsafeCell<sys::wlr_scene_timer>>,
 }
 
+thread_local! {
+    /// How many [`SceneTimer`]s there are.
+    static SCENE_TIMERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether there is a [`SceneTimer`], which may hold a query of the renderer that
+/// drew last and reads and frees it through that renderer.
+///
+/// Per thread, as are the timers and the renderer.
+pub(crate) fn scene_timers_exist() -> bool {
+    SCENE_TIMERS.get() > 0
+}
+
 impl SceneTimer {
     /// A timer that has measured nothing yet.
     pub fn new() -> SceneTimer {
+        SCENE_TIMERS.set(SCENE_TIMERS.get() + 1);
         // Zeroed is the initialised state: `wlr_scene_timer` is an `int64_t`
         // and a nullable pointer, wlroots ships no `wlr_scene_timer_init`, and
         // `wlr_scene_output_build_state` zeroes the struct itself before using
@@ -469,6 +483,7 @@ impl Drop for SceneTimer {
         // zeroes the struct afterwards, so a timer that has been through a
         // commit has nothing left to release and this is a null check.
         unsafe { sys::wlr_scene_timer_finish(self.as_ptr()) };
+        SCENE_TIMERS.set(SCENE_TIMERS.get() - 1);
     }
 }
 

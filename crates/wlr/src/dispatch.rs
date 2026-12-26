@@ -96,6 +96,9 @@ pub(crate) enum Event {
     /// (a deferred event may name a dead object).
     RendererLost,
 
+    /// A renderer that `Runtime::replace_renderer` made is in use.
+    RendererReplaced(crate::RendererKind),
+
     /// An fd source is ready. Carries the readiness mask rather than a
     /// [`Readiness`](crate::Readiness) to keep the public type out of this
     /// private enum.
