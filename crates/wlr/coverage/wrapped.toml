@@ -69,6 +69,11 @@ module = "backend"
 item   = "Backend::autocreate"
 
 [[wrapped]]
+symbol = "wlr_backend_get_drm_fd"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
 symbol = "wlr_backend_start"
 module = "backend"
 item   = "Backend::run_all"
@@ -159,6 +164,11 @@ module = "buffer"
 item   = "Buffer::is_opaque"
 
 [[wrapped]]
+symbol = "wlr_buffer_lock"
+module = "renderer_switch"
+item   = "Runtime::update_buffer"
+
+[[wrapped]]
 symbol = "wlr_buffer_pass_options"
 module = "render::pass"
 item   = "BufferPassOptions"
@@ -167,6 +177,16 @@ item   = "BufferPassOptions"
 symbol = "wlr_buffer_unlock"
 module = "render::swapchain"
 item   = "LockedBuffer (Drop)"
+
+[[wrapped]]
+symbol = "wlr_client_buffer"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
+symbol = "wlr_client_buffer_get"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
 
 [[wrapped]]
 symbol = "wlr_color_chroma_location"
@@ -269,6 +289,11 @@ module = "runtime"
 item   = "Runtime::init_graphics"
 
 [[wrapped]]
+symbol = "wlr_compositor_set_renderer"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
 symbol = "wlr_content_type_manager_v1"
 module = "runtime"
 item   = "Runtime::create_content_type_manager"
@@ -317,6 +342,11 @@ item   = "SeatHandler::pointer_motion"
 symbol = "wlr_cursor_set_xcursor"
 module = "runtime"
 item   = "Runtime::pointer_position"
+
+[[wrapped]]
+symbol = "wlr_cursor_unset_image"
+module = "runtime"
+item   = "Runtime::replace_renderer"
 
 [[wrapped]]
 symbol = "wlr_cursor_warp_absolute"
@@ -717,6 +747,21 @@ item   = "LayerSurface"
 symbol = "wlr_layer_surface_v1_configure"
 module = "runtime"
 item   = "Runtime::configure_layer_surface"
+
+[[wrapped]]
+symbol = "wlr_linux_dmabuf_v1"
+module = "renderer_switch"
+item   = "Runtime::init_graphics_with"
+
+[[wrapped]]
+symbol = "wlr_linux_dmabuf_v1_create_with_renderer"
+module = "renderer_switch"
+item   = "Runtime::init_graphics_with"
+
+[[wrapped]]
+symbol = "wlr_linux_dmabuf_v1_set_check_dmabuf_callback"
+module = "renderer_switch"
+item   = "Runtime::replace_renderer"
 
 [[wrapped]]
 symbol = "wlr_log_func_t"
@@ -1744,6 +1789,11 @@ module = "runtime"
 item   = "Runtime::create_single_pixel_buffer_manager"
 
 [[wrapped]]
+symbol = "wlr_single_pixel_buffer_v1_try_from_buffer"
+module = "surface_buffers"
+item   = "Runtime::replace_renderer"
+
+[[wrapped]]
 symbol = "wlr_subcompositor"
 module = "runtime"
 item   = "Runtime::init_graphics"
@@ -2286,7 +2336,7 @@ item   = "SeatHandler::pointer_motion"
 [[wrapped]]
 symbol = "wlr_xwayland_get_xwm_connection"
 module = "xwm_wake"
-item   = "ToplevelHandler::xwayland_surface_mapped"
+item   = "Runtime::create_xwayland"
 
 [[wrapped]]
 symbol = "wlr_xwayland_net_wm_window_type"

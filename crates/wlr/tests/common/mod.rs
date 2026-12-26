@@ -19,6 +19,9 @@ use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
 #[allow(dead_code)]
 pub mod client;
+#[cfg(wlr_has_xwayland)]
+#[allow(dead_code)]
+pub mod x11;
 
 /// Ensures `WLR_BACKENDS`/`WLR_HEADLESS_OUTPUTS`/`WLR_RENDERER` are set exactly
 /// once, before any test in this binary calls `Backend::autocreate`.

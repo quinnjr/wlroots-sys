@@ -2293,6 +2293,9 @@ impl<'d> Backend<'d> {
         (hooks.install_scene_observer)(runtime, (&raw const session).cast::<()>());
         let _scene_observer_guard = SceneObserverGuard(runtime);
 
+        // Same reasoning, for the listener on the renderer.
+        let _renderer_watch_guard = RendererWatchGuard(runtime);
+
         // Same reasoning, for `live_sources`; see that guard's own doc.
         // Declared alongside `_toplevel_table_guard` for the same reason:
         // nothing here depends on drop order relative to the registrations
@@ -2358,7 +2361,26 @@ impl<'d> Backend<'d> {
             if let Some(0) = remaining {
                 return Ok(());
             }
-            let timeout = if idle && remaining.is_none() { -1 } else { 0 };
+            // Whatever ran since the last turn, and in it, may have left X11 events
+            // where nothing looks at them.
+            //
+            // SAFETY: the display owns the `wlr_xwayland`, and is live for this
+            // call. No wlroots call is on the stack here.
+            #[cfg(wlr_has_xwayland)]
+            let come_back = runtime
+                .xwayland_ptr()
+                .is_some_and(|xwayland| unsafe { crate::xwm_wake::wake_xwm(xwayland) });
+            #[cfg(not(wlr_has_xwayland))]
+            let come_back = false;
+            let timeout = if !idle || remaining.is_some() {
+                0
+            } else if come_back {
+                // Milliseconds, until X may take something again. Nothing says when
+                // it does.
+                10
+            } else {
+                -1
+            };
             // Called directly via `wl_event_loop_dispatch`, rather than
             // through `EventLoop::dispatch`, so a signal landing mid-poll
             // (`EINTR`) can be retried with the same timeout instead of
@@ -2574,23 +2596,13 @@ impl<'d> Backend<'d> {
             });
         }
 
-        if let Some(renderer) = runtime.renderer_ptr() {
-            // SAFETY: `init_graphics` created this renderer with
-            // `wlr_renderer_autocreate` and nothing destroys it — `Graphics`
-            // has no `Drop`, and wlroots never destroys a renderer it did not
-            // create — so `events.lost` is an initialised signal on an object
-            // that outlives this registration, which is what a null liveness
-            // flag asserts. `session` is paired with `on_renderer_lost` at the
-            // same `S`, exactly as for the shells above.
-            regs.push(unsafe {
-                Registration::link_bare(
-                    &raw mut (*renderer.as_ptr()).events.lost,
-                    on_renderer_lost::<S>,
-                    (session as *const Session<'_, S>).cast::<()>(),
-                    std::ptr::null(),
-                )
-            });
-        }
+        // Not among `regs`: the renderer can change during the run, and with it
+        // the signal. `RendererWatchGuard` takes this back.
+        runtime.inner.lost_delivery.set(Some((
+            on_renderer_lost::<S>,
+            (session as *const Session<'_, S>).cast::<()>(),
+        )));
+        runtime.watch_renderer();
 
         if runtime.seat_ptr().is_some() {
             // SAFETY: the backend is live (`run_inner` checked `alive_or_err`
@@ -3410,6 +3422,7 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
         // handed the runtime so it can tear the graphics stack down without
         // having kept a clone of it.
         Event::RendererLost => state.renderer_lost(session.runtime),
+        Event::RendererReplaced(kind) => state.renderer_replaced(session.runtime, kind),
         Event::FdReady(id, mask) => {
             // Resolving through the runtime rather than carrying the fd in
             // the event is what makes deferral sound here too: a source the
@@ -4119,14 +4132,6 @@ unsafe extern "C" fn on_xwayland_surface_associate<S: Handlers>(
         if !(*surface).mapped && sys::wlr_surface_has_buffer(surface) {
             sys::wlr_surface_map(surface);
         }
-
-        // wlroots read the window's properties just before this signal, with
-        // blocking replies outside its X11 handler; whatever X sent meanwhile
-        // may now sit in libxcb's queue with nothing to look at it. See
-        // `xwm_wake`.
-        if let Some(xwayland) = runtime.xwayland_ptr() {
-            crate::xwm_wake::wake_xwm(xwayland);
-        }
     }
 }
 
@@ -4624,6 +4629,16 @@ unsafe fn bound_of(l: *mut sys::wl_listener) -> *mut Bound {
     l.cast::<Bound>()
 }
 
+/// What [`Registration::link_bare`] was given as `session` for this listener.
+///
+/// # Safety
+///
+/// As for [`bound_of`].
+pub(crate) unsafe fn context_of(l: *mut sys::wl_listener) -> *const () {
+    // SAFETY: forwarded.
+    unsafe { (*bound_of(l)).session }
+}
+
 /// The type-erased `session` pointer a [`Registration`] was linked with.
 ///
 /// The counterpart of [`bound_of`] for callbacks installed with
@@ -4683,16 +4698,15 @@ unsafe fn ensure_id_raw(set: *mut sys::wlr_addon_set) -> u64 {
 
 /// The GPU backing the runtime's renderer was lost.
 ///
-/// Routed like any other event rather than acted on here: wlroots has no
-/// recovery call, so the only thing to do is tell the consumer, and telling
-/// them has to go through the dispatcher for the usual reason (a handler may
-/// already be on the stack).
+/// Routed like any other event rather than acted on here: what comes next is
+/// the consumer's to decide, and telling them has to go through the dispatcher
+/// for the usual reason (a handler may already be on the stack).
 unsafe extern "C" fn on_renderer_lost<S: Handlers>(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
     // SAFETY: wlroots invokes this only for the listener
-    // `register_toplevel_and_input` linked into the runtime renderer's
+    // `Runtime::watch_renderer` linked into the runtime renderer's
     // `events.lost`, which is the `listener` field of a live `Bound` whose
     // `session` was paired with this very instantiation — same `S` — and is
     // valid for as long as that registration exists. `data` carries the
@@ -4702,6 +4716,8 @@ unsafe extern "C" fn on_renderer_lost<S: Handlers>(
         let bound = bound_of(l);
         let session = (*bound).session.cast::<Session<'_, S>>();
         let deliver = (*session).deliver;
+        let runtime = (*session).runtime;
+        runtime.inner.renderer_is_lost.set(true);
         (*session)
             .dispatcher
             .emit(&*session, Event::RendererLost, deliver);
@@ -5271,6 +5287,10 @@ unsafe extern "C" fn on_pointer_grab_end<S: Handlers>(
 /// goes on until a round has neither.
 fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
     let runtime = session.runtime;
+    // Once, or a renderer that is lost whenever it draws would keep the clients
+    // waiting for as long as the handler makes another. That one is for the next
+    // call, which comes without blocking, as it does whenever a handler ran.
+    switch_renderer(session);
     loop {
         let delivered = session.dispatcher.delivered();
         runtime.end_finished_popup_grab();
@@ -5299,6 +5319,28 @@ fn settle<S>(session: &Session<'_, S>, display: Option<&Display>) {
         if !lost && session.dispatcher.delivered() == delivered {
             return;
         }
+    }
+}
+
+/// Put a renderer to use that a handler asked for, and tell the handler.
+fn switch_renderer<S>(session: &Session<'_, S>) {
+    // As a handler frame: the switch emits signals from the middle of its walks,
+    // and a handler that destroyed an output or a node then would free what they
+    // go on to. What they cause is delivered after `RendererReplaced`.
+    //
+    // SAFETY: `settle` runs between the turns of the loop, when no handler is
+    // running and no wlroots call is on the stack.
+    let replaced = session
+        .dispatcher
+        .in_handler_frame(|| unsafe { session.runtime.apply_pending_renderer() });
+    let Some(kind) = replaced else {
+        return;
+    };
+    let deliver = session.deliver;
+    // SAFETY: `session` outlives the call, and no handler is running.
+    unsafe {
+        let event = Event::RendererReplaced(kind);
+        session.dispatcher.emit(session, event, deliver);
     }
 }
 
@@ -5708,6 +5750,18 @@ struct SceneObserverGuard<'r>(&'r Runtime);
 impl Drop for SceneObserverGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_scene_observer();
+    }
+}
+
+/// Unlinks this run's listener from the renderer when the `run_inner` call
+/// holding this guard returns, on every exit path. It names the `Session`, as
+/// the hooks of [`SceneObserverGuard`] do.
+struct RendererWatchGuard<'r>(&'r Runtime);
+
+impl Drop for RendererWatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lost_delivery.set(None);
+        self.0.watch_renderer();
     }
 }
 
@@ -13719,6 +13773,7 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         // (`Backend::register_toplevel_and_input` is `run_all`'s hook; `run`
         // uses `no_extra`), so these cannot be produced on this path.
         Event::RendererLost
+        | Event::RendererReplaced(..)
         | Event::NewToplevel(..)
         | Event::ToplevelInitialCommit(..)
         | Event::ToplevelMapped(..)

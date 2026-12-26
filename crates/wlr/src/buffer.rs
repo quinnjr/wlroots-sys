@@ -44,8 +44,11 @@
 //! `destroy` and frees the `Box` [`create_pixel_buffer`] leaked — still
 //! exactly once, just not necessarily from the call site this module itself
 //! made. No call in this module ever calls `wlr_buffer_lock`/`wlr_buffer_unlock`
-//! directly — only wlroots' own scene and renderer code does, each exactly
-//! once per lock it takes.
+//! directly — wlroots' own scene and renderer code does, each exactly once per
+//! lock it takes, and so does `renderer_switch.rs`'s `PixelLock`. The runtime
+//! keeps one of those for each buffer in its table, because the scene lets go
+//! of a buffer that a GPU has a copy of, and the pixels are needed again when
+//! that GPU is lost. It ends with the row, or with the next update.
 //!
 //! If `wlr_scene_buffer_create` itself fails (returns null), it never took
 //! the consumer lock described above, so `n_locks` is still 0. The

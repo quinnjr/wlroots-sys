@@ -244,9 +244,12 @@ failures.
   through the new `OutputHandler::renderer_lost` instead.
 - `RendererRef<'_>` and `AllocatorRef<'_>`, from `Runtime::renderer_ref()` and
   `Runtime::allocator_ref()` — **non-owning** views of the pair
-  `Runtime::init_graphics` creates and deliberately never frees. They carry the
-  same queries with no `Drop` and no way to acquire one, because handing out an
-  owning type for those would put a double free one `drop` away.
+  `Runtime::init_graphics` creates, which only `Runtime::replace_renderer` ever
+  frees. They carry the same queries with no `Drop` and no way to acquire one,
+  because handing out an owning type for those would put a double free one `drop`
+  away. A pair that was lent out through either is **leaked** when it is
+  replaced, as a view of it may still be around: a compositor that switches asks
+  `Runtime::renderer_kind()` instead.
 - `Texture<'r>` — borrows the renderer that made it, which is how wlroots'
   "textures must be destroyed separately" stops being a rule to remember and
   becomes a compile error (`tests/ui/texture_outlives_renderer.rs`).
@@ -541,6 +544,30 @@ buffered-but-unmapped surface at `associate`, and adds a per-surface
 pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
+
+## 0.20.42 — another renderer while running, and X11 events that got stuck
+
+### New
+
+- `Runtime::replace_renderer` makes another renderer and puts it to use in a running compositor, from the GPU to the CPU or back. Call it from `OutputHandler::renderer_lost` to go on after a lost GPU, which used to end the run. Clients stay connected, and their windows keep their contents where they can be read back; its documentation says what cannot. If the new renderer can't be made, nothing changes.
+- `OutputHandler::renderer_replaced` tells when the new renderer is in use. Set your own `OutputCursor` images again there.
+- `Runtime::init_graphics_with` takes a `RendererChoice`: what wlroots picks, or the CPU renderer. There is no need to set `WLR_RENDERER` for that.
+- `RendererKind` tells the renderers apart. `Runtime::renderer_kind` returns the one in use.
+
+After a switch from the GPU to the CPU, a client that already draws with dmabufs can show nothing new until it is started again. The protocol has no way to tell it.
+
+The switch has been tested with the CPU renderer and with software OpenGL, not yet on the hardware of a GPU.
+
+### Fixed
+
+- A copy in an X11 program sometimes did not reach Wayland programs, and an X11 window did not appear, until something else happened in X. libxcb had read the event at a time when wlroots does not look for any. `run_all` now has wlroots look whenever that may be so, which replaces what 0.20.41 did for the arrival of a window's surface only.
+- `renderer_lost` is delivered for a renderer that was made during a run as well.
+
+### Changed
+
+- With Xwayland, libxcb 1.14 (2020) or later is needed.
+
+No public signatures changed.
 
 ## 0.20.41 — a lost backend, and outputs that move or go
 
