@@ -28,8 +28,6 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::os::raw::c_int;
 use std::ptr::NonNull;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::geom::{Box2D, FBox, Transform};
@@ -136,9 +134,26 @@ impl SurfaceRole {
 /// or by [`PendingLock`]'s `Drop` when a lock is dropped without unlocking.
 /// A refused unlock hands the token back, so it neither decrements here nor
 /// needs to: the caller still owns the lock. Unit tests assert this returns
-/// to its entry value; production code never reads it.
+/// to its entry value; production code never reads it. One for each thread, as
+/// the tests run on many.
 #[cfg(test)]
-static PENDING_LOCKS_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
+mod outstanding {
+    use std::cell::Cell;
+
+    thread_local!(static LOCKS: Cell<u64> = const { Cell::new(0) });
+
+    pub(super) fn get() -> u64 {
+        LOCKS.get()
+    }
+
+    pub(super) fn add() {
+        LOCKS.set(LOCKS.get() + 1);
+    }
+
+    pub(super) fn sub() {
+        LOCKS.set(LOCKS.get() - 1);
+    }
+}
 
 /// How many [`PendingLock`]s are currently outstanding (tests only).
 ///
@@ -149,7 +164,7 @@ static PENDING_LOCKS_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
 /// (and no dead-code warning for the hook nothing outside tests reads).
 #[cfg(test)]
 fn pending_locks_outstanding() -> u64 {
-    PENDING_LOCKS_OUTSTANDING.load(Ordering::Relaxed)
+    outstanding::get()
 }
 
 /// A held [`Surface::lock_pending`](crate::Surface::lock_pending), released by
@@ -212,7 +227,7 @@ impl Drop for PendingLock<'_> {
         // checks holds here exactly as it does in `unlock_cached`.
         unsafe { sys::wlr_surface_unlock_cached(self.surface, self.seq) };
         #[cfg(test)]
-        PENDING_LOCKS_OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+        outstanding::sub();
     }
 }
 
@@ -756,7 +771,7 @@ impl<'h> Surface<'h> {
         // SAFETY: the handle borrows a live surface; the call only touches its
         // own state.
         #[cfg(test)]
-        PENDING_LOCKS_OUTSTANDING.fetch_add(1, Ordering::Relaxed);
+        outstanding::add();
         PendingLock {
             seq: unsafe { sys::wlr_surface_lock_pending(self.raw.as_ptr()) },
             surface: self.raw.as_ptr(),
@@ -786,7 +801,7 @@ impl<'h> Surface<'h> {
         // handle borrows a live surface.
         unsafe { sys::wlr_surface_unlock_cached(self.raw.as_ptr(), lock.seq) };
         #[cfg(test)]
-        PENDING_LOCKS_OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+        outstanding::sub();
         // The counter and the wlroots lock are both released: the token must
         // not run them again. `Drop` would unlock a second time (and
         // double-decrement the counter), aborting on wlroots'

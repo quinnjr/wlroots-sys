@@ -103,6 +103,7 @@ mod geom;
 mod handler;
 mod id;
 mod interest;
+mod key_queue;
 mod layer;
 mod log;
 mod output;
@@ -154,6 +155,7 @@ pub use handler::{
 };
 pub use id::{OutputId, SourceId};
 pub use interest::{Interest, Readiness};
+pub use key_queue::KeyboardTarget;
 pub use layer::{Anchor, Layer, LayerMargin, LayerSurface, LayerSurfaceId};
 pub use log::{LogLevel, init_logging, log_verbosity};
 pub use output::{
