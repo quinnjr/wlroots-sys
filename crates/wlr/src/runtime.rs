@@ -271,6 +271,9 @@ pub(crate) struct InputMethodEntry {
     /// `Some`, physical key and modifier events are forwarded to the grab instead
     /// of the seat's keyboard, after the compositor's keybinding dispatch.
     pub(crate) keyboard_grab: Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>>,
+    /// Held keys went past this grab, as the input method was not active, and what
+    /// is typed after them does too. Until it is active again, or grabs again.
+    pub(crate) is_grab_bypassed: bool,
     /// The registration for the active keyboard grab's `destroy` signal, held
     /// only while a grab is bound (`Some` iff `keyboard_grab` is `Some`).
     ///

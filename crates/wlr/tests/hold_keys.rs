@@ -193,6 +193,8 @@ struct Log {
     modifiers: Option<String>,
     /// The input method's.
     grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
+    /// It does not let go of it when it is deactivated.
+    keeps_grab: bool,
 }
 
 impl Log {
@@ -212,6 +214,8 @@ struct Client {
     shell: xdg_wm_base::XdgWmBase,
     window: Option<xdg_surface::XdgSurface>,
     buffer: Option<wl_buffer::WlBuffer>,
+    input_method: Option<zwp_input_method_v2::ZwpInputMethodV2>,
+    field: Option<zwp_text_input_v3::ZwpTextInputV3>,
     log: Log,
     seat: wl_seat::WlSeat,
     keyboards: Vec<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
@@ -231,6 +235,8 @@ impl Client {
             shell: globals.bind(&qh, 1..=1, ()).expect("xdg"),
             window: None,
             buffer: None,
+            input_method: None,
+            field: None,
             queue,
             globals,
             log: Log::default(),
@@ -312,6 +318,23 @@ impl Client {
             self.globals.bind(&qh, 1..=1, ()).expect("input methods");
         let input_method = manager.get_input_method(&self.seat, &qh, ());
         self.log.grab = Some(input_method.grab_keyboard(&qh, ()));
+        self.input_method = Some(input_method);
+    }
+
+    fn grab_again(&mut self) {
+        let input_method = self.input_method.as_ref().expect("an input method");
+        self.log.grab = Some(input_method.grab_keyboard(&self.queue.handle(), ()));
+        self.told();
+    }
+
+    fn enable_text_field(&mut self) {
+        self.sync();
+        let field = self.field.as_ref().expect("a field");
+        // As a client does when the focus leaves.
+        field.disable();
+        field.commit();
+        field.enable();
+        field.commit();
     }
 
     /// Have a text field in the window, which has the focus.
@@ -319,10 +342,8 @@ impl Client {
         let qh = self.queue.handle();
         let manager: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
             self.globals.bind(&qh, 1..=1, ()).expect("text inputs");
-        let field = manager.get_text_input(&self.seat, &qh, ());
-        self.sync();
-        field.enable();
-        field.commit();
+        self.field = Some(manager.get_text_input(&self.seat, &qh, ()));
+        self.enable_text_field();
     }
 
     /// Upload a keymap, in which `b` is another key if it is `other`.
@@ -888,16 +909,74 @@ fn an_input_method_that_is_no_longer_active_does_not_get_the_held_keys() {
             app.focus_menu();
             assert_eq!(app.send_to_menu(), Some(2));
             app.modifiers_now(0);
+            app.key_now(B, true);
+            app.key_now(B, false);
         });
         client.release(C);
         client.tap(A);
         assert_eq!(
             client.told(),
             [
-                "im off", "leave", "menu []", "^0", "+48", "-48", "^1", "+46", "im^0", "^0", "-46",
-                "+30", "-30"
+                "im off", "leave", "menu []", "^0", "+48", "-48", "^1", "+46", "^0", "+48", "-48",
+                "-46", "+30", "-30"
             ]
         );
+
+        // It gets what is typed again as soon as it is active, or grabs again.
+        client.run(|app| app.focus_window());
+        client.told();
+        client.grab_again();
+        client.tap(A);
+        assert_eq!(client.told(), ["im+30", "im-30"]);
+    });
+}
+
+/// So is the key whose handler hands them over.
+#[test]
+fn nor_does_it_get_what_is_typed_after_them() {
+    with_client(|client| {
+        client.add_input_method();
+        client.log.keeps_grab = true;
+        client.add_text_field();
+        client.press(C);
+        client.run(|app| app.hold());
+        client.press(A);
+        client.answer(B, true, |app| {
+            app.focus_menu();
+            assert_eq!(app.send_to_menu(), Some(1));
+            false
+        });
+        client.told();
+        client.tap(B);
+        client.release(A);
+        // That it was told of the press of.
+        client.release(C);
+        client.tap(SPACE);
+        let told = client.told();
+        assert_eq!(
+            told,
+            [
+                "im off",
+                "leave",
+                "menu [46]",
+                "^0",
+                "+30",
+                "+48",
+                "-48",
+                "-30",
+                "im-46",
+                "+57",
+                "-57"
+            ]
+        );
+
+        // The text field has the focus again, and it is active with the same grab.
+        client.run(|app| app.focus_window());
+        client.enable_text_field();
+        assert!(client.run(|app| app.runtime.input_method_active()));
+        client.told();
+        client.tap(A);
+        assert_eq!(client.told(), ["im+30", "im-30"]);
     });
 }
 
@@ -1150,7 +1229,9 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Log {
     ) {
         if let zwp_input_method_v2::Event::Deactivate = event {
             log.lines.push("im off".into());
-            log.grab.take().expect("a grab").release();
+            if !log.keeps_grab {
+                log.grab.take().expect("a grab").release();
+            }
         }
     }
 }

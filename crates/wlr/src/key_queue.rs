@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(wlr_has_xwayland)]
 use crate::XwaylandSurfaceId;
-use crate::backend::KeyRoute;
 use crate::runtime::LoopTimer;
 use crate::{LayerSurfaceId, PopupId, Runtime, ToplevelId, sys};
 
@@ -588,18 +587,18 @@ impl Runtime {
             (queue.earlier_modifiers(), presses)
         };
         // One that is not active is about to let go of its grab, and does nothing
-        // with what comes until then: the focus that it had has just gone to
-        // `target`.
-        let route = if self.input_method_active() {
-            KeyRoute::Usual
-        } else {
-            KeyRoute::Focused
-        };
+        // with what comes until then, this or later: the focus that it had has just
+        // gone to `target`.
+        if !self.input_method_active()
+            && let Some(input_method) = self.inner.input_method.borrow_mut().as_mut()
+        {
+            input_method.is_grab_bypassed = input_method.keyboard_grab.is_some();
+        }
         // An input method that grabbed the keyboard meanwhile was told the newest.
         if let Some(earlier) = earlier {
-            crate::backend::forward_modifiers(self, earlier, route);
+            crate::backend::forward_modifiers(self, earlier);
         }
-        self.send_queued_keys(route);
+        self.send_queued_keys();
         // Another keyboard may have become the seat's.
         let last = {
             let queue = self.inner.key_queue.borrow();
@@ -810,9 +809,9 @@ impl Runtime {
         let consumed = handler();
         let step = self.inner.key_queue.borrow_mut().answer(id, consumed);
         if let Some(step) = step {
-            self.forward(step, KeyRoute::Usual);
+            self.forward(step);
         }
-        self.send_queued_keys(KeyRoute::Usual);
+        self.send_queued_keys();
     }
 
     /// The modifiers of the seat's keyboard changed.
@@ -823,21 +822,21 @@ impl Runtime {
         }
     }
 
-    fn send_queued_keys(&self, route: KeyRoute) {
+    fn send_queued_keys(&self) {
         loop {
             // In a statement of its own, for the borrow to end.
             let step = self.inner.key_queue.borrow_mut().next();
             let Some(step) = step else {
                 return;
             };
-            self.forward(step, route);
+            self.forward(step);
         }
     }
 
-    fn forward(&self, step: Step, route: KeyRoute) {
+    fn forward(&self, step: Step) {
         match step {
             Step::Modifiers(modifiers) => {
-                crate::backend::forward_modifiers(self, modifiers, route);
+                crate::backend::forward_modifiers(self, modifiers);
             }
             Step::Key {
                 keycode,
@@ -845,13 +844,13 @@ impl Runtime {
                 time_msec,
                 consumed,
             } => {
-                crate::backend::forward_key(self, keycode, pressed, time_msec, consumed, route);
+                crate::backend::forward_key(self, keycode, pressed, time_msec, consumed);
             }
         }
     }
 
     fn forward_modifiers(&self, modifiers: ModifierState) {
-        crate::backend::forward_modifiers(self, modifiers, KeyRoute::Usual);
+        crate::backend::forward_modifiers(self, modifiers);
     }
 
     /// Whatever modifiers are sent to is another one than before.
