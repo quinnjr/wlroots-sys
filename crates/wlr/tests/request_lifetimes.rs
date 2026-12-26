@@ -319,6 +319,11 @@ impl wlr::SeatHandler for App {
         self.let_in.is_none_or(|let_in| let_in(request))
     }
 
+    /// The lockers here point with devices of their own.
+    fn virtual_input_while_locked(&mut self, _input: &wlr::VirtualInput) -> bool {
+        true
+    }
+
     fn session_lock_changed(&mut self, locked: bool) {
         self.locks.push(locked);
     }

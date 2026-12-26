@@ -327,6 +327,8 @@ impl wlr::ToplevelHandler for App {
     fn mapped(&mut self, toplevel: &wlr::Toplevel<'_>) {
         self.runtime.set_toplevel_position(toplevel.id(), 100, 100);
         self.toplevels.push(toplevel.id());
+        // The last frame is of before.
+        self.fresh = false;
     }
 
     fn unmapped(&mut self, _id: ToplevelId) {
@@ -341,10 +343,12 @@ impl wlr::ToplevelHandler for App {
 
     fn layer_surface_mapped(&mut self, id: LayerSurfaceId) {
         self.layers.push(id);
+        self.fresh = false;
     }
 
     fn surface_committed(&mut self, _surface: &Surface<'_>) {
         self.commits += 1;
+        self.fresh = false;
     }
 }
 
