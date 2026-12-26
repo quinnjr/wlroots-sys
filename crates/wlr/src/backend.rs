@@ -11184,6 +11184,7 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
             // A grab held across this attach would otherwise keep the old (or
             // no) keyboard: re-point it at the one just established.
             resync_input_method_grab_keyboard(session, kb);
+            runtime.check_keymap_of_held_keys();
         }
         let kb_nn = NonNull::new_unchecked(kb);
         runtime.record_keyboard(kb_nn);
@@ -11196,6 +11197,12 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
                 &raw const *alive,
                 std::ptr::null(),
                 BoundKind::Keyboard(kb_nn),
+            ),
+            Registration::link_bare(
+                &raw mut (*kb).events.keymap,
+                on_keymap::<S>,
+                (*bound).session,
+                &raw const *alive,
             ),
             Registration::link_bare(
                 &raw mut (*kb).events.modifiers,
@@ -11647,6 +11654,7 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                         // the old (or no) keyboard: re-point it at the one
                         // just established.
                         resync_input_method_grab_keyboard(session, kb);
+                        runtime.check_keymap_of_held_keys();
                     }
                     let kb_nn = NonNull::new_unchecked(kb);
                     runtime.record_keyboard(kb_nn);
@@ -11659,6 +11667,12 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                         &raw const *alive,
                         std::ptr::null(),
                         BoundKind::Keyboard(kb_nn),
+                    ));
+                    listeners.push(Registration::link_bare(
+                        &raw mut (*kb).events.keymap,
+                        on_keymap::<S>,
+                        (*bound).session,
+                        &raw const *alive,
                     ));
                     listeners.push(Registration::link_bare(
                         &raw mut (*kb).events.modifiers,
@@ -12032,6 +12046,13 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
         let session = (*bound).session.cast::<Session<'_, S>>();
         let ev = data.cast::<sys::wlr_keyboard_key_event>();
         (*session).runtime.notify_seat_activity();
+        let BoundKind::Keyboard(source) = (*bound).kind else {
+            return;
+        };
+        let source = (source.as_ptr() as usize, (*ev).keycode);
+        let pressed = (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED;
+        // Before anything returns: a release that this misses costs the next press.
+        let repeated = (*session).runtime.note_key(source, pressed);
         let Some(seat) = (*session).runtime.seat_ptr() else {
             return;
         };
@@ -12048,21 +12069,19 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
 
         let keysym = keysym_for_keycode(kb, (*ev).keycode);
         let modifiers_raw = sys::wlr_keyboard_get_modifiers(kb);
-        let pressed = (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED;
 
         // From here on it has its place in the order in which keys are sent on,
         // whenever the handler gets to answer: now, or if another one is running
         // after that. See `key_queue`.
-        let BoundKind::Keyboard(source) = (*bound).kind else {
-            return;
+        let kb = NonNull::new_unchecked(kb);
+        // `wl_keyboard` has no second press of a key that is down.
+        let queued = if repeated {
+            None
+        } else {
+            (*session)
+                .runtime
+                .queue_key(source, kb, pressed, (*ev).time_msec)
         };
-        let queued = (*session).runtime.queue_key(
-            source.as_ptr() as usize,
-            NonNull::new_unchecked(kb),
-            (*ev).keycode,
-            pressed,
-            (*ev).time_msec,
-        );
         let deliver = (*session).deliver;
         (*session).dispatcher.emit(
             &*session,
@@ -12134,6 +12153,17 @@ pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
         } else {
             sys::wlr_seat_keyboard_notify_modifiers(seat.as_ptr(), &raw const modifiers);
         }
+    }
+}
+
+unsafe extern "C" fn on_keymap<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked into a live keyboard's `events.keymap`, with this `S`.
+    unsafe {
+        let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
+        (*session).runtime.check_keymap_of_held_keys();
     }
 }
 

@@ -18,11 +18,13 @@ use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_ini
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_v1,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
 };
@@ -31,8 +33,8 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wlr::{
-    Backend, Display, Interest, KeyEvent, LayerSurface, LayerSurfaceId, Readiness, Runtime,
-    SourceId, Toplevel, ToplevelId, Until,
+    Backend, Display, Interest, KeyEvent, LayerSurface, LayerSurfaceId, PopupId, Readiness,
+    Runtime, SourceId, Toplevel, ToplevelId, Until,
 };
 use wlr_sys as sys;
 
@@ -80,6 +82,7 @@ struct App {
     wake: UnixStream,
     window: Option<ToplevelId>,
     menu: Option<LayerSurfaceId>,
+    popup: Option<PopupId>,
     /// For the next press or release of a key.
     answers: Vec<(u32, bool, Answer)>,
     /// What the handler was called for.
@@ -96,6 +99,10 @@ impl App {
     fn focus_menu(&self) {
         let menu = self.menu.expect("a menu");
         self.runtime.focus_layer_keyboard(menu).expect("focus");
+    }
+
+    fn send_to_menu(&self) -> Option<usize> {
+        self.runtime.send_held_keys(self.menu.expect("a menu"))
     }
 
     fn hold(&self) {
@@ -153,6 +160,9 @@ impl wlr::ToplevelHandler for App {
             self.runtime.configure_layer_surface(surface.id(), 64, 64);
         }
     }
+    fn popup_mapped(&mut self, id: PopupId) {
+        self.popup = Some(id);
+    }
     fn layer_surface_mapped(&mut self, id: LayerSurfaceId) {
         self.menu = Some(id);
     }
@@ -175,6 +185,7 @@ impl wlr::SeatHandler for App {
 #[derive(Default)]
 struct Log {
     window: Option<wl_surface::WlSurface>,
+    popup: Option<wl_surface::WlSurface>,
     lines: Vec<String>,
     modifiers: Option<String>,
 }
@@ -192,6 +203,10 @@ impl Log {
 struct Client {
     queue: EventQueue<Log>,
     globals: GlobalList,
+    compositor: wl_compositor::WlCompositor,
+    shell: xdg_wm_base::XdgWmBase,
+    window: Option<xdg_surface::XdgSurface>,
+    buffer: Option<wl_buffer::WlBuffer>,
     log: Log,
     seat: wl_seat::WlSeat,
     keyboards: Vec<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
@@ -207,6 +222,10 @@ impl Client {
         let qh = queue.handle();
         let seat = globals.bind(&qh, 1..=5, ()).expect("wl_seat");
         let mut client = Self {
+            compositor: globals.bind(&qh, 1..=4, ()).expect("compositor"),
+            shell: globals.bind(&qh, 1..=1, ()).expect("xdg"),
+            window: None,
+            buffer: None,
             queue,
             globals,
             log: Log::default(),
@@ -219,9 +238,6 @@ impl Client {
         client.add_keyboard();
         client.seat.get_keyboard(&qh, ());
 
-        let compositor: wl_compositor::WlCompositor =
-            client.globals.bind(&qh, 1..=4, ()).expect("compositor");
-        let shell: xdg_wm_base::XdgWmBase = client.globals.bind(&qh, 1..=1, ()).expect("xdg");
         let layers: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
             client.globals.bind(&qh, 1..=4, ()).expect("layer shell");
         let shm: wl_shm::WlShm = client.globals.bind(&qh, 1..=1, ()).expect("wl_shm");
@@ -231,11 +247,11 @@ impl Client {
         let pool = shm.create_pool(file.as_fd(), 64 * 64 * 4, &qh, ());
         let buffer = pool.create_buffer(0, 64, 64, 256, wl_shm::Format::Argb8888, &qh, ());
 
-        let window = compositor.create_surface(&qh, ());
-        shell
-            .get_xdg_surface(&window, &qh, ())
-            .get_toplevel(&qh, ());
-        let menu = compositor.create_surface(&qh, ());
+        let window = client.compositor.create_surface(&qh, ());
+        let xdg = client.shell.get_xdg_surface(&window, &qh, ());
+        xdg.get_toplevel(&qh, ());
+        client.window = Some(xdg);
+        let menu = client.compositor.create_surface(&qh, ());
         let top = zwlr_layer_shell_v1::Layer::Top;
         let layer = layers.get_layer_surface(&menu, None, top, "menu".into(), &qh, ());
         layer.set_size(64, 64);
@@ -251,6 +267,7 @@ impl Client {
         }
         client.sync();
         client.log.window = Some(window);
+        client.buffer = Some(buffer);
         client.run(|app| app.focus_window());
         assert_eq!(client.told(), ["window []", "^0"]);
         client
@@ -260,20 +277,52 @@ impl Client {
         self.queue.roundtrip(&mut self.log).expect("roundtrip");
     }
 
+    /// Open a popup of the window, which grabs.
+    fn open_popup(&mut self) {
+        let qh = self.queue.handle();
+        let positioner = self.shell.create_positioner(&qh, ());
+        positioner.set_size(64, 64);
+        positioner.set_anchor_rect(0, 0, 1, 1);
+        let surface = self.compositor.create_surface(&qh, ());
+        let popup = self.shell.get_xdg_surface(&surface, &qh, ()).get_popup(
+            self.window.as_ref(),
+            &positioner,
+            &qh,
+            (),
+        );
+        popup.grab(&self.seat, 0);
+        surface.commit();
+        self.sync();
+        self.sync();
+        surface.attach(self.buffer.as_ref(), 0, 0);
+        surface.commit();
+        self.sync();
+        self.log.popup = Some(surface);
+    }
+
+    /// Upload a keymap, in which `b` is another key if it is `other`.
+    fn keymap(&self, keyboard: usize, other: bool) {
+        let mut keymap = KEYMAP.to_owned();
+        if other {
+            keymap = keymap.replace("[ b, B ]", "[ x, X ]");
+        }
+        let path = common::shm_path_for("hold-keys-map");
+        let size = keymap.len() as u64 + 1;
+        let mut file = common::create_shm_backing(&path, size);
+        let _ = std::fs::remove_file(&path);
+        file.write_all(keymap.as_bytes()).expect("write");
+        let format = wl_keyboard::KeymapFormat::XkbV1 as u32;
+        self.keyboards[keyboard].keymap(format, file.as_fd(), size as u32);
+    }
+
     /// Add a keyboard, which becomes the seat's.
     fn add_keyboard(&mut self) {
         let qh = self.queue.handle();
         let manager: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 =
             self.globals.bind(&qh, 1..=1, ()).expect("manager");
         let keyboard = manager.create_virtual_keyboard(&self.seat, &qh, ());
-        let path = common::shm_path_for("hold-keys-map");
-        let size = KEYMAP.len() as u64 + 1;
-        let mut file = common::create_shm_backing(&path, size);
-        let _ = std::fs::remove_file(&path);
-        file.write_all(KEYMAP.as_bytes()).expect("write");
-        let format = wl_keyboard::KeymapFormat::XkbV1 as u32;
-        keyboard.keymap(format, file.as_fd(), size as u32);
         self.keyboards.push(keyboard);
+        self.keymap(self.keyboards.len() - 1, false);
         self.sync();
     }
 
@@ -335,7 +384,7 @@ impl Client {
     fn hand_over(&mut self) -> Option<usize> {
         self.run(|app| {
             app.focus_menu();
-            app.runtime.send_held_keys()
+            app.send_to_menu()
         })
     }
 }
@@ -380,6 +429,7 @@ fn with_client(body: impl FnOnce(&mut Client) + Send + 'static) {
         wake: woken,
         window: None,
         menu: None,
+        popup: None,
         answers: Vec::new(),
         handled: Vec::new(),
         done: false,
@@ -389,7 +439,10 @@ fn with_client(body: impl FnOnce(&mut Client) + Send + 'static) {
         .expect("run");
     thread.join().expect("client");
     assert!(!runtime.is_holding_keys(), "the run ended");
-    assert_eq!(runtime.send_held_keys(), None);
+    assert_eq!(
+        runtime.send_held_keys(ToplevelId::dangling_for_test()),
+        None
+    );
     assert_eq!(runtime.hold_keys(LONG), None, "no run");
 }
 
@@ -509,12 +562,12 @@ fn dropped_keys_are_not_heard_of() {
 #[test]
 fn a_hold_ends_by_itself() {
     with_client(|client| {
-        let hold = |app: &mut App| app.runtime.hold_keys(Duration::from_millis(100));
+        let hold = |app: &mut App| app.runtime.hold_keys(Duration::from_secs(1));
         assert_eq!(client.run(hold), Some(()));
         client.press(A);
         client.modifiers(1);
         assert!(client.told().is_empty());
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(1500));
         // Nothing but the timer could have it say that.
         assert_eq!(client.told(), ["^1"]);
         assert_eq!(client.hand_over(), None);
@@ -537,7 +590,7 @@ fn a_hold_ends_in_time_though_the_loop_is_busy() {
             assert!(!app.runtime.is_holding_keys());
             app.runtime.hold_keys(Duration::from_millis(20));
             std::thread::sleep(Duration::from_millis(60));
-            assert_eq!(app.runtime.send_held_keys(), None);
+            assert_eq!(app.send_to_menu(), None);
         });
     });
 }
@@ -567,11 +620,150 @@ fn the_lock_screen_gets_no_held_keys() {
         client.run(|app| {
             assert!(app.runtime.is_session_locked());
             assert!(!app.runtime.is_holding_keys());
-            assert_eq!(app.runtime.send_held_keys(), None);
+            assert_eq!(app.send_to_menu(), None);
             assert_eq!(app.runtime.hold_keys(LONG), None);
         });
         client.release(A);
         assert_eq!(client.told(), ["leave"]);
+    });
+}
+
+fn focus_popup(app: &mut App) -> PopupId {
+    let popup = app.popup.expect("a popup");
+    app.runtime.focus_popup_keyboard(popup).expect("focus");
+    popup
+}
+
+#[test]
+fn a_popup_with_a_grab_is_sent_the_held_keys_once() {
+    with_client(|client| {
+        client.press(SHIFT);
+        client.modifiers(1);
+        client.told();
+        client.run(|app| app.hold());
+        client.press(A);
+        client.release(SHIFT);
+        client.modifiers(0);
+        client.told();
+        client.open_popup();
+        let sent = client.run(|app| {
+            let popup = focus_popup(app);
+            app.runtime.send_held_keys(popup)
+        });
+        assert_eq!(sent, Some(1));
+        client.release(A);
+        assert_eq!(client.told(), ["leave", "popup []", "+30", "^0", "-30"]);
+    });
+}
+
+#[test]
+fn a_popup_with_a_grab_does_not_hear_of_dropped_keys() {
+    with_client(|client| {
+        client.run(|app| app.hold());
+        client.press(A);
+        client.open_popup();
+        client.run(|app| {
+            app.runtime.drop_held_keys();
+            focus_popup(app);
+        });
+        client.release(A);
+        client.tap(B);
+        assert_eq!(client.told(), ["leave", "popup []", "+48", "-48"]);
+    });
+}
+
+#[test]
+fn held_keys_go_to_nothing_else_than_they_are_for() {
+    with_client(|client| {
+        // The menu is refused the focus.
+        client.open_popup();
+        client.run(|app| {
+            focus_popup(app);
+            app.hold();
+        });
+        client.told();
+        client.press(A);
+        let sent = client.run(|app| {
+            let menu = app.menu.expect("a menu");
+            assert_eq!(app.runtime.focus_layer_keyboard(menu), None);
+            app.send_to_menu()
+        });
+        assert_eq!(sent, None);
+        assert!(!client.run(|app| app.runtime.is_holding_keys()));
+        client.release(A);
+        assert!(client.told().is_empty());
+
+        // Nor does the key go astray that has this happen.
+        client.run(|app| app.hold());
+        client.press(A);
+        client.answer(B, true, |app| {
+            assert_eq!(app.send_to_menu(), None);
+            false
+        });
+        client.tap(B);
+        client.release(A);
+        assert!(client.told().is_empty());
+        client.tap(C);
+        assert_eq!(client.told(), ["+46", "-46"]);
+
+        let window = client.run(|app| {
+            app.hold();
+            app.runtime.send_held_keys(app.window.expect("a window"))
+        });
+        assert_eq!(window, None);
+    });
+}
+
+#[test]
+fn the_window_that_kept_the_focus_can_have_them() {
+    with_client(|client| {
+        client.run(|app| app.hold());
+        client.tap(A);
+        let sent = client.run(|app| app.runtime.send_held_keys(app.window.expect("a window")));
+        assert_eq!(sent, Some(1));
+        assert_eq!(client.told(), ["+30", "-30"]);
+    });
+}
+
+#[test]
+fn a_hold_ends_when_the_keymap_changes() {
+    with_client(|client| {
+        client.run(|app| app.hold());
+        client.press(B);
+        // Another layout, or the same keymap again, does not matter.
+        client.keyboards[0].modifiers(0, 0, 0, 1);
+        client.keyboards[0].modifiers(0, 0, 0, 0);
+        client.keymap(0, false);
+        client.add_keyboard();
+        // Nor what another keyboard has.
+        client.keymap(0, true);
+        assert!(client.run(|app| app.runtime.is_holding_keys()));
+        client.keymap(1, true);
+        assert!(!client.run(|app| app.runtime.is_holding_keys()));
+        assert_eq!(client.hand_over(), None);
+        client.release(B);
+        assert!(!client.told().iter().any(|line| line.ends_with("48")));
+    });
+}
+
+#[test]
+fn a_key_is_not_pressed_twice() {
+    with_client(|client| {
+        // Before the hold, and in it: the release is that of the first.
+        client.press(A);
+        client.press(A);
+        assert_eq!(client.told(), ["+30"]);
+        client.run(|app| app.hold());
+        client.press(A);
+        client.press(B);
+        client.press(B);
+        client.release(A);
+        assert_eq!(client.told(), ["-30"]);
+        assert_eq!(client.run(|app| app.runtime.drop_held_keys()), Some(1));
+        client.press(B);
+        client.release(B);
+        client.tap(B);
+        assert_eq!(client.told(), ["+48", "-48"]);
     });
 }
 
@@ -679,7 +871,7 @@ fn the_key_that_ends_a_hold_follows_what_was_held() {
         client.press(A);
         client.answer(B, true, |app| {
             app.focus_menu();
-            app.runtime.send_held_keys();
+            app.send_to_menu();
             false
         });
         client.press(B);
@@ -761,7 +953,7 @@ fn a_hand_over_waits_for_the_keys_that_were_not_handled_yet() {
             app.key_now(B, true);
             app.key_now(C, true);
             app.focus_menu();
-            assert_eq!(app.runtime.send_held_keys(), Some(1));
+            assert_eq!(app.send_to_menu(), Some(1));
         });
         assert_eq!(client.told(), ["leave", "menu []", "+30", "+46"]);
     });
@@ -814,8 +1006,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Log {
                     .iter()
                     .map(|key| u32::from_ne_bytes(*key))
                     .collect();
-                let window = log.window.as_ref().map(Proxy::id) == Some(surface.id());
-                let name = if window { "window" } else { "menu" };
+                let name = if log.window.as_ref() == Some(&surface) {
+                    "window"
+                } else if log.popup.as_ref() == Some(&surface) {
+                    "popup"
+                } else {
+                    "menu"
+                };
                 log.lines.push(format!("{name} {keys:?}"));
             }
             wl_keyboard::Event::Leave { .. } => log.lines.push("leave".into()),
@@ -900,3 +1097,5 @@ delegate_noop!(Log: ignore wl_buffer::WlBuffer);
 delegate_noop!(Log: ignore wl_surface::WlSurface);
 delegate_noop!(Log: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Log: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Log: ignore xdg_popup::XdgPopup);
+delegate_noop!(Log: xdg_positioner::XdgPositioner);

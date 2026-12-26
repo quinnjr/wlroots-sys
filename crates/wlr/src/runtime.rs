@@ -11038,7 +11038,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            self.notify_keyboard_enter(seat, surface);
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -12172,7 +12172,7 @@ impl Runtime {
             }
             // A client can still start a grab while the session is locked.
             self.end_explicit_grabs();
-            self.notify_keyboard_enter(seat, surface);
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
     }
 
@@ -14402,7 +14402,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            self.notify_keyboard_enter(seat, surface);
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -14593,7 +14593,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            self.notify_keyboard_enter(seat, surface);
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -14682,26 +14682,9 @@ impl Runtime {
             // keyboard with nobody.
             self.record_input_client(surface);
             self.inner.focus_before_popup.set(Some(before));
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             // Not `wlr_seat_keyboard_notify_enter`: the popup's own grab
             // swallows that one.
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_enter);
         }
         Some(())
     }

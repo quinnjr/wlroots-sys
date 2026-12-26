@@ -19,14 +19,64 @@
 //!   them is queued like a key while there is any ahead of it.
 
 use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+#[cfg(wlr_has_xwayland)]
+use crate::XwaylandSurfaceId;
 use crate::runtime::LoopTimer;
-use crate::{Runtime, sys};
+use crate::{LayerSurfaceId, PopupId, Runtime, ToplevelId, sys};
 
 /// More presses than anybody types ahead. What comes after is dropped.
 const MOST_PRESSES: usize = 128;
+
+/// More keys than are down at a time. A client with a virtual keyboard may press
+/// any number of them, of which the oldest are forgotten.
+const MOST_DOWN: usize = 256;
+
+/// Something that can have the keyboard focus, for
+/// [`Runtime::send_held_keys`]. Each of the ids converts into it.
+///
+/// Added in 0.20.43.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyboardTarget {
+    /// An `xdg_toplevel`.
+    Toplevel(ToplevelId),
+    /// A `zwlr_layer_surface_v1`.
+    Layer(LayerSurfaceId),
+    /// An `xdg_popup`.
+    Popup(PopupId),
+    /// A window of an X11 client.
+    #[cfg(wlr_has_xwayland)]
+    Xwayland(XwaylandSurfaceId),
+}
+
+impl From<ToplevelId> for KeyboardTarget {
+    fn from(id: ToplevelId) -> Self {
+        Self::Toplevel(id)
+    }
+}
+
+impl From<LayerSurfaceId> for KeyboardTarget {
+    fn from(id: LayerSurfaceId) -> Self {
+        Self::Layer(id)
+    }
+}
+
+impl From<PopupId> for KeyboardTarget {
+    fn from(id: PopupId) -> Self {
+        Self::Popup(id)
+    }
+}
+
+#[cfg(wlr_has_xwayland)]
+impl From<XwaylandSurfaceId> for KeyboardTarget {
+    fn from(id: XwaylandSurfaceId) -> Self {
+        Self::Xwayland(id)
+    }
+}
 
 /// `struct wlr_keyboard_modifiers`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -64,6 +114,30 @@ impl ModifierState {
 
 /// A key of one keyboard, by the keyboard's address.
 type Key = (usize, u32);
+
+/// Keys that are down, each once, the oldest first.
+#[derive(Debug, Default)]
+struct KeySet(VecDeque<Key>);
+
+impl KeySet {
+    /// Returns whether it was there already.
+    fn insert(&mut self, key: Key) -> bool {
+        if self.0.contains(&key) {
+            return true;
+        }
+        if self.0.len() >= MOST_DOWN {
+            self.0.pop_front();
+        }
+        self.0.push_back(key);
+        false
+    }
+
+    /// Returns whether it was there.
+    fn remove(&mut self, key: Key) -> bool {
+        let at = self.0.iter().position(|other| *other == key);
+        at.and_then(|at| self.0.remove(at)).is_some()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
@@ -110,6 +184,8 @@ pub(crate) enum Step {
 struct Hold {
     until: Instant,
     timer: Option<LoopTimer>,
+    /// The keymap that gives the held keys their meaning, once there is one.
+    keymap: Option<CString>,
 }
 
 /// See the module docs.
@@ -118,7 +194,9 @@ pub(crate) struct KeyQueue {
     entries: VecDeque<Entry>,
     hold: Option<Hold>,
     /// Keys that are down, of which no client is told: not of the release either.
-    withheld: Vec<Key>,
+    withheld: KeySet,
+    /// All keys that are down.
+    down: KeySet,
     /// What the modifiers were ahead of `entries`, if there are any.
     before: ModifierState,
     next: u64,
@@ -142,15 +220,11 @@ impl KeyQueue {
         };
         // Whether the last that is queued of this key is its press.
         let down = self.entries.iter().rev().find_map(queued) == Some(true);
-        let withheld = self.withheld.iter().position(|other| *other == key);
-        if let Some(at) = withheld {
-            self.withheld.swap_remove(at);
-            if !pressed {
-                return None;
-            }
+        if self.withheld.remove(key) && !pressed {
+            return None;
         }
         if pressed && self.presses() >= MOST_PRESSES {
-            self.withheld.push(key);
+            self.withheld.insert(key);
             return None;
         }
         if self.entries.is_empty() {
@@ -244,7 +318,9 @@ impl KeyQueue {
                     key.ahead = true;
                 }
             }
-            None if withheld => self.withheld.push(name),
+            None if withheld => {
+                self.withheld.insert(name);
+            }
             None => {}
         }
     }
@@ -300,8 +376,12 @@ impl KeyQueue {
                     current = None;
                     kept.push_back(Entry::Key(key));
                 }
-                Entry::Key(key) if key.pressed => self.withheld.push(key.key),
-                Entry::Key(key) => self.withheld.retain(|other| *other != key.key),
+                Entry::Key(key) if key.pressed => {
+                    self.withheld.insert(key.key);
+                }
+                Entry::Key(key) => {
+                    self.withheld.remove(key.key);
+                }
             }
         }
         self.entries = kept;
@@ -318,7 +398,7 @@ impl KeyQueue {
             Entry::Modifiers(_) => None,
         });
         queued
-            .chain(self.withheld.iter().copied())
+            .chain(self.withheld.0.iter().copied())
             .filter(|(source, _)| *source == keyboard)
             .map(|(_, keycode)| keycode)
             .collect()
@@ -378,7 +458,8 @@ impl Runtime {
     ///     fn layer_surface_mapped(&mut self, id: LayerSurfaceId) {
     ///         if self.menu == Some(id) {
     ///             self.runtime.focus_layer_keyboard(id);
-    ///             self.runtime.send_held_keys();
+    ///             // Drops them if the menu was not given the focus.
+    ///             self.runtime.send_held_keys(id);
     ///         }
     ///     }
     /// }
@@ -408,7 +489,12 @@ impl Runtime {
     /// * after `limit`, which is [`MAX_KEY_HOLD`](Runtime::MAX_KEY_HOLD) at most
     /// * when the session is locked
     /// * when the seat's current keyboard goes, or one that a held key is from
+    /// * when the seat's keyboard gets another keymap, or another keyboard with
+    ///   another one becomes the seat's, as the held keys would mean something else
+    ///   then. A switch to another layout of the same keymap is no such change.
     /// * when the run ends
+    ///
+    /// What is typed after that goes to what has the focus, as ever.
     ///
     /// Of more than 128 presses the rest is dropped.
     ///
@@ -424,10 +510,15 @@ impl Runtime {
         if self.is_session_locked() || !self.inner.key_queue.borrow().running {
             return None;
         }
+        let keymap = self.seat_keymap();
         // A timer of 0 would never fire.
         let limit = limit.clamp(Duration::from_millis(1), Self::MAX_KEY_HOLD);
         let mut queue = self.inner.key_queue.borrow_mut();
-        let timer = match queue.hold.take().and_then(|hold| hold.timer) {
+        let (timer, keymap) = match queue.hold.take() {
+            Some(hold) => (hold.timer, hold.keymap.or(keymap)),
+            None => (None, keymap),
+        };
+        let timer = match timer {
             Some(timer) => timer,
             // SAFETY: the seat's display and its loop are live during a run, whose
             // end drops the timer, and `inner` owns that.
@@ -443,6 +534,7 @@ impl Runtime {
         queue.hold = Some(Hold {
             until: Instant::now() + limit,
             timer: Some(timer),
+            keymap,
         });
         Some(())
     }
@@ -455,19 +547,30 @@ impl Runtime {
         self.inner.key_queue.borrow().hold.is_some()
     }
 
-    /// No longer hold keys back, and send those that are held to what has the
-    /// keyboard focus now, in the order and with the modifiers that they were typed
-    /// with. See [`hold_keys`](Runtime::hold_keys).
+    /// No longer hold keys back, and send those that are held to `target`, in the
+    /// order and with the modifiers that they were typed with. See
+    /// [`hold_keys`](Runtime::hold_keys).
     ///
-    /// Call this after you have given that the focus. If nothing has it, the keys
-    /// are lost.
+    /// `target` must have the keyboard focus, so call this after you have given it
+    /// that. **If it has not, the held keys are dropped**, and so is the key that you
+    /// call this from the handler of: a popup or a drag may have the keyboard, for
+    /// which the likes of
+    /// [`focus_layer_keyboard`](Runtime::focus_layer_keyboard) refuse. What was
+    /// typed for `target`, a password perhaps, is never sent to the window that has
+    /// the focus instead.
     ///
-    /// Returns how many presses there were. `None` if no keys were held, as when
-    /// `limit` has passed.
+    /// Returns how many presses there were. `None` if none can have been sent: no
+    /// keys were held, as when `limit` has passed, or they were dropped.
     ///
     /// Added in 0.20.43.
-    pub fn send_held_keys(&self) -> Option<usize> {
+    pub fn send_held_keys(&self, target: impl Into<KeyboardTarget>) -> Option<usize> {
         self.end_overdue_hold();
+        if !self.has_keyboard_focus(target.into()) {
+            if self.is_holding_keys() {
+                self.end_key_hold(false);
+            }
+            return None;
+        }
         let (earlier, presses) = {
             let mut queue = self.inner.key_queue.borrow_mut();
             queue.hold.take()?;
@@ -492,6 +595,32 @@ impl Runtime {
             self.catch_up_with_modifiers();
         }
         Some(presses)
+    }
+
+    fn has_keyboard_focus(&self, target: KeyboardTarget) -> bool {
+        // SAFETY: what an id is known for is live, and so is the seat.
+        unsafe {
+            let of_xdg = |base: *mut sys::wlr_xdg_surface| base.as_ref().map(|base| base.surface);
+            let surface = match target {
+                KeyboardTarget::Toplevel(id) => self
+                    .toplevel_entry(id)
+                    .and_then(|entry| of_xdg((*entry.raw.as_ptr()).base)),
+                KeyboardTarget::Layer(id) => self
+                    .layer_surface_ptr(id)
+                    .map(|raw| (*raw.as_ptr()).surface),
+                KeyboardTarget::Popup(id) => self
+                    .popup_raw(id)
+                    .and_then(|raw| of_xdg((*raw.as_ptr()).base)),
+                #[cfg(wlr_has_xwayland)]
+                KeyboardTarget::Xwayland(id) => self
+                    .xwayland_surface_ptr(id)
+                    .map(|raw| (*raw.as_ptr()).surface),
+            };
+            let (Some(surface), Some(seat)) = (surface, self.seat_ptr()) else {
+                return false;
+            };
+            !surface.is_null() && (*seat.as_ptr()).keyboard_state.focused_surface == surface
+        }
     }
 
     /// No longer hold keys back, and forget those that are held. No client is told
@@ -546,7 +675,8 @@ impl Runtime {
         self.end_key_hold(false);
         let mut queue = self.inner.key_queue.borrow_mut();
         queue.entries.clear();
-        queue.withheld.clear();
+        queue.withheld = KeySet::default();
+        queue.down = KeySet::default();
         queue.running = running;
     }
 
@@ -564,7 +694,46 @@ impl Runtime {
             self.end_key_hold(false);
         }
         let mut queue = self.inner.key_queue.borrow_mut();
-        queue.withheld.retain(|key| key.0 != gone);
+        queue.withheld.0.retain(|key| key.0 != gone);
+        queue.down.0.retain(|key| key.0 != gone);
+    }
+
+    /// A keyboard sent a key, by its own address. Returns whether that is another
+    /// press of one that is down.
+    pub(crate) fn note_key(&self, key: Key, pressed: bool) -> bool {
+        let mut queue = self.inner.key_queue.borrow_mut();
+        if pressed {
+            return queue.down.insert(key);
+        }
+        queue.down.remove(key);
+        false
+    }
+
+    /// The seat's keyboard may have another keymap than before. If so the held keys
+    /// would come to be other ones than were typed.
+    pub(crate) fn check_keymap_of_held_keys(&self) {
+        let now = self.seat_keymap();
+        let changed = {
+            let mut queue = self.inner.key_queue.borrow_mut();
+            // A virtual keyboard has none at first.
+            let (Some(hold), Some(now)) = (&mut queue.hold, now) else {
+                return;
+            };
+            *hold.keymap.get_or_insert_with(|| now.clone()) != now
+        };
+        if changed {
+            self.end_key_hold(false);
+        }
+    }
+
+    fn seat_keymap(&self) -> Option<CString> {
+        let keyboard = self.seat_keyboard()?;
+        // SAFETY: the seat's keyboard is live, and its string is null or one that
+        // ends.
+        unsafe {
+            let keymap = (*keyboard.as_ptr()).keymap_string;
+            (!keymap.is_null()).then(|| CStr::from_ptr(keymap).to_owned())
+        }
     }
 
     /// The seat's keyboard sent a key. Returns what the handler's answer is to be
@@ -572,12 +741,11 @@ impl Runtime {
     ///
     /// # Safety
     ///
-    /// `current` must be live. `source` is the keyboard that it came from.
+    /// `current` must be live. `key` is by the keyboard that it came from.
     pub(crate) unsafe fn queue_key(
         &self,
-        source: usize,
+        key: Key,
         current: NonNull<sys::wlr_keyboard>,
-        keycode: u32,
         pressed: bool,
         time_msec: u32,
     ) -> Option<u64> {
@@ -585,7 +753,7 @@ impl Runtime {
         // SAFETY: the caller guarantees it.
         let modifiers = unsafe { ModifierState::of(current) };
         let mut queue = self.inner.key_queue.borrow_mut();
-        queue.push((source, keycode), pressed, time_msec, modifiers)
+        queue.push(key, pressed, time_msec, modifiers)
     }
 
     /// Call the handler, which returns whether it consumed the key, and send what
@@ -657,28 +825,24 @@ impl Runtime {
         }
     }
 
-    /// Give `surface` the keyboard focus of `seat`, and tell it which keys are
-    /// down, but for those that it is sent later.
+    /// Give `surface` the keyboard focus of `seat` with `enter`, and tell it which
+    /// keys are down, but for those that it is sent later.
     ///
     /// # Safety
     ///
     /// Both must be live.
-    pub(crate) unsafe fn notify_keyboard_enter(
+    pub(crate) unsafe fn enter_keyboard(
         &self,
         seat: NonNull<sys::wlr_seat>,
         surface: *mut sys::wlr_surface,
+        enter: Enter,
     ) {
         // SAFETY: the caller guarantees the seat and the surface. The seat's
         // keyboard is live, if there is one, and has as many keycodes as it says.
         unsafe {
             let Some(keyboard) = NonNull::new(sys::wlr_seat_get_keyboard(seat.as_ptr())) else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
+                let none = std::ptr::null();
+                enter(seat.as_ptr(), surface, none, 0, std::ptr::null());
                 return;
             };
             let (unsent, earlier) = {
@@ -692,7 +856,7 @@ impl Runtime {
             let modifiers = earlier
                 .unwrap_or_else(|| ModifierState::of(keyboard))
                 .to_raw();
-            sys::wlr_seat_keyboard_notify_enter(
+            enter(
                 seat.as_ptr(),
                 surface,
                 down.as_ptr(),
@@ -702,6 +866,16 @@ impl Runtime {
         }
     }
 }
+
+/// `wlr_seat_keyboard_notify_enter`, or `wlr_seat_keyboard_enter` for the surface
+/// of a grab.
+type Enter = unsafe extern "C" fn(
+    *mut sys::wlr_seat,
+    *mut sys::wlr_surface,
+    *const u32,
+    usize,
+    *const sys::wlr_keyboard_modifiers,
+);
 
 unsafe extern "C" fn on_hold_overdue(inner: *mut std::ffi::c_void) -> std::ffi::c_int {
     // SAFETY: the timer is owned by this runtime, which so is live.
@@ -781,6 +955,7 @@ mod tests {
             self.queue.hold = Some(Hold {
                 until: Instant::now(),
                 timer: None,
+                keymap: None,
             });
         }
 
@@ -843,10 +1018,25 @@ mod tests {
         let runtime = Runtime::new().expect("runtime");
         let keyboard = NonNull::<sys::wlr_keyboard>::dangling();
         let key = (keyboard.as_ptr() as usize, 30);
-        runtime.inner.key_queue.borrow_mut().withheld = vec![key, (0, 30)];
+        runtime.inner.key_queue.borrow_mut().withheld = KeySet([key, (0, 30)].into());
+        runtime.note_key(key, true);
         runtime.forget_keys_of(keyboard);
+        assert!(!runtime.note_key(key, true), "of another keyboard");
         let queue = runtime.inner.key_queue.borrow();
-        assert_eq!(queue.withheld, [(0, 30)]);
+        assert_eq!(queue.withheld.0, [(0, 30)]);
+    }
+
+    /// However many keys a client presses and never releases.
+    #[test]
+    fn the_keys_that_are_down_are_few() {
+        let mut set = KeySet::default();
+        for keycode in 0..1000 {
+            assert!(!set.insert((0, keycode)));
+            assert!(set.insert((0, keycode)), "once");
+        }
+        assert_eq!(set.0.len(), MOST_DOWN);
+        assert!(!set.remove((0, 0)), "the oldest is forgotten");
+        assert!(set.remove((0, 999)) && !set.remove((0, 999)));
     }
 
     /// Whatever happens, a client is told of a press once, and of its release.
@@ -889,7 +1079,10 @@ mod tests {
             model.send();
             assert!(model.client.is_empty(), "stuck with seed {seed}");
             assert!(model.queue.entries.is_empty(), "left with seed {seed}");
-            assert!(model.queue.withheld.is_empty(), "withheld with seed {seed}");
+            assert!(
+                model.queue.withheld.0.is_empty(),
+                "withheld with seed {seed}"
+            );
             sent += model.sent;
         }
         assert!(sent > 10_000, "{sent} were sent");
