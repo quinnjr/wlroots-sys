@@ -7308,7 +7308,7 @@ unsafe extern "C" fn on_text_input_enable<S: Handlers>(
         let Some(activation) = crate::runtime::ImeActivation::of(runtime) else {
             return;
         };
-        {
+        let was_bypassed = {
             let mut im = runtime.inner.input_method.borrow_mut();
             let Some(entry) = im.as_mut() else {
                 // Focused, but no input-method is bound: nothing to activate.
@@ -7319,8 +7319,8 @@ unsafe extern "C" fn on_text_input_enable<S: Handlers>(
             // listener `on_new_text_input` linked, so it is in the map; the key is
             // `Some`. The borrow ends with this block, before any emit.
             entry.focused_text_input = runtime.text_input_key_for(ti);
-            entry.is_grab_bypassed = false;
-        }
+            std::mem::take(&mut entry.is_grab_bypassed)
+        };
         // Payloads come from the committed text-input snapshot (the M8-1
         // readers); the feature gates stay on the live text-input, which the
         // snapshots deliberately do not carry.
@@ -7333,6 +7333,10 @@ unsafe extern "C" fn on_text_input_enable<S: Handlers>(
             activation.send_text_input_state(state, features);
         }
         activation.finish();
+        if was_bypassed {
+            // Those that went past its grab were told to the focus only.
+            runtime.repeat_modifiers();
+        }
     }
 }
 
