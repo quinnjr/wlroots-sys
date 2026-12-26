@@ -2286,7 +2286,7 @@ item   = "SeatHandler::pointer_motion"
 [[wrapped]]
 symbol = "wlr_xwayland_get_xwm_connection"
 module = "xwm_wake"
-item   = "ToplevelHandler::xwayland_surface_mapped"
+item   = "Runtime::create_xwayland"
 
 [[wrapped]]
 symbol = "wlr_xwayland_net_wm_window_type"
