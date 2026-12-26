@@ -8790,6 +8790,10 @@ impl Runtime {
     /// A text input ends with the
     /// [`Backend::run_all`](crate::Backend::run_all) that it was made in: what
     /// the client does with it later is not heard, and it has to make a new one.
+    ///
+    /// Input methods do not work at the lock screen: no text input is entered while
+    /// the session is locked, not even one of the locker, and what it asks for is
+    /// not passed on.
     pub fn create_text_input_manager(&self, display: &Display) -> Result<()> {
         if self.inner.text_input_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -8813,6 +8817,11 @@ impl Runtime {
     /// returns, the keys that its grab holds are released, it is deactivated,
     /// and it is sent `unavailable`; the client has to make a new one. The
     /// handler is not told, as its run is over.
+    ///
+    /// Nor do they work at the lock screen. While the session is locked an input
+    /// method is told of no text input and of no key, what it commits is dropped,
+    /// and its popups are not shown. For another way to type a password there, see
+    /// [`SeatHandler::virtual_input_while_locked`](crate::SeatHandler::virtual_input_while_locked).
     pub fn create_input_method_manager(&self, display: &Display) -> Result<()> {
         if self.inner.input_method_manager.borrow().is_some() {
             return Err(Error::Operation(
