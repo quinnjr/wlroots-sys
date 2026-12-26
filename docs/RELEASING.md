@@ -113,7 +113,7 @@ skips a version that is already on crates.io, so a re-run is safe.
 
 ```sh
 git tag wlr-sys-v0.20.3 && git push origin wlr-sys-v0.20.3   # wait for it to finish
-git tag wlr-v0.20.41 && git push origin wlr-v0.20.41
+git tag wlr-v0.20.42 && git push origin wlr-v0.20.42
 ```
 
 A `wlr` tag fails until the `wlr-sys` version it depends on is on crates.io, which
