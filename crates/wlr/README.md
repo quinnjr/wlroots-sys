@@ -545,6 +545,18 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## Unreleased
+
+### New
+
+- `Runtime::set_cursor_theme` chooses the theme and the size of the cursor's images, before `create_seat` or while running. If there is no such theme, it is the one named `default`. If the theme has cursors but no ordinary pointer, it returns an error and the old one stays.
+
+### Fixed
+
+- A seat that was created after `destroy_seat` had no cursor to be seen, and the cursor theme of the one before was never freed.
+
+No public signatures changed.
+
 ## 0.20.42 — another renderer while running, and X11 events that got stuck
 
 ### New
