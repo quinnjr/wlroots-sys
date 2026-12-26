@@ -3112,6 +3112,10 @@ pub(crate) struct RuntimeInner {
     /// Where a tablet tool was last, in the layout.
     pub(crate) tablet_tool_at: std::cell::Cell<Option<(f64, f64)>>,
 
+    /// When clients were last told that somebody is there while the session is
+    /// locked. `None` if the next input is to be told of at once.
+    pub(crate) locked_activity_told: std::cell::Cell<Option<std::time::Instant>>,
+
     /// Whether a grab ended that the handler was not told of yet.
     pub(crate) grab_end_due: std::cell::Cell<bool>,
 
@@ -3567,6 +3571,10 @@ pub(crate) struct KnownOutput {
     /// not presented one of that.
     retry: std::cell::OnceCell<LoopTimer>,
 }
+
+/// How often clients are told at most that somebody is there while the session is
+/// locked: too seldom to tell of the keys of a password.
+const LOCKED_ACTIVITY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long to wait for a frame of the locked scene to be presented before
 /// asking for another one, in milliseconds.
@@ -4421,6 +4429,7 @@ impl Runtime {
                 focus_before_popup: std::cell::Cell::new(None),
                 popups_with_grab: RefCell::new(HashSet::new()),
                 grab_end_due: std::cell::Cell::new(false),
+                locked_activity_told: std::cell::Cell::new(None),
                 tablet_tool_at: std::cell::Cell::new(None),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
@@ -10173,6 +10182,18 @@ impl Runtime {
     /// `ext_idle_notification_v1` to be told when the seat has been idle for a
     /// timeout; this crate feeds it input activity from the seat handlers, and
     /// wlroots drives the client-facing timers. Errors if called twice.
+    ///
+    /// While the session is locked, clients are told that somebody is there once in
+    /// 5 seconds at most, since 0.20.43. Any client may ask for a timeout of a few
+    /// milliseconds, and would see each key of the password otherwise: how many there
+    /// are, and their rhythm. The first input after the lock is told at once, and so
+    /// is the first after an output was turned off, so a dark screen wakes. The time
+    /// until someone is idle can begin up to 5 seconds early meanwhile, so a timeout
+    /// for the lock screen should be longer than that. If something dims the screen
+    /// with the output on, and does so sooner, the first input may not end that.
+    ///
+    /// Your own handlers, such as [`SeatHandler::key`](crate::SeatHandler::key), are
+    /// called for all input as ever.
     pub fn create_idle_notifier(&self, display: &Display) -> Result<()> {
         if self.inner.idle_notifier.borrow().is_some() {
             return Err(Error::Operation(
@@ -10200,7 +10221,8 @@ impl Runtime {
     /// for it.
     ///
     /// While the session is locked, it ends any popup or drag grab as well: a
-    /// client can start one at any time, and the input is the lock screen's.
+    /// client can start one at any time, and the input is the lock screen's. And
+    /// it tells of no more than one input in [`LOCKED_ACTIVITY`].
     pub(crate) fn notify_seat_activity(&self) {
         if self.is_session_locked() {
             self.end_explicit_grabs();
@@ -10208,6 +10230,13 @@ impl Runtime {
         let (Some(notifier), Some(seat)) = (self.idle_notifier(), self.seat_ptr()) else {
             return;
         };
+        if self.is_session_locked() {
+            let told = &self.inner.locked_activity_told;
+            if told.get().is_some_and(|at| at.elapsed() < LOCKED_ACTIVITY) {
+                return;
+            }
+            told.set(Some(std::time::Instant::now()));
+        }
         // SAFETY: `notifier` is display-owned and lives as long as this
         // runtime; `seat` was created by `create_seat` and lives as long as
         // this runtime.
@@ -11769,6 +11798,7 @@ impl Runtime {
         self.drop_queued_keys();
         self.inner.session_locked.set(true);
         self.inner.session_locked_sent.set(false);
+        self.inner.locked_activity_told.set(None);
         *self.inner.session_lock.borrow_mut() = Some(SessionLockEntry {
             raw: lock,
             _watch: watch,

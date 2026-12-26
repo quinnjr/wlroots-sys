@@ -8948,6 +8948,11 @@ unsafe extern "C" fn on_known_output_commit(l: *mut sys::wl_listener, data: *mut
         let event = data.cast::<sys::wlr_output_event_commit>();
         let buffer = sys::wlr_output_state_field::WLR_OUTPUT_STATE_BUFFER.0;
         let new_frame = (*(*event).state).committed & buffer != 0;
+        let enabled = sys::wlr_output_state_field::WLR_OUTPUT_STATE_ENABLED.0;
+        if (*(*event).state).committed & enabled != 0 && !(*(*event).state).enabled {
+            // The next input is to wake it.
+            runtime.inner.locked_activity_told.set(None);
+        }
         if let Some(output) = NonNull::new((*event).output) {
             runtime.output_committed(output, new_frame);
         }

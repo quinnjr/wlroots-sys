@@ -380,10 +380,14 @@ impl Client {
 
     /// Be told when nobody was there for this long.
     fn watch_idle(&mut self) {
+        self.watch_idle_for(IDLE);
+    }
+
+    fn watch_idle_for(&mut self, time: Duration) {
         let qh = self.queue.handle();
         let idle: ext_idle_notifier_v1::ExtIdleNotifierV1 =
             self.globals.bind(&qh, 1..=1, ()).expect("idle");
-        idle.get_idle_notification(IDLE.as_millis() as u32, &self.seat, &qh, ());
+        idle.get_idle_notification(time.as_millis() as u32, &self.seat, &qh, ());
         self.sync();
     }
 
@@ -1014,6 +1018,62 @@ fn a_program_is_not_the_user_coming_back() {
         assert_eq!(locker.told(), [""; 0]);
         stage.tap(A);
         assert_eq!(locker.told(), ["back"]);
+    });
+}
+
+/// Or it would know how long the password is, and its rhythm.
+#[test]
+fn a_program_does_not_see_each_key_at_the_lock_screen() {
+    with_stage(|stage| {
+        stage.run(App::plug_in);
+        let mut watcher = stage.connect("watcher");
+        watcher.watch_idle_for(Duration::from_millis(50));
+        watcher.until("idle");
+        let mut locker = stage.connect("lock");
+        let lock = locker.lock();
+        watcher.told();
+        let type_on = |stage: &mut Stage, watcher: &mut Client| {
+            for _ in 0..8 {
+                stage.tap(A);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let told = watcher.told();
+            told.iter().filter(|line| *line == "back").count()
+        };
+        stage.heard();
+        assert_eq!(type_on(stage, &mut watcher), 1);
+        assert_eq!(stage.heard().len(), 16, "the handler hears of all");
+        assert_eq!(type_on(stage, &mut watcher), 0);
+
+        // The first one wakes a dark screen.
+        stage.run(|app| {
+            let output = app.runtime.rt_debug_known_outputs()[0];
+            // SAFETY: the output is live, and the state is finished.
+            unsafe {
+                let mut state = std::mem::zeroed();
+                sys::wlr_output_state_init(&raw mut state);
+                sys::wlr_output_state_set_enabled(&raw mut state, false);
+                assert!(sys::wlr_output_commit_state(output, &raw const state));
+                sys::wlr_output_state_finish(&raw mut state);
+            }
+        });
+        assert_eq!(type_on(stage, &mut watcher), 1);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(type_on(stage, &mut watcher), 1, "it is told of some");
+
+        lock.unlock_and_destroy();
+        locker.sync();
+        for _ in 0..3 {
+            stage.tap(A);
+            watcher.until("idle");
+            stage.tap(A);
+            assert_eq!(watcher.told().first().expect("told"), "back");
+            watcher.until("idle");
+        }
+        // At another lock as well.
+        let _lock = stage.connect("lock").lock();
+        watcher.told();
+        assert_eq!(type_on(stage, &mut watcher), 1);
     });
 }
 
