@@ -1367,12 +1367,18 @@ impl EnteredTextInput {
         Some(raw)
     }
 
-    /// Send `enter` for the incoming focus surface.
+    /// Send `enter` for the incoming focus surface. While the session is locked
+    /// that is a lock screen's, and nothing is sent: an input method would read
+    /// what is typed there, and could write it. After the unlock the focus goes to
+    /// another surface.
     ///
     /// # Safety
     ///
     /// `surface` must be a live, non-null `wlr_surface`.
     pub(crate) unsafe fn send_enter(&self, surface: *mut sys::wlr_surface) {
+        if self.runtime.is_session_locked() {
+            return;
+        }
         let Some(raw) = self.raw() else {
             return;
         };
@@ -4254,19 +4260,6 @@ unsafe fn scene_output_can_render(
             && size.1 > 0
             && (swapchain.is_null() || ((*swapchain).width, (*swapchain).height) == size)
             && (transform.is_null() || (*output).image_description.is_null())
-    }
-}
-
-/// Whether `surface` is one of a lock screen's, or on one.
-///
-/// # Safety
-///
-/// `surface` must be live.
-unsafe fn is_of_lock_screen(surface: NonNull<sys::wlr_surface>) -> bool {
-    // SAFETY: the caller's, and a root surface is live as long as what is on it.
-    unsafe {
-        let root = sys::wlr_surface_get_root_surface(surface.as_ptr());
-        !sys::wlr_session_lock_surface_v1_try_from_wlr_surface(root).is_null()
     }
 }
 
@@ -9071,10 +9064,12 @@ impl Runtime {
     /// (the node is `NodeOrigin::Owned`, like every other node this API
     /// creates). The [`NodeId`] is also stored back on the popup's entry so a
     /// later reposition can find it. Popups belong in [`Band::Top`] per the
-    /// relay plan, but any band is accepted.
+    /// relay plan, but any band is accepted other than [`Band::Lock`]: no input
+    /// method gets to show something on the lock screen. In the others it is hidden
+    /// for as long as the session is locked.
     ///
-    /// `None` if this runtime has no popup under `popup`, if the popup has no
-    /// surface yet (both via `input_popup_surface`), before
+    /// `None` for [`Band::Lock`], if this runtime has no popup under `popup`, if the
+    /// popup has no surface yet (both via `input_popup_surface`), before
     /// [`init_graphics`](Runtime::init_graphics) has run, if wlroots refuses
     /// the node, or — the one retryable case — while a
     /// [`with_node`](Runtime::with_node) borrow or a
@@ -9092,7 +9087,7 @@ impl Runtime {
         // `add_rect_in_band`'s own comment for the full argument: inserting a
         // node mid-walk rewires the tail wlroots' `wl_list_for_each` cursor is
         // about to reach.
-        if self.scene_is_being_walked() {
+        if band == Band::Lock || self.scene_is_being_walked() {
             return None;
         }
         let surface = self.input_popup_surface(popup)?;
@@ -10241,6 +10236,18 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
+    /// Whether `surface` is one of the active lock's, or on one.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live.
+    unsafe fn is_of_lock_screen(&self, surface: NonNull<sys::wlr_surface>) -> bool {
+        // SAFETY: the caller's.
+        let root = unsafe { sys::wlr_surface_get_root_surface(surface.as_ptr()) };
+        let surfaces = self.inner.lock_surfaces.borrow();
+        surfaces.iter().any(|entry| entry.surface.as_ptr() == root)
+    }
+
     /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
     /// another one or one less, and when others count. wlroots begins the time until
     /// someone is idle anew if that changes something, and only then.
@@ -10249,7 +10256,7 @@ impl Runtime {
             let inhibitors = self.inner.idle_inhibitors.borrow();
             let inhibited = inhibitors.iter().any(|(surface, _)| {
                 // SAFETY: the surface is live. This only reads it and its role.
-                !self.is_session_locked() || unsafe { is_of_lock_screen(*surface) }
+                !self.is_session_locked() || unsafe { self.is_of_lock_screen(*surface) }
             });
             drop(inhibitors);
             // SAFETY: `notifier` is display-owned and lives as long as this

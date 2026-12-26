@@ -7249,6 +7249,11 @@ unsafe extern "C" fn on_text_input_enable<S: Handlers>(
         let Some(seat) = runtime.seat_ptr() else {
             return;
         };
+        // A second barrier, as one of a lock screen's does not get to know its
+        // surface: see `EnteredTextInput::send_enter`.
+        if runtime.is_session_locked() {
+            return;
+        }
         // Only the text-input sitting on the surface that currently holds
         // keyboard focus may drive activation. A field read on two live objects.
         if (*ti).focused_surface != (*seat.as_ptr()).keyboard_state.focused_surface {
@@ -7484,6 +7489,11 @@ unsafe extern "C" fn on_input_method_commit<S: Handlers>(
         let BoundKind::InputMethod(im) = (*bound).kind else {
             return;
         };
+        // Nobody but the user writes a password, and the lock took the focus from
+        // the text-input that this was for.
+        if runtime.is_session_locked() {
+            return;
+        }
         // Resolve the receiving text-input's key while holding the tables,
         // then release both borrows before emitting: no borrow crosses the
         // FFI sends below.
@@ -8806,7 +8816,9 @@ unsafe extern "C" fn on_watched_lock_surface_destroy(
             .session
             .cast::<crate::runtime::RuntimeInner>();
         (*inner).forget_lock_surface(l as usize);
-        Runtime::from_inner(inner).focus_a_lock_surface();
+        let runtime = Runtime::from_inner(inner);
+        runtime.refresh_idle_inhibited();
+        runtime.focus_a_lock_surface();
     }
 }
 

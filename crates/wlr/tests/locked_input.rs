@@ -1,5 +1,6 @@
 //! What keyboards and pointers that clients bring along can do while the session is
-//! locked, whether it can be idle then, and what a locker that may not unlock can.
+//! locked, whether an input method writes or reads anything there, whether it can be
+//! idle then, and what a locker that may not unlock can.
 //!
 //! The clients are real ones, on a thread of their own, and log what they are told.
 //! What nobody brought along is a `wlr_keyboard` that the test makes itself and has
@@ -19,7 +20,7 @@ use common::client::ClientThread;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
@@ -34,9 +35,13 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{
 use wayland_protocols::wp::security_context::v1::client::{
     wp_security_context_manager_v1, wp_security_context_v1,
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
+    zwp_input_popup_surface_v2,
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
@@ -80,6 +85,8 @@ struct App {
     allowed: Option<&'static str>,
     asked: Vec<VirtualInput>,
     may_unlock: bool,
+    /// Whether what an input method shows was placed, on the lock screen and below.
+    placed: Vec<[bool; 2]>,
     /// What the handler was called for.
     heard: Vec<String>,
     done: bool,
@@ -191,6 +198,11 @@ impl wlr::SeatHandler for App {
     ) {
         self.heard.push("axis".into());
     }
+    fn new_popup_surface(&mut self, popup: wlr::InputPopupSurfaceId) {
+        let bands = [wlr::Band::Lock, wlr::Band::Top];
+        let placed = bands.map(|band| self.runtime.add_input_popup_in_band(popup, band).is_some());
+        self.placed.push(placed);
+    }
     fn virtual_keyboard_created(&mut self, _id: VirtualKeyboardId) {
         self.heard.push("new".into());
     }
@@ -219,7 +231,8 @@ impl wlr::SeatHandler for App {
 
 /// What a client was told, in short: `+30` and `-30` for a key, `^1` for the
 /// modifiers, `lock [30]` and `leave` for the focus, `theirs` and `real` for the
-/// keymap, and what begins with `p` for the pointer.
+/// keymap, what begins with `p` for the pointer, `field` for what a text field is
+/// told and `im` for an input method.
 #[derive(Default)]
 struct Log {
     name: &'static str,
@@ -233,6 +246,8 @@ struct Log {
     has_keyboard: bool,
     has_pointer: bool,
     configured: Option<(u32, i32, i32)>,
+    /// How often an input method was told all of something.
+    done: u32,
     locked: bool,
 }
 
@@ -283,6 +298,8 @@ struct Client {
     inhibits: bool,
     /// It has one.
     shows: bool,
+    /// The last of its lock screen's.
+    lock_surface: Option<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1>,
 }
 
 impl Client {
@@ -302,6 +319,7 @@ impl Client {
             },
             inhibits: false,
             shows: true,
+            lock_surface: None,
         };
         client.sync();
         client
@@ -403,9 +421,14 @@ impl Client {
         if self.shows {
             let surface = self.surface();
             if self.inhibits {
-                self.inhibit(&surface);
+                // On what is on it, which is the same.
+                let compositor: wl_subcompositor::WlSubcompositor =
+                    self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
+                let on_it = self.surface();
+                compositor.get_subsurface(&on_it, &surface, &qh, ());
+                self.inhibit(&on_it);
             }
-            lock.get_lock_surface(&surface, &output, &qh, ());
+            self.lock_surface = Some(lock.get_lock_surface(&surface, &output, &qh, ()));
             self.sync();
             let (_, width, height) = self.log.configured.expect("a size");
             self.paint(&surface, width, height);
@@ -417,6 +440,38 @@ impl Client {
             self.sync();
         }
         lock
+    }
+
+    /// A text field in what has the focus, which wants what is typed. It says what
+    /// is around the cursor.
+    fn field(&mut self) -> zwp_text_input_v3::ZwpTextInputV3 {
+        let qh = self.queue.handle();
+        let manager: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
+            self.globals.bind(&qh, 1..=1, ()).expect("text inputs");
+        let field = manager.get_text_input(&self.seat, &qh, ());
+        self.sync();
+        self.write(&field);
+        field
+    }
+
+    fn write(&mut self, field: &zwp_text_input_v3::ZwpTextInputV3) {
+        // As after a focus that has left.
+        field.disable();
+        field.commit();
+        field.enable();
+        field.set_surrounding_text("around".into(), 0, 0);
+        field.commit();
+        self.sync();
+    }
+
+    fn input_method(&mut self) -> InputMethod {
+        let qh = self.queue.handle();
+        let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 =
+            self.globals.bind(&qh, 1..=1, ()).expect("methods");
+        self.log.done = 0;
+        let method = InputMethod(manager.get_input_method(&self.seat, &qh, ()));
+        self.sync();
+        method
     }
 
     fn keyboard(&mut self) -> Keyboard {
@@ -454,6 +509,17 @@ impl Client {
         context.commit();
         self.sync();
         (path, open)
+    }
+}
+
+struct InputMethod(zwp_input_method_v2::ZwpInputMethodV2);
+
+impl InputMethod {
+    fn write(&self, client: &mut Client) {
+        self.0.commit_string("written".into());
+        self.0.set_preedit_string("begun".into(), 0, 0);
+        self.0.commit(client.log.done);
+        client.sync();
     }
 }
 
@@ -587,6 +653,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
     runtime
         .create_input_method_manager(&display)
         .expect("input methods");
+    runtime
+        .create_text_input_manager(&display)
+        .expect("text inputs");
     runtime.create_idle_notifier(&display).expect("idle");
     runtime
         .create_idle_inhibit_manager(&display)
@@ -619,6 +688,7 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
         allowed: None,
         asked: Vec::new(),
         may_unlock: true,
+        placed: Vec::new(),
         heard: Vec::new(),
         done: false,
     };
@@ -973,6 +1043,110 @@ fn an_input_method_has_the_keyboard_of_the_seat_after_the_unlock() {
     });
 }
 
+/// A lock screen with a text field is no different: what is typed there is between
+/// it and the user.
+#[test]
+fn an_input_method_neither_writes_nor_reads_at_the_lock_screen() {
+    with_stage(|stage| {
+        stage.run(App::plug_in);
+        let mut window = stage.window();
+        let mut writer = stage.connect("writer");
+        let method = writer.input_method();
+        let field = window.field();
+        assert_eq!(writer.told(), ["im on", "im around"]);
+        method.write(&mut writer);
+        assert!(window.told().ends_with(&["field written".into()]));
+
+        let mut locker = stage.connect("lock");
+        // One from before the focus, and one from after it.
+        let early = locker.field();
+        locker.listen();
+        let lock = locker.lock();
+        assert_eq!(writer.told(), ["im off"]);
+        assert!(window.told().contains(&"field leave".into()));
+        locker.write(&early);
+        let late = locker.field();
+        let is_active = |app: &mut App| app.runtime.input_method_active();
+        assert!(!stage.run(is_active));
+        assert_eq!(writer.told(), [""; 0]);
+        method.write(&mut writer);
+        // What the one that had the focus asks for does not count either.
+        window.write(&field);
+        method.write(&mut writer);
+        assert_eq!(writer.told(), [""; 0]);
+        assert_eq!(window.told(), [""; 0]);
+        let told = locker.told();
+        assert!(told.contains(&"lock []".into()), "{told:?}");
+        let of_field = |line: &String| line.starts_with("field");
+        assert!(!told.iter().any(of_field), "{told:?}");
+
+        // Nor does one that is there only now, if the lock screen gets another
+        // focus.
+        method.0.destroy();
+        writer.sync();
+        let method = writer.input_method();
+        locker.write(&late);
+        method.write(&mut writer);
+        assert_eq!(writer.told(), [""; 0]);
+        assert_eq!(locker.told(), [""; 0]);
+
+        lock.unlock_and_destroy();
+        locker.sync();
+        assert!(window.told().contains(&"field enter".into()));
+        window.write(&field);
+        assert_eq!(writer.told(), ["im on", "im around"]);
+        method.write(&mut writer);
+        assert_eq!(window.told(), ["field begun", "field written"]);
+    });
+}
+
+#[test]
+fn an_input_method_shows_nothing_on_the_lock_screen() {
+    with_stage(|stage| {
+        let mut writer = stage.connect("writer");
+        let method = writer.input_method();
+        let qh = writer.queue.handle();
+        let surface = writer.surface();
+        method.0.get_input_popup_surface(&surface, &qh, ());
+        writer.sync();
+        let mut locker = stage.connect("lock");
+        let _lock = locker.lock();
+        let surface = writer.surface();
+        method.0.get_input_popup_surface(&surface, &qh, ());
+        writer.sync();
+        assert_eq!(stage.run(|app| app.placed.clone()), [[false, true]; 2]);
+    });
+}
+
+#[test]
+fn a_lock_screen_that_is_none_any_more_does_not_keep_the_screen_on() {
+    with_stage(|stage| {
+        stage.run(|app| app.may_unlock = false);
+        let mut watcher = stage.connect("watcher");
+        watcher.watch_idle();
+        for has_surface in [true, false] {
+            let mut locker = stage.connect("lock");
+            locker.inhibits = true;
+            let lock = locker.lock();
+            watcher.told();
+            std::thread::sleep(2 * IDLE);
+            assert_eq!(watcher.told(), [""; 0]);
+            let start = Instant::now();
+            if has_surface {
+                // It may not.
+                lock.unlock_and_destroy();
+            } else {
+                // As it does when the output goes.
+                locker.lock_surface.take().expect("one").destroy();
+            }
+            locker.sync();
+            watcher.until("idle");
+            assert!(start.elapsed() >= IDLE);
+            assert!(stage.run(|app| app.runtime.is_session_locked()));
+        }
+    });
+}
+
 #[test]
 fn only_the_lock_screen_keeps_a_locked_screen_on() {
     with_stage(|stage| {
@@ -1188,6 +1362,49 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
     }
 }
 
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_v2::Event::Activate => log.lines.push("im on".into()),
+            zwp_input_method_v2::Event::Deactivate => log.lines.push("im off".into()),
+            zwp_input_method_v2::Event::SurroundingText { text, .. } => {
+                log.lines.push(format!("im {text}"));
+            }
+            zwp_input_method_v2::Event::Done => log.done += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => log.lines.push("field enter".into()),
+            zwp_text_input_v3::Event::Leave { .. } => log.lines.push("field leave".into()),
+            zwp_text_input_v3::Event::PreeditString { text, .. }
+            | zwp_text_input_v3::Event::CommitString { text } => {
+                log.lines
+                    .push(format!("field {}", text.unwrap_or_default()));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for Log {
     fn event(
         log: &mut Self,
@@ -1280,6 +1497,8 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ()> for Log 
 
 delegate_noop!(Log: wl_compositor::WlCompositor);
 delegate_noop!(Log: wl_shm_pool::WlShmPool);
+delegate_noop!(Log: wl_subcompositor::WlSubcompositor);
+delegate_noop!(Log: wl_subsurface::WlSubsurface);
 delegate_noop!(Log: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
 delegate_noop!(Log: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(Log: zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
@@ -1290,7 +1509,8 @@ delegate_noop!(Log: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(Log: zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
 delegate_noop!(Log: zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(Log: zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
-delegate_noop!(Log: ignore zwp_input_method_v2::ZwpInputMethodV2);
+delegate_noop!(Log: ignore zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2);
+delegate_noop!(Log: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(Log: ext_idle_notifier_v1::ExtIdleNotifierV1);
 delegate_noop!(Log: ignore wl_output::WlOutput);
 delegate_noop!(Log: ignore wl_shm::WlShm);
