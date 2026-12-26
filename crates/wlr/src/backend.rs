@@ -6762,6 +6762,7 @@ unsafe extern "C" fn on_new_input_method<S: Handlers>(
             raw: im,
             focused_text_input: None,
             keyboard_grab: None,
+            is_grab_bypassed: false,
             keyboard_grab_destroy: None,
             grab_keys: Vec::new(),
             _listeners: vec![commit, destroy, new_popup_surface, grab_keyboard],
@@ -7045,6 +7046,15 @@ fn key_receiving_grab(
     input_method_grab(runtime)
 }
 
+/// Whether what is typed goes past the input method's grab: see
+/// [`InputMethodEntry`](crate::runtime::InputMethodEntry)`::is_grab_bypassed`.
+fn is_grab_bypassed(runtime: &Runtime) -> bool {
+    let input_method = runtime.inner.input_method.borrow();
+    input_method
+        .as_ref()
+        .is_some_and(|entry| entry.is_grab_bypassed)
+}
+
 /// The input method's keyboard grab, if it is to get this key: a press whenever
 /// keys go to it at all, and a release only if it got the press. One pressed
 /// before the grab, or while the session was locked, is the seat's to release.
@@ -7056,8 +7066,12 @@ fn grab_for_key(
 ) -> Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>> {
     let grab = key_receiving_grab(runtime)?;
     let mut input_method = runtime.inner.input_method.borrow_mut();
-    let keys = &mut input_method.as_mut()?.grab_keys;
+    let entry = input_method.as_mut()?;
+    let keys = &mut entry.grab_keys;
     if pressed {
+        if entry.is_grab_bypassed {
+            return None;
+        }
         if !consumed {
             keys.push(keycode);
         }
@@ -7197,6 +7211,7 @@ unsafe extern "C" fn on_input_method_grab_keyboard<S: Handlers>(
         );
         if let Some(entry) = runtime.inner.input_method.borrow_mut().as_mut() {
             entry.keyboard_grab = Some(grab);
+            entry.is_grab_bypassed = false;
             entry.keyboard_grab_destroy = Some(destroy);
             entry.grab_keys.clear();
         }
@@ -7304,6 +7319,7 @@ unsafe extern "C" fn on_text_input_enable<S: Handlers>(
             // listener `on_new_text_input` linked, so it is in the map; the key is
             // `Some`. The borrow ends with this block, before any emit.
             entry.focused_text_input = runtime.text_input_key_for(ti);
+            entry.is_grab_bypassed = false;
         }
         // Payloads come from the committed text-input snapshot (the M8-1
         // readers); the feature gates stay on the live text-input, which the
@@ -12102,16 +12118,6 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
     }
 }
 
-/// Where [`forward_key`] and [`forward_modifiers`] send something.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum KeyRoute {
-    /// To the input method that has grabbed the keyboard, or else to what has the
-    /// focus.
-    Usual,
-    /// To what has the focus, whether there is a grab or not.
-    Focused,
-}
-
 /// Send a key on. One that the handler `consumed` is only noted.
 pub(crate) fn forward_key(
     runtime: &Runtime,
@@ -12119,12 +12125,8 @@ pub(crate) fn forward_key(
     pressed: bool,
     time_msec: u32,
     consumed: bool,
-    route: KeyRoute,
 ) {
-    let grab = match route {
-        KeyRoute::Usual => grab_for_key(runtime, keycode, pressed, consumed),
-        KeyRoute::Focused => None,
-    };
+    let grab = grab_for_key(runtime, keycode, pressed, consumed);
     let Some(seat) = runtime.seat_ptr().filter(|_| !consumed) else {
         return;
     };
@@ -12155,14 +12157,14 @@ pub(crate) fn forward_key(
 }
 
 /// Send modifiers on, to where [`forward_key`] sends the keys after them.
-pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState, route: KeyRoute) {
+pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
     let Some(seat) = runtime.seat_ptr() else {
         return;
     };
     let modifiers = modifiers.to_raw();
     // SAFETY: as in `forward_key`.
     unsafe {
-        let grab = key_receiving_grab(runtime).filter(|_| route == KeyRoute::Usual);
+        let grab = key_receiving_grab(runtime).filter(|_| !is_grab_bypassed(runtime));
         if let Some(grab) = grab {
             sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
                 grab.as_ptr(),
