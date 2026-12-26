@@ -2584,16 +2584,6 @@ reason    = "internal"
 note      = "Theme-image buffers are never extracted; images reach the cursor only through wlr_cursor_set_xcursor."
 
 [[waived]]
-symbol    = "wlr_xcursor_manager_destroy"
-reason    = "internal"
-note      = "One boot-owned manager per runtime (T4 REUSE verdict); destruction is display teardown, never a call."
-
-[[waived]]
-symbol    = "wlr_xcursor_manager_get_xcursor"
-reason    = "internal"
-note      = "Theme-to-image resolution happens inside wlr_cursor_set_xcursor; the crate never looks an image up itself."
-
-[[waived]]
 symbol    = "wlr_xcursor_manager_theme"
 reason    = "internal"
 note      = "Manager-internals list node (scale, theme, link); never named - the manager is used, never inspected."
