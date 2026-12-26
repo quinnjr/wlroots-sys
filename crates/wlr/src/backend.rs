@@ -36,6 +36,7 @@ use std::rc::Rc;
 
 use crate::dispatch::{Dispatcher, DisplayPinGuard, Event};
 use crate::id::{SourceId, attach_id, ensure_surface_id_raw, find_id, find_surface_id};
+use crate::key_queue::ModifierState;
 use crate::layer::Layer;
 use crate::runtime::{
     CancelOutcome, GesturePhase, PointerFrame, PointerGrab, SceneObserver, TouchFrame,
@@ -159,6 +160,9 @@ enum BoundKind {
     /// A listener that routes no per-object event: the backend-level signals,
     /// the per-input-device ones, and the flag setter. Carries no identity.
     Bare,
+
+    /// The keyboard whose key it is. The seat's may be another one.
+    Keyboard(NonNull<sys::wlr_keyboard>),
 
     /// The output this listener belongs to, for the per-output listeners.
     ///
@@ -1411,15 +1415,6 @@ struct Session<'r, S> {
     #[cfg(wlr_has_xwayland)]
     xwayland_surfaces: RefCell<HashMap<XwaylandSurfaceId, XwaylandSurfaceListeners>>,
 
-    /// Whether the most recently delivered [`Event::Key`] was consumed by the
-    /// handler. `on_key` cannot get a return value back through
-    /// `Dispatcher::emit` directly — an `extern "C"` callback has no way to
-    /// receive one — so `deliver_all` records the answer here instead, and
-    /// `on_key` reads it back once `emit` returns to decide whether to
-    /// forward the key to the client. See `SeatHandler::key`'s own doc for
-    /// what "consumed" means to a compositor.
-    last_key_consumed: Cell<bool>,
-
     /// Owned [`AppliedHead`] payloads awaiting delivery to
     /// [`OutputHandler::output_configuration_applied`], one `Vec` per
     /// successful `zwlr_output_manager_v1` apply. The matching
@@ -2239,7 +2234,6 @@ impl<'d> Backend<'d> {
             pointer_constraints: RefCell::new(HashMap::new()),
             #[cfg(wlr_has_xwayland)]
             xwayland_surfaces: RefCell::new(HashMap::new()),
-            last_key_consumed: Cell::new(false),
             applied_heads: RefCell::new(VecDeque::new()),
             runtime,
             deliver: hooks.deliver,
@@ -2284,6 +2278,7 @@ impl<'d> Backend<'d> {
         // Same reasoning, for the active constraint and the input method's
         // objects. After `session`, which their listeners name.
         let _run_objects_guard = RunObjectsGuard(runtime);
+        runtime.set_keys_running(true);
 
         // Installs this call's `Session` as the runtime's scene-buffer
         // observer, and clears it again on every exit path. Declared *after*
@@ -3566,6 +3561,8 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
             state.scene_buffer_frame_done(session.runtime, node, scene_output, when);
         }
         Event::Key {
+            queued,
+            keycode,
             keysym,
             modifiers_raw,
             pressed,
@@ -3577,9 +3574,8 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
             // modifiers that were held *when it was pressed* — see
             // `Modifiers::from_mask`'s own doc.
             let modifiers = Modifiers::from_mask(modifiers_raw);
-            let ev = KeyEvent::new(keysym, modifiers, pressed, time_msec);
-            let consumed = state.key(&ev);
-            session.last_key_consumed.set(consumed);
+            let ev = KeyEvent::new(keysym, modifiers, pressed, time_msec).with_keycode(keycode);
+            session.runtime.ask_about_key(queued, || state.key(&ev));
         }
         Event::PointerMotion {
             x_milli,
@@ -7052,29 +7048,24 @@ fn key_receiving_grab(
 /// The input method's keyboard grab, if it is to get this key: a press whenever
 /// keys go to it at all, and a release only if it got the press. One pressed
 /// before the grab, or while the session was locked, is the seat's to release.
-unsafe fn grab_for_key<S: Handlers>(
-    session: *const Session<'_, S>,
+fn grab_for_key(
+    runtime: &Runtime,
     keycode: u32,
     pressed: bool,
     consumed: bool,
 ) -> Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>> {
-    // SAFETY: callers pass the `Session` their own listener `Bound` pairs them
-    // with; the borrow below is released before return.
-    unsafe {
-        let runtime = (*session).runtime;
-        let grab = key_receiving_grab(runtime)?;
-        let mut input_method = runtime.inner.input_method.borrow_mut();
-        let keys = &mut input_method.as_mut()?.grab_keys;
-        if pressed {
-            if !consumed {
-                keys.push(keycode);
-            }
-            return Some(grab);
+    let grab = key_receiving_grab(runtime)?;
+    let mut input_method = runtime.inner.input_method.borrow_mut();
+    let keys = &mut input_method.as_mut()?.grab_keys;
+    if pressed {
+        if !consumed {
+            keys.push(keycode);
         }
-        let at = keys.iter().position(|key| *key == keycode)?;
-        keys.swap_remove(at);
-        Some(grab)
+        return Some(grab);
     }
+    let at = keys.iter().position(|key| *key == keycode)?;
+    keys.swap_remove(at);
+    Some(grab)
 }
 
 /// Let go of every key and modifier for the input method's keyboard grab, which
@@ -11198,11 +11189,13 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
         runtime.record_keyboard(kb_nn);
 
         let listeners = vec![
-            Registration::link_bare(
+            Registration::link(
                 &raw mut (*kb).events.key,
                 on_key::<S>,
                 (*bound).session,
                 &raw const *alive,
+                std::ptr::null(),
+                BoundKind::Keyboard(kb_nn),
             ),
             Registration::link_bare(
                 &raw mut (*kb).events.modifiers,
@@ -11659,11 +11652,13 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                     runtime.record_keyboard(kb_nn);
                     keyboard = Some(kb_nn);
 
-                    listeners.push(Registration::link_bare(
+                    listeners.push(Registration::link(
                         &raw mut (*kb).events.key,
                         on_key::<S>,
                         (*bound).session,
                         &raw const *alive,
+                        std::ptr::null(),
+                        BoundKind::Keyboard(kb_nn),
                     ));
                     listeners.push(Registration::link_bare(
                         &raw mut (*kb).events.modifiers,
@@ -11983,6 +11978,7 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
         let removed = (*session).inputs.borrow_mut().remove(&key);
         if let Some(entry) = removed {
             if let Some(kb) = entry.keyboard {
+                runtime.forget_keys_of(kb);
                 runtime.forget_keyboard(kb);
                 // The virtual keyboard's destroy path: it dies with its
                 // device and exposes no public per-object destroy signal of
@@ -12054,24 +12050,25 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
         let modifiers_raw = sys::wlr_keyboard_get_modifiers(kb);
         let pressed = (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED;
 
-        // Reset *before* `emit`, not read stale after it: `emit` only calls
-        // `deliver_all` (which is what sets this to the handler's actual
-        // answer) synchronously when no other handler is already running.
-        // If this key is deferred — queued behind one that is — `emit`
-        // returns immediately without touching the flag at all, and it
-        // would otherwise still hold whatever the *previous* key's answer
-        // was. A previous key that was consumed would then silently drop
-        // this one on the floor instead of forwarding it, contradicting the
-        // "a deferred key is forwarded" guarantee below. Defaulting to
-        // "not consumed" here is what makes that guarantee actually true:
-        // a deferred key is forwarded unless and until `deliver_all` says
-        // otherwise.
-        (*session).last_key_consumed.set(false);
-
+        // From here on it has its place in the order in which keys are sent on,
+        // whenever the handler gets to answer: now, or if another one is running
+        // after that. See `key_queue`.
+        let BoundKind::Keyboard(source) = (*bound).kind else {
+            return;
+        };
+        let queued = (*session).runtime.queue_key(
+            source.as_ptr() as usize,
+            NonNull::new_unchecked(kb),
+            (*ev).keycode,
+            pressed,
+            (*ev).time_msec,
+        );
         let deliver = (*session).deliver;
         (*session).dispatcher.emit(
             &*session,
             Event::Key {
+                queued,
+                keycode: (*ev).keycode,
                 keysym,
                 modifiers_raw,
                 pressed,
@@ -12079,42 +12076,63 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
             },
             deliver,
         );
+    }
+}
 
-        // Forwarding is decided by the handler's return value, which
-        // `deliver_all` records on the session (an `extern "C"` callback
-        // cannot get one back through `emit` directly). A deferred key —
-        // one queued behind another handler already running — is forwarded,
-        // because the compositor's answer is not known yet and dropping a
-        // keystroke is worse than forwarding one.
-        let consumed = (*session).last_key_consumed.get();
-        let grab = grab_for_key(session, (*ev).keycode, pressed, consumed);
-        if !consumed {
-            // When an input-method has grabbed the keyboard, the key goes to
-            // the grab *instead of* the seat's keyboard — the grab replaces
-            // the seat's keyboard for the focused client, so the seat forward
-            // is skipped entirely in that branch. The read happens *after*
-            // `dispatcher.emit` returns, so it never races the keybinding
-            // dispatch above.
-            let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
-            if pressed && !focused.is_null() {
-                (*session).runtime.record_input_client(focused);
-            }
-            if let Some(grab) = grab {
-                sys::wlr_input_method_keyboard_grab_v2_send_key(
-                    grab.as_ptr(),
-                    (*ev).time_msec,
-                    (*ev).keycode,
-                    (*ev).state.0,
-                );
-            } else {
-                sys::wlr_seat_set_keyboard(seat.as_ptr(), kb);
-                sys::wlr_seat_keyboard_notify_key(
-                    seat.as_ptr(),
-                    (*ev).time_msec,
-                    (*ev).keycode,
-                    (*ev).state.0,
-                );
-            }
+/// Send a key on, to the input method that has grabbed the keyboard or else to
+/// what has the focus. One that the handler `consumed` is only noted.
+pub(crate) fn forward_key(
+    runtime: &Runtime,
+    keycode: u32,
+    pressed: bool,
+    time_msec: u32,
+    consumed: bool,
+) {
+    let grab = grab_for_key(runtime, keycode, pressed, consumed);
+    let Some(seat) = runtime.seat_ptr().filter(|_| !consumed) else {
+        return;
+    };
+    let state = if pressed {
+        sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED
+    } else {
+        sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_RELEASED
+    };
+    // SAFETY: the seat is live, and so is the grab, whose destroy listener takes
+    // it out of the runtime first. The focused surface is live or null.
+    unsafe {
+        let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
+        if pressed && !focused.is_null() {
+            runtime.record_input_client(focused);
+        }
+        // The grab gets the key *instead of* the focused client.
+        if let Some(grab) = grab {
+            sys::wlr_input_method_keyboard_grab_v2_send_key(
+                grab.as_ptr(),
+                time_msec,
+                keycode,
+                state.0,
+            );
+        } else {
+            sys::wlr_seat_keyboard_notify_key(seat.as_ptr(), time_msec, keycode, state.0);
+        }
+    }
+}
+
+/// Send modifiers on, to where [`forward_key`] sends the keys after them.
+pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
+    let Some(seat) = runtime.seat_ptr() else {
+        return;
+    };
+    let modifiers = modifiers.to_raw();
+    // SAFETY: as in `forward_key`.
+    unsafe {
+        if let Some(grab) = key_receiving_grab(runtime) {
+            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
+                grab.as_ptr(),
+                (&raw const modifiers).cast_mut(),
+            );
+        } else {
+            sys::wlr_seat_keyboard_notify_modifiers(seat.as_ptr(), &raw const modifiers);
         }
     }
 }
@@ -12136,18 +12154,8 @@ unsafe extern "C" fn on_modifiers<S: Handlers>(
         if kb.is_null() {
             return;
         }
-        // Mirror `on_key`: while an input-method holds the keyboard grab, the
-        // modifier state goes to the grab instead of the seat's keyboard
-        // (shared `input_method_grab` resolution, same re-entrancy discipline).
-        let grab = key_receiving_grab((*session).runtime);
-        if let Some(grab) = grab {
-            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
-                grab.as_ptr(),
-                &raw mut (*kb).modifiers,
-            );
-        } else {
-            sys::wlr_seat_keyboard_notify_modifiers(seat.as_ptr(), &raw mut (*kb).modifiers);
-        }
+        let modifiers = ModifierState::of(NonNull::new_unchecked(kb));
+        (*session).runtime.queue_modifiers(modifiers);
     }
 }
 
@@ -13952,7 +13960,6 @@ fn session_with_dispatcher<'r, S>(
         pointer_constraints: RefCell::new(HashMap::new()),
         #[cfg(wlr_has_xwayland)]
         xwayland_surfaces: RefCell::new(HashMap::new()),
-        last_key_consumed: Cell::new(false),
         applied_heads: RefCell::new(VecDeque::new()),
         runtime,
         deliver,
@@ -16854,7 +16861,6 @@ mod tests {
                 pointer_constraints: RefCell::new(HashMap::new()),
                 #[cfg(wlr_has_xwayland)]
                 xwayland_surfaces: RefCell::new(HashMap::new()),
-                last_key_consumed: Cell::new(false),
                 applied_heads: RefCell::new(VecDeque::new()),
                 runtime: &runtime,
                 deliver: deliver::<Recorder>,
@@ -17038,7 +17044,6 @@ mod tests {
             pointer_constraints: RefCell::new(HashMap::new()),
             #[cfg(wlr_has_xwayland)]
             xwayland_surfaces: RefCell::new(HashMap::new()),
-            last_key_consumed: Cell::new(false),
             applied_heads: RefCell::new(VecDeque::new()),
             runtime: &runtime,
             deliver: deliver::<Recorder>,
@@ -17098,7 +17103,6 @@ mod tests {
             pointer_constraints: RefCell::new(HashMap::new()),
             #[cfg(wlr_has_xwayland)]
             xwayland_surfaces: RefCell::new(HashMap::new()),
-            last_key_consumed: Cell::new(false),
             applied_heads: RefCell::new(VecDeque::new()),
             runtime: &runtime,
             deliver: deliver::<Recorder>,
@@ -17173,7 +17177,6 @@ mod tests {
                 pointer_constraints: RefCell::new(HashMap::new()),
                 #[cfg(wlr_has_xwayland)]
                 xwayland_surfaces: RefCell::new(HashMap::new()),
-                last_key_consumed: Cell::new(false),
                 applied_heads: RefCell::new(VecDeque::new()),
                 runtime: &runtime,
                 deliver: deliver::<Recorder>,

@@ -3221,6 +3221,8 @@ pub(crate) struct RuntimeInner {
     /// The seat, once [`Runtime::create_seat`] has run. `None` for a
     /// consumer that only wants a scene and never takes input.
     pub(crate) seat: RefCell<Option<NonNull<sys::wlr_seat>>>,
+    /// Keys that no client was told of yet.
+    pub(crate) key_queue: RefCell<crate::key_queue::KeyQueue>,
     /// The cursor, created alongside the seat and attached to this runtime's
     /// output layout. `None` exactly when `seat` is.
     pub(crate) cursor: RefCell<Option<NonNull<sys::wlr_cursor>>>,
@@ -3548,45 +3550,49 @@ pub(crate) struct KnownOutput {
     frame: std::cell::Cell<LockedFrame>,
     /// Has it asked for another frame, while the session is locked and it has
     /// not presented one of that.
-    retry: std::cell::OnceCell<RetryTimer>,
+    retry: std::cell::OnceCell<LoopTimer>,
 }
 
 /// How long to wait for a frame of the locked scene to be presented before
 /// asking for another one, in milliseconds.
 const LOCKED_FRAME_RETRY: std::ffi::c_int = 100;
 
-/// A timer on an output's event loop. Destroyed with the output, and so before
-/// the loop, at whose end wlroots destroys the backend.
-struct RetryTimer(NonNull<sys::wayland_sys::server::wl_event_source>);
+/// A timer on an event loop, for something that ends before the loop does.
+pub(crate) struct LoopTimer(NonNull<sys::wayland_sys::server::wl_event_source>);
 
-impl RetryTimer {
+impl LoopTimer {
     /// `None` without a loop, or without memory.
     ///
     /// # Safety
     ///
-    /// `output` must be live, and one of `inner`'s, which must own the timer.
-    unsafe fn new(output: NonNull<sys::wlr_output>, inner: *const RuntimeInner) -> Option<Self> {
+    /// `event_loop` must be null or live, for as long as the timer is, and
+    /// `overdue` sound to call with `inner` until then.
+    pub(crate) unsafe fn new(
+        event_loop: *mut sys::wayland_sys::server::wl_event_loop,
+        overdue: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
+        inner: *const RuntimeInner,
+    ) -> Option<Self> {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
         use sys::wayland_sys::server::*;
-        // SAFETY: a live output's loop is live.
+        if event_loop.is_null() {
+            return None;
+        }
+        // SAFETY: the caller guarantees the loop.
         let source = unsafe {
-            let event_loop = (*output.as_ptr()).event_loop;
-            if event_loop.is_null() {
-                return None;
-            }
             ffi_dispatch!(
                 sys::wayland_sys::server::wayland_server_handle(),
                 wl_event_loop_add_timer,
-                event_loop.cast(),
-                on_locked_frame_overdue,
+                event_loop,
+                overdue,
                 inner.cast_mut().cast()
             )
         };
         NonNull::new(source).map(Self)
     }
 
-    fn arm(&self) {
+    /// Have it call once, in so many milliseconds. Never for 0.
+    pub(crate) fn arm(&self, milliseconds: std::ffi::c_int) {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
         use sys::wayland_sys::server::*;
@@ -3596,13 +3602,13 @@ impl RetryTimer {
                 sys::wayland_sys::server::wayland_server_handle(),
                 wl_event_source_timer_update,
                 self.0.as_ptr(),
-                LOCKED_FRAME_RETRY
+                milliseconds
             );
         }
     }
 }
 
-impl Drop for RetryTimer {
+impl Drop for LoopTimer {
     fn drop(&mut self) {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
@@ -4105,6 +4111,13 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// For [`from_inner`](Runtime::from_inner), by what `inner` owns.
+    pub(crate) fn inner_ptr(&self) -> *const RuntimeInner {
+        Rc::as_ptr(&self.inner)
+    }
+}
+
 impl RuntimeInner {
     /// Forget one pending transient-seat request by its address, whatever the
     /// generation, or nothing if there is none: its client's object is going.
@@ -4406,6 +4419,7 @@ impl Runtime {
                 layer_surfaces: RefCell::new(HashMap::new()),
                 tree_to_toplevel: RefCell::new(HashMap::new()),
                 seat: RefCell::new(None),
+                key_queue: RefCell::default(),
                 cursor: RefCell::new(None),
                 cursor_has_layout: std::cell::Cell::new(false),
                 cursor_told_at: std::cell::Cell::new((0.0, 0.0)),
@@ -11024,24 +11038,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.notify_keyboard_enter(seat, surface);
         }
         Some(())
     }
@@ -11722,6 +11719,8 @@ impl Runtime {
         lock: NonNull<sys::wlr_session_lock_v1>,
         watch: [crate::backend::Registration; 2],
     ) {
+        // They were typed for something else than the locker.
+        self.drop_queued_keys();
         self.inner.session_locked.set(true);
         self.inner.session_locked_sent.set(false);
         *self.inner.session_lock.borrow_mut() = Some(SessionLockEntry {
@@ -12057,14 +12056,18 @@ impl Runtime {
             return false;
         }
         if known.retry.get().is_none() {
-            // SAFETY: the output is live and this runtime's, as is its entry.
-            let timer = unsafe { RetryTimer::new(output, Rc::as_ptr(&self.inner)) };
+            // SAFETY: the output is live and this runtime's, as is its entry, which
+            // goes with it. wlroots destroys the backend at the end of the loop.
+            let timer = unsafe {
+                let event_loop = (*output.as_ptr()).event_loop.cast();
+                LoopTimer::new(event_loop, on_locked_frame_overdue, self.inner_ptr())
+            };
             if let Some(timer) = timer {
                 let _ = known.retry.set(timer);
             }
         }
         if let Some(retry) = known.retry.get() {
-            retry.arm();
+            retry.arm(LOCKED_FRAME_RETRY);
         }
         true
     }
@@ -12169,24 +12172,7 @@ impl Runtime {
             }
             // A client can still start a grab while the session is locked.
             self.end_explicit_grabs();
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.notify_keyboard_enter(seat, surface);
         }
     }
 
@@ -12289,6 +12275,14 @@ impl Runtime {
     #[doc(hidden)]
     pub fn rt_debug_virtual_keyboard_count(&self) -> usize {
         self.inner.virtual_keyboards.borrow().len()
+    }
+
+    /// Debug accessor: the keyboards of the tracked virtual keyboards, for tests
+    /// to have one send a key at a time of their choice.
+    #[doc(hidden)]
+    pub fn rt_debug_virtual_keyboards(&self) -> Vec<NonNull<sys::wlr_keyboard>> {
+        let entries = self.inner.virtual_keyboards.borrow();
+        entries.values().map(|entry| entry.keyboard).collect()
     }
 
     /// Record a virtual pointer the manager announced, and hand back its
@@ -12820,6 +12814,7 @@ impl Runtime {
     /// the next run lets another client have its place.
     pub(crate) fn forget_run_objects(&self) {
         self.inner.run_takes_locks.set(false);
+        self.set_keys_running(false);
         if let Some(constraint) = self.inner.active_constraint.take() {
             // SAFETY: live, as its destroy listener, which is still linked,
             // takes it from the cell first. This may destroy a one-shot one.
@@ -14407,24 +14402,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.notify_keyboard_enter(seat, surface);
         }
         Some(())
     }
@@ -14615,24 +14593,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.notify_keyboard_enter(seat, surface);
         }
         Some(())
     }

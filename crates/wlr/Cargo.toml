@@ -126,6 +126,9 @@ wayland-protocols = { version = "=0.32.13", features = ["client", "staging", "un
 # against the same wayland-protocols 0.32 / wayland-client 0.31 already in the
 # graph. Dev-dependency only, like the rest. `=`-pinned (see above).
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# Client bindings of virtual-keyboard and input-method, which neither of the two
+# above carries, for the tests that type. `=`-pinned (see above).
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
 
 # The dispatch bench compares each safe call with the raw `wlr_sys` call it
 # wraps. `harness = false` hands `main` to criterion instead of libtest.

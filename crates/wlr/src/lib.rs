@@ -103,6 +103,7 @@ mod geom;
 mod handler;
 mod id;
 mod interest;
+mod key_queue;
 mod layer;
 mod log;
 mod output;
