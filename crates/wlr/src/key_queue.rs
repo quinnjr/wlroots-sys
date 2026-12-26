@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(wlr_has_xwayland)]
 use crate::XwaylandSurfaceId;
+use crate::backend::KeyRoute;
 use crate::runtime::LoopTimer;
 use crate::{LayerSurfaceId, PopupId, Runtime, ToplevelId, sys};
 
@@ -468,8 +469,9 @@ impl Runtime {
     /// Until then [`SeatHandler::key`](crate::SeatHandler::key) is called for each
     /// key when it is typed, as ever, and one that it consumes is not held. So
     /// shortcuts work. This goes for all keyboards, virtual ones included, and
-    /// for an input method that has grabbed the keyboard, which is sent the held
-    /// keys as it is others.
+    /// for an input method that has grabbed the keyboard. That is sent the held keys
+    /// if it is active then, for a text field of what has the focus. Otherwise they
+    /// go to what has the focus themselves.
     ///
     /// The key whose handler calls this is not held. If the handler does not
     /// consume it, it goes where it would have gone without.
@@ -581,11 +583,19 @@ impl Runtime {
             let presses = queue.entries.iter().filter(held).count();
             (queue.earlier_modifiers(), presses)
         };
+        // One that is not active is about to let go of its grab, and does nothing
+        // with what comes until then: the focus that it had has just gone to
+        // `target`.
+        let route = if self.input_method_active() {
+            KeyRoute::Usual
+        } else {
+            KeyRoute::Focused
+        };
         // An input method that grabbed the keyboard meanwhile was told the newest.
         if let Some(earlier) = earlier {
-            self.forward_modifiers(earlier);
+            crate::backend::forward_modifiers(self, earlier, route);
         }
-        self.send_queued_keys();
+        self.send_queued_keys(route);
         // Another keyboard may have become the seat's.
         let last = {
             let queue = self.inner.key_queue.borrow();
@@ -768,9 +778,9 @@ impl Runtime {
         let consumed = handler();
         let step = self.inner.key_queue.borrow_mut().answer(id, consumed);
         if let Some(step) = step {
-            self.forward(step);
+            self.forward(step, KeyRoute::Usual);
         }
-        self.send_queued_keys();
+        self.send_queued_keys(KeyRoute::Usual);
     }
 
     /// The modifiers of the seat's keyboard changed.
@@ -781,31 +791,42 @@ impl Runtime {
         }
     }
 
-    fn send_queued_keys(&self) {
+    fn send_queued_keys(&self, route: KeyRoute) {
         loop {
             // In a statement of its own, for the borrow to end.
             let step = self.inner.key_queue.borrow_mut().next();
             let Some(step) = step else {
                 return;
             };
-            self.forward(step);
+            self.forward(step, route);
         }
     }
 
-    fn forward(&self, step: Step) {
+    fn forward(&self, step: Step, route: KeyRoute) {
         match step {
-            Step::Modifiers(modifiers) => self.forward_modifiers(modifiers),
+            Step::Modifiers(modifiers) => {
+                crate::backend::forward_modifiers(self, modifiers, route);
+            }
             Step::Key {
                 keycode,
                 pressed,
                 time_msec,
                 consumed,
-            } => crate::backend::forward_key(self, keycode, pressed, time_msec, consumed),
+            } => {
+                crate::backend::forward_key(self, keycode, pressed, time_msec, consumed, route);
+            }
         }
     }
 
     fn forward_modifiers(&self, modifiers: ModifierState) {
-        crate::backend::forward_modifiers(self, modifiers);
+        crate::backend::forward_modifiers(self, modifiers, KeyRoute::Usual);
+    }
+
+    /// Whatever modifiers are sent to is another one than before.
+    pub(crate) fn repeat_modifiers(&self) {
+        if let Some(modifiers) = self.current_modifiers() {
+            self.queue_modifiers(modifiers);
+        }
     }
 
     fn seat_keyboard(&self) -> Option<NonNull<sys::wlr_keyboard>> {

@@ -7236,7 +7236,11 @@ unsafe extern "C" fn on_input_method_grab_destroy<S: Handlers>(
             // Drops the registration, unlinking this listener from inside the
             // grab's own destroy emission — the cursor has advanced past it.
             entry.keyboard_grab_destroy = None;
+        } else {
+            return;
         }
+        // Whatever has the focus missed those that the grab was told of.
+        runtime.repeat_modifiers();
     }
 }
 
@@ -12098,16 +12102,29 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
     }
 }
 
-/// Send a key on, to the input method that has grabbed the keyboard or else to
-/// what has the focus. One that the handler `consumed` is only noted.
+/// Where [`forward_key`] and [`forward_modifiers`] send something.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeyRoute {
+    /// To the input method that has grabbed the keyboard, or else to what has the
+    /// focus.
+    Usual,
+    /// To what has the focus, whether there is a grab or not.
+    Focused,
+}
+
+/// Send a key on. One that the handler `consumed` is only noted.
 pub(crate) fn forward_key(
     runtime: &Runtime,
     keycode: u32,
     pressed: bool,
     time_msec: u32,
     consumed: bool,
+    route: KeyRoute,
 ) {
-    let grab = grab_for_key(runtime, keycode, pressed, consumed);
+    let grab = match route {
+        KeyRoute::Usual => grab_for_key(runtime, keycode, pressed, consumed),
+        KeyRoute::Focused => None,
+    };
     let Some(seat) = runtime.seat_ptr().filter(|_| !consumed) else {
         return;
     };
@@ -12138,14 +12155,15 @@ pub(crate) fn forward_key(
 }
 
 /// Send modifiers on, to where [`forward_key`] sends the keys after them.
-pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
+pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState, route: KeyRoute) {
     let Some(seat) = runtime.seat_ptr() else {
         return;
     };
     let modifiers = modifiers.to_raw();
     // SAFETY: as in `forward_key`.
     unsafe {
-        if let Some(grab) = key_receiving_grab(runtime) {
+        let grab = key_receiving_grab(runtime).filter(|_| route == KeyRoute::Usual);
+        if let Some(grab) = grab {
             sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
                 grab.as_ptr(),
                 (&raw const modifiers).cast_mut(),

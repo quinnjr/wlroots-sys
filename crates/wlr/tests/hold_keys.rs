@@ -22,6 +22,9 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, deleg
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_v1,
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -188,6 +191,8 @@ struct Log {
     popup: Option<wl_surface::WlSurface>,
     lines: Vec<String>,
     modifiers: Option<String>,
+    /// The input method's.
+    grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
 }
 
 impl Log {
@@ -300,6 +305,26 @@ impl Client {
         self.log.popup = Some(surface);
     }
 
+    /// Bind an input method that grabs the keyboard, until it is deactivated.
+    fn add_input_method(&mut self) {
+        let qh = self.queue.handle();
+        let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 =
+            self.globals.bind(&qh, 1..=1, ()).expect("input methods");
+        let input_method = manager.get_input_method(&self.seat, &qh, ());
+        self.log.grab = Some(input_method.grab_keyboard(&qh, ()));
+    }
+
+    /// Have a text field in the window, which has the focus.
+    fn add_text_field(&mut self) {
+        let qh = self.queue.handle();
+        let manager: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
+            self.globals.bind(&qh, 1..=1, ()).expect("text inputs");
+        let field = manager.get_text_input(&self.seat, &qh, ());
+        self.sync();
+        field.enable();
+        field.commit();
+    }
+
     /// Upload a keymap, in which `b` is another key if it is `other`.
     fn keymap(&self, keyboard: usize, other: bool) {
         let mut keymap = KEYMAP.to_owned();
@@ -408,6 +433,9 @@ fn with_client(body: impl FnOnce(&mut Client) + Send + 'static) {
     runtime
         .create_input_method_manager(&display)
         .expect("input methods");
+    runtime
+        .create_text_input_manager(&display)
+        .expect("text inputs");
     runtime
         .create_session_lock_manager(&display)
         .expect("session lock");
@@ -820,13 +848,11 @@ fn a_hold_ends_with_a_keyboard_that_it_has_keys_of() {
 }
 
 #[test]
-fn an_input_method_that_grabbed_the_keyboard_gets_the_held_keys() {
+fn an_input_method_that_is_active_gets_the_held_keys() {
     with_client(|client| {
-        let qh = client.queue.handle();
-        let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 =
-            client.globals.bind(&qh, 1..=1, ()).expect("input methods");
-        let input_method = manager.get_input_method(&client.seat, &qh, ());
-        let _grab = input_method.grab_keyboard(&qh, ());
+        client.add_input_method();
+        client.add_text_field();
+        assert!(client.run(|app| app.runtime.input_method_active()));
         client.press(A);
         client.run(|app| app.hold());
         client.told();
@@ -835,11 +861,42 @@ fn an_input_method_that_grabbed_the_keyboard_gets_the_held_keys() {
         client.press(B);
         client.modifiers(0);
         assert_eq!(client.told(), ["im-30", "im^1"]);
-        client.hand_over();
+        let sent = client.run(|app| app.runtime.send_held_keys(app.window.expect("a window")));
+        assert_eq!(sent, Some(1));
         client.release(B);
+        assert_eq!(client.told(), ["im+48", "im^0", "im-48"]);
+    });
+}
+
+/// It is told that it is not active any more as the menu gets the focus, and lets
+/// go of the keyboard for that. That takes it a while.
+#[test]
+fn an_input_method_that_is_no_longer_active_does_not_get_the_held_keys() {
+    with_client(|client| {
+        client.add_input_method();
+        client.add_text_field();
+        client.press(A);
+        client.run(|app| app.hold());
+        assert_eq!(client.told(), ["im^0", "im+30"]);
+        client.tap(B);
+        client.modifiers(1);
+        client.press(C);
+        client.release(A);
+        assert_eq!(client.told(), ["im-30"]);
+        // What changes before it has let go is known after that.
+        client.run(|app| {
+            app.focus_menu();
+            assert_eq!(app.send_to_menu(), Some(2));
+            app.modifiers_now(0);
+        });
+        client.release(C);
+        client.tap(A);
         assert_eq!(
             client.told(),
-            ["leave", "menu []", "^1", "im^1", "im+48", "im^0", "im-48"]
+            [
+                "im off", "leave", "menu []", "^0", "+48", "-48", "^1", "+46", "im^0", "^0", "-46",
+                "+30", "-30"
+            ]
         );
     });
 }
@@ -1082,7 +1139,25 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Log {
     }
 }
 
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_method_v2::Event::Deactivate = event {
+            log.lines.push("im off".into());
+            log.grab.take().expect("a grab").release();
+        }
+    }
+}
+
 delegate_noop!(Log: wl_compositor::WlCompositor);
+delegate_noop!(Log: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(Log: ignore zwp_text_input_v3::ZwpTextInputV3);
 delegate_noop!(Log: wl_shm_pool::WlShmPool);
 delegate_noop!(Log: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Log: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
@@ -1090,7 +1165,6 @@ delegate_noop!(Log: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
 delegate_noop!(Log: zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
 delegate_noop!(Log: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(Log: ignore ext_session_lock_v1::ExtSessionLockV1);
-delegate_noop!(Log: ignore zwp_input_method_v2::ZwpInputMethodV2);
 delegate_noop!(Log: ignore wl_seat::WlSeat);
 delegate_noop!(Log: ignore wl_shm::WlShm);
 delegate_noop!(Log: ignore wl_buffer::WlBuffer);
