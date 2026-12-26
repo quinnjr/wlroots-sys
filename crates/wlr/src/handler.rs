@@ -1340,22 +1340,23 @@ pub trait SeatHandler {
     /// or the matching release never reaches the client and it will believe
     /// the key is still held.
     ///
-    /// # A deferred key is forwarded whatever you return
+    /// Also called for a second press of a key that has not been released, which
+    /// a client with a virtual keyboard may send. That one is not forwarded,
+    /// whatever you return, as `wl_keyboard` has no such thing. Up to 0.20.42 it
+    /// was.
+    ///
+    /// # A key that comes while another handler runs
     ///
     /// Events are queued behind a handler that is already running (see
-    /// [`OutputHandler::frame`]'s own note on deferral, which is the same
-    /// mechanism), and a key that is queued has already had its forwarding
-    /// decided by the time this runs: the library forwards it, because the
-    /// compositor's answer is not known yet and dropping a keystroke is
-    /// worse than sending one. So a binding that happens to fire from a
-    /// deferred key still fires — this method is always called — but the
-    /// client sees the key as well.
+    /// [`OutputHandler::frame`]'s own note on deferral), and so is this one. The
+    /// key waits for your answer all the same, and what is typed after it waits
+    /// behind it. Up to 0.20.42 such a key was forwarded whatever you returned.
     ///
-    /// It is rare, since it needs a key to arrive during a handler, and it
-    /// is not fixable without holding wlroots' emission open across a
-    /// second `&mut Self`. Do not write a binding whose correctness depends
-    /// on the client never seeing the key; treat consumption as an
-    /// optimisation, not a guarantee.
+    /// It is not forwarded if the session is locked before you were asked.
+    ///
+    /// # Keys for something that is not there yet
+    ///
+    /// See [`Runtime::hold_keys`](crate::Runtime::hold_keys).
     fn key(&mut self, event: &KeyEvent<'_>) -> bool {
         let _ = event;
         false

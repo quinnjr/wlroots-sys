@@ -269,6 +269,27 @@ pub struct EventLoop<'d> {
     _display: PhantomData<&'d Display>,
 }
 
+/// The event loop of `display`.
+///
+/// # Safety
+///
+/// `display` must be live.
+pub(crate) unsafe fn event_loop_of(
+    display: *mut sys::wayland_sys::server::wl_display,
+) -> *mut sys::wayland_sys::server::wl_event_loop {
+    use sys::wayland_sys::ffi_dispatch;
+    #[allow(unused_imports)]
+    use sys::wayland_sys::server::*;
+    // SAFETY: the caller guarantees the display.
+    unsafe {
+        ffi_dispatch!(
+            sys::wayland_sys::server::wayland_server_handle(),
+            wl_display_get_event_loop,
+            display
+        )
+    }
+}
+
 impl<'d> EventLoop<'d> {
     pub(crate) fn as_ptr(&self) -> *mut sys::wl_event_loop {
         self.raw.as_ptr()
