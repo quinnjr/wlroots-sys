@@ -29,6 +29,11 @@ cargo test --workspace
 cargo run -p wlr-sys --example headless
 ```
 
+Any wlroots 0.20 works, but 0.20.3 or later is recommended: before it, a
+compositor that offers `zwlr_output_manager_v1` aborts when an output without
+a fixed mode is switched on while one client has known it since before it was
+switched off and another has connected since.
+
 See [`crates/wlr-sys/README.md`](crates/wlr-sys/README.md) for requirements,
 feature flags, and how the crate interoperates with the wayland-rs ecosystem,
 and [`crates/wlr/README.md`](crates/wlr/README.md) for which `wlr` version binds
