@@ -216,6 +216,9 @@ pub(crate) enum Event {
     SceneBufferFrameDone(NodeId, SceneOutputId, std::time::Duration),
 
     Key {
+        /// Its number in the `key_queue`. `None` if no client is told of it.
+        queued: Option<u64>,
+        keycode: u32,
         keysym: u32,
         modifiers_raw: u32,
         pressed: bool,

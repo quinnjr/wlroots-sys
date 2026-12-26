@@ -135,6 +135,9 @@ struct LayerProbe {
     walk_all_resolved: bool,
     destroyed: Option<wlr::LayerSurfaceId>,
     destroy_called: bool,
+    namespace: Option<String>,
+    pid: Option<u32>,
+    security_context: Option<wlr::SecurityContext>,
 }
 
 struct LayerApp {
@@ -173,6 +176,9 @@ impl wlr::ToplevelHandler for LayerApp {
     fn new_layer_surface(&mut self, surface: &wlr::LayerSurface<'_>) {
         self.id = Some(surface.id());
         self.probe.layer_at_new = Some(surface.layer());
+        self.probe.namespace = Some(surface.namespace());
+        self.probe.pid = surface.pid();
+        self.probe.security_context = surface.security_context(&self.runtime);
         // Answering a new layer surface is mandatory and stage-then-flush: the
         // surface is not initialized until its first commit, so this records
         // the size and `on_layer_surface_commit` sends it for real.
@@ -255,6 +261,9 @@ fn run_layer_app(
     runtime
         .create_layer_shell(&display, 4)
         .expect("layer shell");
+    runtime
+        .create_security_context_manager(&display)
+        .expect("security context");
     let socket = display.add_socket_auto().expect("socket");
 
     let mut app = LayerApp::new(&runtime);
@@ -372,6 +381,31 @@ fn a_real_layer_surface_answers_its_operations_and_destroys() {
         events.layer_closed,
         "destroying the layer surface sends the client a closed event"
     );
+}
+
+/// Whose a layer surface is, and what for, is known as soon as it is announced.
+/// One from a sandbox can say the same, and be of the same process, and is told by
+/// its security context.
+#[test]
+fn a_layer_surface_tells_whose_it_is() {
+    for (spawn, app_id) in [
+        (
+            common::client::spawn_layer_surface as fn(&str) -> _,
+            None::<&str>,
+        ),
+        (
+            common::client::spawn_sandboxed_layer_surface,
+            Some("org.wlr.jailed"),
+        ),
+    ] {
+        let (app, _) = run_layer_app(spawn);
+        let probe = app.probe;
+        assert_eq!(probe.namespace.as_deref(), Some("wlr-rs-layer-test"));
+        assert_eq!(probe.pid, Some(std::process::id()));
+        let context = probe.security_context;
+        assert_eq!(context.as_ref().and_then(|it| it.app_id()), app_id);
+        assert_eq!(context.is_some(), app_id.is_some());
+    }
 }
 
 /// What the mapped layer runs observed: walk yields and hit-test outcomes.

@@ -1437,9 +1437,45 @@ pub fn spawn_layer_surface_with_zone(
     socket: &str,
     exclusive_zone: i32,
 ) -> ClientThread<ClientEvents> {
+    spawn_layer_surface_on(socket, exclusive_zone, |stream| stream)
+}
+
+/// As [`spawn_layer_surface`], but by a client in a sandbox, whose app id is
+/// `org.wlr.jailed`.
+pub fn spawn_sandboxed_layer_surface(socket: &str) -> ClientThread<ClientEvents> {
+    spawn_layer_surface_on(socket, 32, |stream| {
+        let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
+        let qh = queue.handle();
+        let manager: wp_security_context_manager_v1::WpSecurityContextManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .expect("bind wp_security_context_manager_v1");
+        let path = crate::common::shm_path_for("layer-sandbox");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("listen");
+        let (close, open) = rustix::pipe::pipe().expect("a pipe");
+        let context = manager.create_listener(listener.as_fd(), close.as_fd(), &qh, ());
+        context.set_app_id("org.wlr.jailed".to_owned());
+        context.commit();
+        queue.roundtrip(&mut state).expect("roundtrip");
+        let inside = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+        let _ = std::fs::remove_file(&path);
+        // The server accepts nobody from it once this is closed.
+        std::mem::forget(open);
+        inside
+    })
+}
+
+/// `enter` gives the connection that the surface is made on, for one to the
+/// server.
+fn spawn_layer_surface_on(
+    socket: &str,
+    exclusive_zone: i32,
+    enter: fn(std::os::unix::net::UnixStream) -> std::os::unix::net::UnixStream,
+) -> ClientThread<ClientEvents> {
     let path = crate::common::isolated_runtime_dir().join(socket);
     let stream = crate::common::connect_socket(&path);
     ClientThread::spawn(&path, move || {
+        let stream = enter(stream);
         let (_conn, globals, mut queue, mut state) = ClientState::fresh(stream);
         let qh = queue.handle();
 

@@ -24,7 +24,7 @@ follows on the same branches, not because they are on crates.io yet.
 The API is held identical across all four, so once they ship, moving between
 them is a version change rather than a code change.
 
-## Compatibility policy, and its two recorded exceptions
+## Compatibility policy, and its three recorded exceptions
 
 Releases within a `wlr` minor line are **additive only**: no published item
 changes name, signature, or trait bounds, and no published item changes what
@@ -86,6 +86,22 @@ with work left to do. Fixing that changed:
   asked now keeps the CPU busy.
 - **Calls that used to abort the process** are refused instead, as listed in
   that release's section.
+
+The caveat above holds here too: `^0.20` picks this up on a plain
+`cargo update`.
+
+**`0.20.43` is the third knowing exception**, once more to what is observed and
+not to any signature. Any program could type and click at the lock screen, write
+into its password field, or follow the rhythm of its keys. Fixing that changed:
+
+- **Virtual keyboards, virtual pointers and input methods** do nothing while the
+  session is locked. A lock screen's own on-screen keyboard needs
+  `SeatHandler::virtual_input_while_locked` for that.
+- **Idle inhibitors** do not count while the session is locked, but for those of
+  the lock screen. Clients of the idle notifier hear of input once in 5 seconds
+  at most meanwhile.
+- **Keys** wait for the answer to the ones before them, as listed in that
+  release's section.
 
 The caveat above holds here too: `^0.20` picks this up on a plain
 `cargo update`.
@@ -544,6 +560,36 @@ buffered-but-unmapped surface at `associate`, and adds a per-surface
 pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
+
+## 0.20.43 — keys held for a menu, and a lock screen that only the user types at
+
+### Changed behaviour
+
+- Virtual keyboards and pointers do nothing while the session is locked. Any program could try passwords with one, or change the keymap that the user's password is read by. To let one, such as a lock screen's own on-screen keyboard, override `SeatHandler::virtual_input_while_locked`. The default lets none.
+- Input methods do not work at the lock screen, and no handler can allow it. A text field there is not told that it has the focus, what an input method commits is dropped, and its popups are not shown. `add_input_popup_in_band` returns `None` for `Band::Lock`, locked or not. After the unlock all is as before.
+- Idle inhibitors do not count while the session is locked, unless they are on a surface of the lock screen. A film behind it kept the screen on.
+- While the session is locked, clients of the idle notifier are told that somebody is there once in 5 seconds at most. With a timeout of a few milliseconds any client saw each key of the password: how many there are, and their rhythm. The first input after the lock is told at once, and so is the first after an output was turned off, so a dark screen wakes. Give a timeout for the lock screen more than 5 seconds. Your own handlers are called for all input. A client that may capture the screen can still see what the lock screen draws for each key: hide `zwlr_screencopy_manager_v1` with `Runtime::set_global_filter` from those that should not.
+- A key that comes while the handler of another one runs waits for the answer of `SeatHandler::key`, and what is typed after it waits as well. It used to be forwarded whatever the handler returned, so a client could get a key that the compositor had consumed. One that is not answered by the time the session is locked is dropped.
+- A second press of a key without a release between is not forwarded, whatever the handler returns. The handler is still called for it.
+
+### New
+
+- `Runtime::hold_keys` holds back what is typed, for a menu that takes a moment to appear. `send_held_keys` hands it to the `KeyboardTarget` that you name (the id of a window, layer surface, popup or X11 window will do), and drops it if that one does not have the keyboard focus. `drop_held_keys` forgets it, and `is_holding_keys` tells whether there is a hold. Shortcuts work meanwhile. A hold ends by itself after the time you give, at most `Runtime::MAX_KEY_HOLD`. The keys are dropped as well when the session is locked, and when the keyboard goes or its keymap changes. An input method that keeps a keyboard grab but is never active gets no more keys after a hand-over.
+- `SeatHandler::virtual_input_while_locked` decides whether a virtual keyboard or pointer counts at the lock screen. It is given a `VirtualInput`: which `VirtualDevice` it is, and the process, user, group and security context of its client.
+- `SeatHandler::session_unlock_requested` can refuse a locker's unlock. The session then stays locked, as after a locker that died: start another one, or the user has no way in. The default accepts, as before.
+- `Runtime::set_global_filter` decides which globals a client sees, by the interface and the client's credentials and security context (`GlobalRequest`, `SecurityContextRef`). Use it to keep what is meant for the desktop from an app in a sandbox. Set it before clients connect.
+- `Runtime::set_cursor_theme` chooses the theme and the size of the cursor's images, before `create_seat` or while running. If there is no such theme, it is the one named `default`. If the theme has cursors but no ordinary pointer, it returns an error and the old one stays.
+- `KeyEvent::keycode` says which key an event is of. `KeyEvent::with_keycode` sets it for tests.
+- `LayerSurface::namespace`, `pid` and `security_context` say what a layer surface is for and whose it is. The documentation of `pid` says what it does not prove.
+
+### Fixed
+
+- When the seat's keyboard went away, the seat was left without one, and what was typed on the others was lost. It now goes to the last of the others.
+- When an input method let go of its keyboard grab, the window with the focus was not told which modifiers are down.
+- An idle inhibitor that went between two runs was counted for ever.
+- A seat that was created after `destroy_seat` had no cursor to be seen, and the cursor theme of the one before was never freed.
+
+No public signatures changed.
 
 ## 0.20.42 — another renderer while running, and X11 events that got stuck
 

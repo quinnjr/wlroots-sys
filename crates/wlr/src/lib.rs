@@ -100,9 +100,11 @@ mod ext_workspace;
 mod fixes;
 mod foreign_toplevel;
 mod geom;
+mod global_filter;
 mod handler;
 mod id;
 mod interest;
+mod key_queue;
 mod layer;
 mod log;
 mod output;
@@ -124,6 +126,7 @@ mod tearing;
 #[cfg(test)]
 mod test_support;
 mod toplevel;
+mod virtual_input;
 mod xdg_activation;
 mod xdg_dialog;
 mod xdg_foreign;
@@ -149,11 +152,13 @@ pub use ext_workspace::{
 };
 pub use foreign_toplevel::{ForeignToplevelHandle, ForeignToplevelId, ForeignToplevelState};
 pub use geom::{Box2D, FBox, Subpixel, Transform};
+pub use global_filter::{GlobalRequest, SecurityContextRef};
 pub use handler::{
     AppliedHead, FdHandler, Handlers, LoopHandler, OutputHandler, SeatHandler, ToplevelHandler,
 };
 pub use id::{OutputId, SourceId};
 pub use interest::{Interest, Readiness};
+pub use key_queue::KeyboardTarget;
 pub use layer::{Anchor, Layer, LayerMargin, LayerSurface, LayerSurfaceId};
 pub use log::{LogLevel, init_logging, log_verbosity};
 pub use output::{
@@ -205,6 +210,7 @@ pub use subsurface::SubsurfaceParentState;
 pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
 pub use tearing::{TearingControl, TearingHint};
 pub use toplevel::{Edges, Toplevel, ToplevelId, ToplevelRequested, ToplevelState, WmCapabilities};
+pub use virtual_input::{VirtualDevice, VirtualInput};
 pub use xdg_activation::ActivationTokenHandle;
 pub use xdg_dialog::Dialog;
 pub use xdg_foreign::{ForeignExportInfo, ForeignExported};

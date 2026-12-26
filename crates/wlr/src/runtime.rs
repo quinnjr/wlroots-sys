@@ -271,6 +271,9 @@ pub(crate) struct InputMethodEntry {
     /// `Some`, physical key and modifier events are forwarded to the grab instead
     /// of the seat's keyboard, after the compositor's keybinding dispatch.
     pub(crate) keyboard_grab: Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>>,
+    /// Held keys went past this grab, as the input method was not active, and what
+    /// is typed after them does too. Until it is active again, or grabs again.
+    pub(crate) is_grab_bypassed: bool,
     /// The registration for the active keyboard grab's `destroy` signal, held
     /// only while a grab is bound (`Some` iff `keyboard_grab` is `Some`).
     ///
@@ -859,6 +862,7 @@ pub(crate) struct KeyboardEntry {
 /// run's input entry) is reachable — never the virtual keyboard itself.
 pub(crate) struct VirtualKeyboardEntry {
     pub(crate) keyboard: NonNull<sys::wlr_keyboard>,
+    pub(crate) source: crate::virtual_input::VirtualSource,
 }
 
 /// One tracked `wlr_virtual_pointer_v1`: the embedded `wlr_pointer` its
@@ -866,6 +870,8 @@ pub(crate) struct VirtualKeyboardEntry {
 /// [`VirtualKeyboardEntry`].
 pub(crate) struct VirtualPointerEntry {
     pub(crate) pointer: NonNull<sys::wlr_pointer>,
+    pub(crate) source: crate::virtual_input::VirtualSource,
+    pub(crate) buttons: RefCell<crate::virtual_input::VirtualButtons>,
 }
 
 /// One tracked `wlr_transient_seat_v1` seat request.
@@ -1361,12 +1367,18 @@ impl EnteredTextInput {
         Some(raw)
     }
 
-    /// Send `enter` for the incoming focus surface.
+    /// Send `enter` for the incoming focus surface. While the session is locked
+    /// that is a lock screen's, and nothing is sent: an input method would read
+    /// what is typed there, and could write it. After the unlock the focus goes to
+    /// another surface.
     ///
     /// # Safety
     ///
     /// `surface` must be a live, non-null `wlr_surface`.
     pub(crate) unsafe fn send_enter(&self, surface: *mut sys::wlr_surface) {
+        if self.runtime.is_session_locked() {
+            return;
+        }
         let Some(raw) = self.raw() else {
             return;
         };
@@ -2614,6 +2626,11 @@ pub(crate) struct RuntimeInner {
     /// [`Runtime::forget_virtual_pointers_for_pointer`]).
     pub(crate) virtual_pointers: RefCell<HashMap<usize, VirtualPointerEntry>>,
 
+    /// What the seat could do for a virtual device alone that went while the
+    /// session was locked. It still can until that ends: a client has no say in
+    /// what the lock screen has.
+    pub(crate) kept_capabilities: std::cell::Cell<u32>,
+
     /// The `wp_transient_seat_manager_v1` global, once created — lets a
     /// client ask for a seat of its own (per-test seat isolation in a
     /// harness, e.g.), which the compositor answers with
@@ -2893,12 +2910,10 @@ pub(crate) struct RuntimeInner {
     /// `extern "C"` frames that must not be able to fail on a borrow.
     pub(crate) pointer_grab: std::cell::Cell<Option<PointerGrab>>,
 
-    /// The number of currently live `wlr_idle_inhibitor_v1` objects, tracked
-    /// so [`Runtime::refresh_idle_inhibited`] knows whether to gate the idle
-    /// notifier. `backend.rs`'s `on_new_idle_inhibitor`/
-    /// `on_idle_inhibitor_destroy` are the only writers, incrementing and
-    /// (saturating) decrementing respectively.
-    pub(crate) idle_inhibitors: std::cell::Cell<usize>,
+    /// The surface of each idle inhibitor there is, with the listener that takes it
+    /// out. The surface is live, as the inhibitor goes with it.
+    pub(crate) idle_inhibitors:
+        RefCell<Vec<(NonNull<sys::wlr_surface>, crate::backend::Registration)>>,
 
     /// The `ext_session_lock_manager_v1` global, once created — lets a locker
     /// (e.g. a lock screen) lock the session. `Option`, same rationale as the
@@ -3097,6 +3112,10 @@ pub(crate) struct RuntimeInner {
     /// Where a tablet tool was last, in the layout.
     pub(crate) tablet_tool_at: std::cell::Cell<Option<(f64, f64)>>,
 
+    /// When clients were last told that somebody is there while the session is
+    /// locked. `None` if the next input is to be told of at once.
+    pub(crate) locked_activity_told: std::cell::Cell<Option<std::time::Instant>>,
+
     /// Whether a grab ended that the handler was not told of yet.
     pub(crate) grab_end_due: std::cell::Cell<bool>,
 
@@ -3221,6 +3240,8 @@ pub(crate) struct RuntimeInner {
     /// The seat, once [`Runtime::create_seat`] has run. `None` for a
     /// consumer that only wants a scene and never takes input.
     pub(crate) seat: RefCell<Option<NonNull<sys::wlr_seat>>>,
+    /// Keys that no client was told of yet.
+    pub(crate) key_queue: RefCell<crate::key_queue::KeyQueue>,
     /// The cursor, created alongside the seat and attached to this runtime's
     /// output layout. `None` exactly when `seat` is.
     pub(crate) cursor: RefCell<Option<NonNull<sys::wlr_cursor>>>,
@@ -3232,6 +3253,8 @@ pub(crate) struct RuntimeInner {
     /// The xcursor theme manager, created alongside the seat. `None` exactly
     /// when `seat` is.
     pub(crate) xcursor: RefCell<Option<NonNull<sys::wlr_xcursor_manager>>>,
+    /// What [`Runtime::set_cursor_theme`] was last given.
+    pub(crate) cursor_theme: RefCell<(Option<std::ffi::CString>, u32)>,
     /// Whether [`Runtime::create_seat`] has already asked the xcursor
     /// manager to load its theme at the default scale — done once, lazily,
     /// on the first pointer event rather than eagerly in `create_seat`,
@@ -3548,45 +3571,53 @@ pub(crate) struct KnownOutput {
     frame: std::cell::Cell<LockedFrame>,
     /// Has it asked for another frame, while the session is locked and it has
     /// not presented one of that.
-    retry: std::cell::OnceCell<RetryTimer>,
+    retry: std::cell::OnceCell<LoopTimer>,
 }
+
+/// How often clients are told at most that somebody is there while the session is
+/// locked: too seldom to tell of the keys of a password.
+const LOCKED_ACTIVITY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long to wait for a frame of the locked scene to be presented before
 /// asking for another one, in milliseconds.
 const LOCKED_FRAME_RETRY: std::ffi::c_int = 100;
 
-/// A timer on an output's event loop. Destroyed with the output, and so before
-/// the loop, at whose end wlroots destroys the backend.
-struct RetryTimer(NonNull<sys::wayland_sys::server::wl_event_source>);
+/// A timer on an event loop, for something that ends before the loop does.
+pub(crate) struct LoopTimer(NonNull<sys::wayland_sys::server::wl_event_source>);
 
-impl RetryTimer {
+impl LoopTimer {
     /// `None` without a loop, or without memory.
     ///
     /// # Safety
     ///
-    /// `output` must be live, and one of `inner`'s, which must own the timer.
-    unsafe fn new(output: NonNull<sys::wlr_output>, inner: *const RuntimeInner) -> Option<Self> {
+    /// `event_loop` must be null or live, for as long as the timer is, and
+    /// `overdue` sound to call with `inner` until then.
+    pub(crate) unsafe fn new(
+        event_loop: *mut sys::wayland_sys::server::wl_event_loop,
+        overdue: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
+        inner: *const RuntimeInner,
+    ) -> Option<Self> {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
         use sys::wayland_sys::server::*;
-        // SAFETY: a live output's loop is live.
+        if event_loop.is_null() {
+            return None;
+        }
+        // SAFETY: the caller guarantees the loop.
         let source = unsafe {
-            let event_loop = (*output.as_ptr()).event_loop;
-            if event_loop.is_null() {
-                return None;
-            }
             ffi_dispatch!(
                 sys::wayland_sys::server::wayland_server_handle(),
                 wl_event_loop_add_timer,
-                event_loop.cast(),
-                on_locked_frame_overdue,
+                event_loop,
+                overdue,
                 inner.cast_mut().cast()
             )
         };
         NonNull::new(source).map(Self)
     }
 
-    fn arm(&self) {
+    /// Have it call once, in so many milliseconds. Never for 0.
+    pub(crate) fn arm(&self, milliseconds: std::ffi::c_int) {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
         use sys::wayland_sys::server::*;
@@ -3596,13 +3627,13 @@ impl RetryTimer {
                 sys::wayland_sys::server::wayland_server_handle(),
                 wl_event_source_timer_update,
                 self.0.as_ptr(),
-                LOCKED_FRAME_RETRY
+                milliseconds
             );
         }
     }
 }
 
-impl Drop for RetryTimer {
+impl Drop for LoopTimer {
     fn drop(&mut self) {
         use sys::wayland_sys::ffi_dispatch;
         #[allow(unused_imports)]
@@ -4105,6 +4136,13 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// For [`from_inner`](Runtime::from_inner), by what `inner` owns.
+    pub(crate) fn inner_ptr(&self) -> *const RuntimeInner {
+        Rc::as_ptr(&self.inner)
+    }
+}
+
 impl RuntimeInner {
     /// Forget one pending transient-seat request by its address, whatever the
     /// generation, or nothing if there is none: its client's object is going.
@@ -4325,6 +4363,7 @@ impl Runtime {
                 virtual_pointer_manager: RefCell::new(None),
                 virtual_keyboards: RefCell::new(HashMap::new()),
                 virtual_pointers: RefCell::new(HashMap::new()),
+                kept_capabilities: std::cell::Cell::new(0),
                 transient_seat_manager: RefCell::new(None),
                 transient_seats: RefCell::new(HashMap::new()),
                 transient_seat_gen: std::cell::Cell::new(0),
@@ -4361,7 +4400,7 @@ impl Runtime {
                 pointer_grab: std::cell::Cell::new(None),
                 idle_notifier: RefCell::new(None),
                 idle_inhibit_manager: RefCell::new(None),
-                idle_inhibitors: std::cell::Cell::new(0),
+                idle_inhibitors: RefCell::new(Vec::new()),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
                 security_context_manager_alive: std::cell::Cell::new(false),
@@ -4392,6 +4431,7 @@ impl Runtime {
                 focus_before_popup: std::cell::Cell::new(None),
                 popups_with_grab: RefCell::new(HashSet::new()),
                 grab_end_due: std::cell::Cell::new(false),
+                locked_activity_told: std::cell::Cell::new(None),
                 tablet_tool_at: std::cell::Cell::new(None),
                 gestures: std::cell::Cell::new([None; 3]),
                 session_locked_sent: std::cell::Cell::new(false),
@@ -4406,10 +4446,12 @@ impl Runtime {
                 layer_surfaces: RefCell::new(HashMap::new()),
                 tree_to_toplevel: RefCell::new(HashMap::new()),
                 seat: RefCell::new(None),
+                key_queue: RefCell::default(),
                 cursor: RefCell::new(None),
                 cursor_has_layout: std::cell::Cell::new(false),
                 cursor_told_at: std::cell::Cell::new((0.0, 0.0)),
                 xcursor: RefCell::new(None),
+                cursor_theme: RefCell::new((None, 24)),
                 cursor_image_loaded: std::cell::Cell::new(false),
                 named_cursor: std::cell::Cell::new(None),
                 applied_cursor: std::cell::Cell::new(None),
@@ -8760,6 +8802,10 @@ impl Runtime {
     /// A text input ends with the
     /// [`Backend::run_all`](crate::Backend::run_all) that it was made in: what
     /// the client does with it later is not heard, and it has to make a new one.
+    ///
+    /// Input methods do not work at the lock screen: no text input is entered while
+    /// the session is locked, not even one of the locker, and what it asks for is
+    /// not passed on.
     pub fn create_text_input_manager(&self, display: &Display) -> Result<()> {
         if self.inner.text_input_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -8783,6 +8829,11 @@ impl Runtime {
     /// returns, the keys that its grab holds are released, it is deactivated,
     /// and it is sent `unavailable`; the client has to make a new one. The
     /// handler is not told, as its run is over.
+    ///
+    /// Nor do they work at the lock screen. While the session is locked an input
+    /// method is told of no text input and of no key, what it commits is dropped,
+    /// and its popups are not shown. For another way to type a password there, see
+    /// [`SeatHandler::virtual_input_while_locked`](crate::SeatHandler::virtual_input_while_locked).
     pub fn create_input_method_manager(&self, display: &Display) -> Result<()> {
         if self.inner.input_method_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -9034,10 +9085,12 @@ impl Runtime {
     /// (the node is `NodeOrigin::Owned`, like every other node this API
     /// creates). The [`NodeId`] is also stored back on the popup's entry so a
     /// later reposition can find it. Popups belong in [`Band::Top`] per the
-    /// relay plan, but any band is accepted.
+    /// relay plan, but any band is accepted other than [`Band::Lock`]: no input
+    /// method gets to show something on the lock screen. In the others it is hidden
+    /// for as long as the session is locked.
     ///
-    /// `None` if this runtime has no popup under `popup`, if the popup has no
-    /// surface yet (both via `input_popup_surface`), before
+    /// `None` for [`Band::Lock`], if this runtime has no popup under `popup`, if the
+    /// popup has no surface yet (both via `input_popup_surface`), before
     /// [`init_graphics`](Runtime::init_graphics) has run, if wlroots refuses
     /// the node, or — the one retryable case — while a
     /// [`with_node`](Runtime::with_node) borrow or a
@@ -9055,7 +9108,7 @@ impl Runtime {
         // `add_rect_in_band`'s own comment for the full argument: inserting a
         // node mid-walk rewires the tail wlroots' `wl_list_for_each` cursor is
         // about to reach.
-        if self.scene_is_being_walked() {
+        if band == Band::Lock || self.scene_is_being_walked() {
             return None;
         }
         let surface = self.input_popup_surface(popup)?;
@@ -10132,6 +10185,18 @@ impl Runtime {
     /// `ext_idle_notification_v1` to be told when the seat has been idle for a
     /// timeout; this crate feeds it input activity from the seat handlers, and
     /// wlroots drives the client-facing timers. Errors if called twice.
+    ///
+    /// While the session is locked, clients are told that somebody is there once in
+    /// 5 seconds at most, since 0.20.43. Any client may ask for a timeout of a few
+    /// milliseconds, and would see each key of the password otherwise: how many there
+    /// are, and their rhythm. The first input after the lock is told at once, and so
+    /// is the first after an output was turned off, so a dark screen wakes. The time
+    /// until someone is idle can begin up to 5 seconds early meanwhile, so a timeout
+    /// for the lock screen should be longer than that. If something dims the screen
+    /// with the output on, and does so sooner, the first input may not end that.
+    ///
+    /// Your own handlers, such as [`SeatHandler::key`](crate::SeatHandler::key), are
+    /// called for all input as ever.
     pub fn create_idle_notifier(&self, display: &Display) -> Result<()> {
         if self.inner.idle_notifier.borrow().is_some() {
             return Err(Error::Operation(
@@ -10159,7 +10224,8 @@ impl Runtime {
     /// for it.
     ///
     /// While the session is locked, it ends any popup or drag grab as well: a
-    /// client can start one at any time, and the input is the lock screen's.
+    /// client can start one at any time, and the input is the lock screen's. And
+    /// it tells of no more than one input in [`LOCKED_ACTIVITY`].
     pub(crate) fn notify_seat_activity(&self) {
         if self.is_session_locked() {
             self.end_explicit_grabs();
@@ -10167,18 +10233,30 @@ impl Runtime {
         let (Some(notifier), Some(seat)) = (self.idle_notifier(), self.seat_ptr()) else {
             return;
         };
+        if self.is_session_locked() {
+            let told = &self.inner.locked_activity_told;
+            if told.get().is_some_and(|at| at.elapsed() < LOCKED_ACTIVITY) {
+                return;
+            }
+            told.set(Some(std::time::Instant::now()));
+        }
         // SAFETY: `notifier` is display-owned and lives as long as this
         // runtime; `seat` was created by `create_seat` and lives as long as
         // this runtime.
         unsafe { sys::wlr_idle_notifier_v1_notify_activity(notifier.as_ptr(), seat.as_ptr()) };
     }
 
-    /// Create the `zwp_idle_inhibit_manager_v1` global. A client (e.g. a
-    /// video player) can bind it to inhibit idling for as long as one of its
-    /// surfaces is visible; `backend.rs`'s `on_new_idle_inhibitor`/
-    /// `on_idle_inhibitor_destroy` track how many inhibitors are currently
-    /// live and re-gate [`create_idle_notifier`](Runtime::create_idle_notifier)'s
-    /// notifier accordingly. Errors if called twice.
+    /// Create the `zwp_idle_inhibit_manager_v1` global. With it a client, e.g. a
+    /// video player, keeps those that
+    /// [`create_idle_notifier`](Runtime::create_idle_notifier) is for from taking
+    /// the session for idle. Errors if called twice.
+    ///
+    /// Each inhibitor counts for as long as it is there, whether its surface can be
+    /// seen or not. But while the session is locked only those of the lock screen
+    /// count, since 0.20.43: nothing else can be seen then, for which the protocol
+    /// has an inhibitor do nothing. The others count again after the unlock. As
+    /// either changes whether the session can be idle, the time until it is begins
+    /// anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10199,15 +10277,29 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
-    /// Gate the idle notifier on whether any idle inhibitor is currently
-    /// live. Called from `backend.rs` every time `idle_inhibitors` changes —
-    /// on a new inhibitor and on one being destroyed. A no-op with no idle
-    /// notifier (a consumer that never calls
-    /// [`create_idle_notifier`](Runtime::create_idle_notifier) pays nothing
-    /// for it), regardless of whether an idle-inhibit manager exists.
+    /// Whether `surface` is one of the active lock's, or on one.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live.
+    unsafe fn is_of_lock_screen(&self, surface: NonNull<sys::wlr_surface>) -> bool {
+        // SAFETY: the caller's.
+        let root = unsafe { sys::wlr_surface_get_root_surface(surface.as_ptr()) };
+        let surfaces = self.inner.lock_surfaces.borrow();
+        surfaces.iter().any(|entry| entry.surface.as_ptr() == root)
+    }
+
+    /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
+    /// another one or one less, and when others count. wlroots begins the time until
+    /// someone is idle anew if that changes something, and only then.
     pub(crate) fn refresh_idle_inhibited(&self) {
         if let Some(notifier) = self.idle_notifier() {
-            let inhibited = self.inner.idle_inhibitors.get() > 0;
+            let inhibitors = self.inner.idle_inhibitors.borrow();
+            let inhibited = inhibitors.iter().any(|(surface, _)| {
+                // SAFETY: the surface is live. This only reads it and its role.
+                !self.is_session_locked() || unsafe { self.is_of_lock_screen(*surface) }
+            });
+            drop(inhibitors);
             // SAFETY: `notifier` is display-owned and lives as long as this
             // runtime.
             unsafe { sys::wlr_idle_notifier_v1_set_inhibited(notifier.as_ptr(), inhibited) };
@@ -11024,24 +11116,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -11722,12 +11797,16 @@ impl Runtime {
         lock: NonNull<sys::wlr_session_lock_v1>,
         watch: [crate::backend::Registration; 2],
     ) {
+        // They were typed for something else than the locker.
+        self.drop_queued_keys();
         self.inner.session_locked.set(true);
         self.inner.session_locked_sent.set(false);
+        self.inner.locked_activity_told.set(None);
         *self.inner.session_lock.borrow_mut() = Some(SessionLockEntry {
             raw: lock,
             _watch: watch,
         });
+        self.refresh_idle_inhibited();
         // No normal client keeps keyboard focus across a lock. A popup or drag
         // grab would: it drops the clear below, and the lock surface's enter.
         self.end_explicit_grabs();
@@ -11841,6 +11920,8 @@ impl Runtime {
     pub(crate) fn record_lock_surface(&self, entry: LockSurfaceEntry) {
         self.inner.lock_surfaces.borrow_mut().push(entry);
         self.arrange_lock_surfaces();
+        // The surface may have had one before it was this.
+        self.refresh_idle_inhibited();
         self.focus_a_lock_surface();
     }
 
@@ -12057,14 +12138,18 @@ impl Runtime {
             return false;
         }
         if known.retry.get().is_none() {
-            // SAFETY: the output is live and this runtime's, as is its entry.
-            let timer = unsafe { RetryTimer::new(output, Rc::as_ptr(&self.inner)) };
+            // SAFETY: the output is live and this runtime's, as is its entry, which
+            // goes with it. wlroots destroys the backend at the end of the loop.
+            let timer = unsafe {
+                let event_loop = (*output.as_ptr()).event_loop.cast();
+                LoopTimer::new(event_loop, on_locked_frame_overdue, self.inner_ptr())
+            };
             if let Some(timer) = timer {
                 let _ = known.retry.set(timer);
             }
         }
         if let Some(retry) = known.retry.get() {
-            retry.arm();
+            retry.arm(LOCKED_FRAME_RETRY);
         }
         true
     }
@@ -12140,6 +12225,8 @@ impl Runtime {
         // A locker *dying* never reaches here (`forget_session_lock` keeps the
         // session locked), so the desktop correctly stays hidden after a crash.
         self.show_desktop();
+        self.readmit_virtual_input();
+        self.refresh_idle_inhibited();
     }
 
     /// Give the keyboard focus to a lock surface's underlying `wlr_surface`.
@@ -12169,24 +12256,7 @@ impl Runtime {
             }
             // A client can still start a grab while the session is locked.
             self.end_explicit_grabs();
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
     }
 
@@ -12211,11 +12281,17 @@ impl Runtime {
         // emission; `keyboard` is its inline first field, so borrowing it
         // borrows the live object. Only the address is stored, never read.
         let keyboard = unsafe { NonNull::new_unchecked(&raw mut (*vk.as_ptr()).keyboard) };
+        let id = VirtualKeyboardId(key);
+        let device = crate::VirtualDevice::Keyboard(id);
+        // SAFETY: as above, and it is of a live resource.
+        let source = unsafe {
+            crate::virtual_input::VirtualSource::of(self, (*vk.as_ptr()).resource, device)
+        };
         self.inner
             .virtual_keyboards
             .borrow_mut()
-            .insert(key, VirtualKeyboardEntry { keyboard });
-        VirtualKeyboardId(key)
+            .insert(key, VirtualKeyboardEntry { keyboard, source });
+        id
     }
 
     /// The [`VirtualKeyboardId`] for a live `wlr_virtual_keyboard_v1` this
@@ -12291,6 +12367,14 @@ impl Runtime {
         self.inner.virtual_keyboards.borrow().len()
     }
 
+    /// Debug accessor: the keyboards of the tracked virtual keyboards, for tests
+    /// to have one send a key at a time of their choice.
+    #[doc(hidden)]
+    pub fn rt_debug_virtual_keyboards(&self) -> Vec<NonNull<sys::wlr_keyboard>> {
+        let entries = self.inner.virtual_keyboards.borrow();
+        entries.values().map(|entry| entry.keyboard).collect()
+    }
+
     /// Record a virtual pointer the manager announced, and hand back its
     /// stable [`VirtualPointerId`]. Same creation = data discipline as
     /// [`Runtime::record_virtual_keyboard`].
@@ -12302,11 +12386,22 @@ impl Runtime {
         // SAFETY: as for `record_virtual_keyboard` — `pointer` is the live
         // object's inline field; only the address is stored, never read.
         let pointer = unsafe { NonNull::new_unchecked(&raw mut (*vp.as_ptr()).pointer) };
-        self.inner
-            .virtual_pointers
-            .borrow_mut()
-            .insert(key, VirtualPointerEntry { pointer });
-        VirtualPointerId(key)
+        let id = VirtualPointerId(key);
+        let device = crate::VirtualDevice::Pointer(id);
+        // SAFETY: as above, and it is of a live resource.
+        let source = unsafe {
+            crate::virtual_input::VirtualSource::of(self, (*vp.as_ptr()).resource, device)
+        };
+        let buttons = RefCell::default();
+        self.inner.virtual_pointers.borrow_mut().insert(
+            key,
+            VirtualPointerEntry {
+                pointer,
+                source,
+                buttons,
+            },
+        );
+        id
     }
 
     /// The [`VirtualPointerId`] for a live `wlr_virtual_pointer_v1` this
@@ -12820,6 +12915,7 @@ impl Runtime {
     /// the next run lets another client have its place.
     pub(crate) fn forget_run_objects(&self) {
         self.inner.run_takes_locks.set(false);
+        self.set_keys_running(false);
         if let Some(constraint) = self.inner.active_constraint.take() {
             // SAFETY: live, as its destroy listener, which is still linked,
             // takes it from the cell first. This may destroy a one-shot one.
@@ -14407,24 +14503,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -14532,9 +14611,16 @@ impl Runtime {
                 sys::wlr_cursor_attach_output_layout(cursor.as_ptr(), layout.as_ptr());
             }
 
-            let xcursor = sys::wlr_xcursor_manager_create(std::ptr::null(), 24);
-            let xcursor =
-                NonNull::new(xcursor).ok_or(Error::Create("wlr_xcursor_manager_create"))?;
+            let (theme, size) = &*self.inner.cursor_theme.borrow();
+            // Without a name it is only read once a pointer moves.
+            let xcursor = match theme.as_deref() {
+                Some(name) => Self::load_cursor_theme(Some(name), *size).ok(),
+                None => None,
+            };
+            let xcursor = match xcursor {
+                Some(xcursor) => xcursor,
+                None => Self::create_xcursor_manager(None, *size)?,
+            };
 
             *self.inner.seat.borrow_mut() = Some(seat);
             *self.inner.cursor.borrow_mut() = Some(cursor);
@@ -14615,24 +14701,7 @@ impl Runtime {
             // Relay text-input enter/leave off the focus change (decision #4),
             // before the seat notify so the outgoing surface is still current.
             self.relay_keyboard_focus(surface);
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_notify_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_notify_enter);
         }
         Some(())
     }
@@ -14721,26 +14790,9 @@ impl Runtime {
             // keyboard with nobody.
             self.record_input_client(surface);
             self.inner.focus_before_popup.set(Some(before));
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
             // Not `wlr_seat_keyboard_notify_enter`: the popup's own grab
             // swallows that one.
-            if kb.is_null() {
-                sys::wlr_seat_keyboard_enter(
-                    seat.as_ptr(),
-                    surface,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                );
-            } else {
-                sys::wlr_seat_keyboard_enter(
-                    seat.as_ptr(),
-                    surface,
-                    (*kb).keycodes.as_ptr(),
-                    (*kb).num_keycodes,
-                    &raw mut (*kb).modifiers,
-                );
-            }
+            self.enter_keyboard(seat, surface, sys::wlr_seat_keyboard_enter);
         }
         Some(())
     }
@@ -15529,6 +15581,108 @@ impl Runtime {
         self.apply_cursor(named);
     }
 
+    /// Have the cursor's images from the xcursor theme `name`, or the one named
+    /// `default` for `None`, at `size` pixels for an output of scale 1. Before
+    /// the first call, it is `None` at 24.
+    ///
+    /// The image that is shown changes at once, and a shape that a client named
+    /// stays named. Images set through [`crate::OutputCursor`] are not touched,
+    /// and neither are clients that draw their own cursor: tell them by other
+    /// means. The pointer that Xwayland itself shows, over X11 windows that set
+    /// none, does not change either. The theme is read anew by each call, also if
+    /// it is the same one.
+    ///
+    /// Before [`Runtime::create_seat`] nothing is read. The theme is used from
+    /// then on, as if it was set right after.
+    ///
+    /// wlroots reads the theme on this thread, with all its files. If there is no
+    /// cursor at all in `name` and what it inherits, the theme is `default`. If
+    /// there is none in that either, the images are the few that wlroots has built
+    /// in, which have only one size.
+    ///
+    /// Added in 0.20.43.
+    ///
+    /// # Errors
+    ///
+    /// If `name` has a NUL, `size` is 0 or more than 1024, or the theme has
+    /// cursors, but not the ordinary pointer, which would leave none to be seen.
+    /// Then all stays as it was. With no seat yet, that last one is not known: the
+    /// seat then has `default`.
+    pub fn set_cursor_theme(&self, name: Option<&str>, size: u32) -> Result<()> {
+        let name = name
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|_| Error::Operation("Runtime::set_cursor_theme name contains a NUL"))?;
+        if !(1..=1024).contains(&size) {
+            return Err(Error::Operation("Runtime::set_cursor_theme size"));
+        }
+        if self.cursor_ptr().is_some() {
+            let new = Self::load_cursor_theme(name.as_deref(), size)?;
+            let old = self.inner.xcursor.replace(Some(new));
+            self.inner.cursor_image_loaded.set(true);
+            if let Some(shape) = self.inner.applied_cursor.take() {
+                self.apply_cursor(shape);
+            }
+            if let Some(old) = old {
+                // SAFETY: it was this runtime's own. Only the cursor had it, and
+                // only while an image of it was applied, which the one of the new
+                // manager has just replaced.
+                unsafe { sys::wlr_xcursor_manager_destroy(old.as_ptr()) };
+            }
+        }
+        *self.inner.cursor_theme.borrow_mut() = (name, size);
+        Ok(())
+    }
+
+    /// A manager with the theme `name` loaded, or else `default`, in which there
+    /// is an ordinary pointer.
+    fn load_cursor_theme(
+        name: Option<&std::ffi::CStr>,
+        size: u32,
+    ) -> Result<NonNull<sys::wlr_xcursor_manager>> {
+        let manager = Self::create_xcursor_manager(name, size)?;
+        // SAFETY: `manager` is live and nobody else has it. Loaded once, it has
+        // one theme, whose link is in its list. The names are NUL-terminated.
+        let (is_there, is_usable) = unsafe {
+            if sys::wlr_xcursor_manager_load(manager.as_ptr(), 1.0) {
+                let link = (*manager.as_ptr()).scaled_themes.next;
+                let offset = std::mem::offset_of!(sys::wlr_xcursor_manager_theme, link);
+                let theme = link
+                    .byte_sub(offset)
+                    .cast::<sys::wlr_xcursor_manager_theme>();
+                // wlroots calls what it has built in `default`, whatever it was
+                // asked for.
+                let loaded = std::ffi::CStr::from_ptr((*(*theme).theme).name);
+                let is_usable = [c"left_ptr", c"default"].iter().any(|name| {
+                    !sys::wlr_xcursor_manager_get_xcursor(manager.as_ptr(), name.as_ptr(), 1.0)
+                        .is_null()
+                });
+                (name.is_none_or(|name| name == loaded), is_usable)
+            } else {
+                (true, false)
+            }
+        };
+        if is_there && is_usable {
+            return Ok(manager);
+        }
+        // SAFETY: as above, and it goes out of use here.
+        unsafe { sys::wlr_xcursor_manager_destroy(manager.as_ptr()) };
+        if is_there {
+            return Err(Error::Operation("Runtime::set_cursor_theme has no pointer"));
+        }
+        Self::load_cursor_theme(None, size)
+    }
+
+    fn create_xcursor_manager(
+        name: Option<&std::ffi::CStr>,
+        size: u32,
+    ) -> Result<NonNull<sys::wlr_xcursor_manager>> {
+        let name = name.map_or(std::ptr::null(), std::ffi::CStr::as_ptr);
+        // SAFETY: null or a NUL-terminated string, which wlroots copies.
+        let manager = unsafe { sys::wlr_xcursor_manager_create(name, size) };
+        NonNull::new(manager).ok_or(Error::Create("wlr_xcursor_manager_create"))
+    }
+
     /// The shape a `cursor-shape-v1` client named through
     /// [`Runtime::set_cursor_shape`] and that is still in force, or `None`
     /// when the cursor is showing the default `left_ptr` image.
@@ -15776,7 +15930,10 @@ impl Runtime {
     /// Whether this runtime currently has a live keyboard. Used to decide
     /// whether the seat should advertise the keyboard capability.
     pub(crate) fn has_keyboard(&self) -> bool {
-        !self.inner.keyboards.borrow().is_empty()
+        let keyboards = self.inner.keyboards.borrow();
+        keyboards
+            .iter()
+            .any(|it| self.keyboard_is_announced(it.raw))
     }
 
     /// Record a pointer the backend announced, for
@@ -15800,7 +15957,8 @@ impl Runtime {
     /// of gating on: a seat with no pointer attached was still telling
     /// clients it had one.
     pub(crate) fn has_pointer(&self) -> bool {
-        !self.inner.pointers.borrow().is_empty()
+        let pointers = self.inner.pointers.borrow();
+        pointers.iter().any(|it| self.pointer_is_announced(*it))
     }
 
     /// Record a touch device the backend announced, for
@@ -16046,9 +16204,8 @@ impl Runtime {
     /// devices live on (they are backend-owned): wlroots detaches them as
     /// part of the cursor destroy, and this crate's device vectors keep
     /// counting them, so a seat recreated afterwards re-resolves its
-    /// capabilities on the next device change. The xcursor manager object is
-    /// inert data with no listeners and is freed with the display; it is
-    /// left standing.
+    /// capabilities on the next device change. The xcursor manager goes too:
+    /// the next seat has its own, of the theme that was set last.
     pub fn destroy_seat(&self) -> bool {
         let Some(seat) = self.seat_ptr() else {
             return false;
@@ -16073,6 +16230,15 @@ impl Runtime {
             // no run holding listeners into it.
             unsafe { sys::wlr_cursor_destroy(cursor.as_ptr()) };
         }
+        if let Some(xcursor) = self.inner.xcursor.take() {
+            // SAFETY: this runtime's own, and the only one who had it was the
+            // cursor, which is gone.
+            unsafe { sys::wlr_xcursor_manager_destroy(xcursor.as_ptr()) };
+        }
+        // The next cursor has no image yet, and a manager that has loaded nothing.
+        self.inner.cursor_image_loaded.set(false);
+        self.inner.named_cursor.set(None);
+        self.inner.applied_cursor.set(None);
         *self.inner.seat.borrow_mut() = None;
         *self.inner.cursor.borrow_mut() = None;
         self.forget_cursor();
@@ -17233,6 +17399,7 @@ mod tests {
         impl crate::LoopHandler for App {}
 
         let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
         let display = crate::Display::new().expect("display");
         let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
         let rt = Runtime::new().expect("runtime");
@@ -17393,6 +17560,7 @@ mod tests {
         }
 
         let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
         let display = crate::Display::new().expect("display");
         let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
         let rt = Runtime::new().expect("runtime");
@@ -20172,6 +20340,111 @@ mod tests {
         assert_eq!(rt.cursor_shape(), Some(CursorShape::Pointer));
         rt.ensure_cursor_image();
         assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Pointer)));
+    }
+
+    /// An xcursor file with one image of `size` pixels, all of one color.
+    fn xcursor_file(size: u32) -> Vec<u8> {
+        let image = 0xfffd_0002_u32;
+        let header = [0x7275_6358, 16, 0x1_0000, 1, image, size, 28];
+        let chunk = [36, image, size, 1, size, size, 0, 0, 0];
+        let pixels = std::iter::repeat_n(0xffff_0000, (size * size) as usize);
+        let words = header.into_iter().chain(chunk).chain(pixels);
+        words.flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// Another theme is there at once, with the shape that a client named, and
+    /// one without a pointer changes nothing.
+    // Mutation checks: do not apply the shape again; keep the old manager; do not
+    // look for the pointer; leave `create_seat` at 24; forget what was set; take
+    // what wlroots has built in for the theme; keep any of it all past the seat.
+    #[test]
+    fn another_cursor_theme_is_used_at_once() {
+        let _guard = crate::test_support::test_display_guard();
+        let dir = std::env::temp_dir().join(format!("wlr-cursors-{}", std::process::id()));
+        for (theme, cursor, file) in [
+            ("Big", "left_ptr", xcursor_file(48)),
+            ("Big", "text", xcursor_file(40)),
+            ("Broken", "left_ptr", b"no cursor".to_vec()),
+            ("Broken", "text", xcursor_file(40)),
+            ("Empty", "left_ptr", b"no cursor".to_vec()),
+            ("default", "left_ptr", xcursor_file(30)),
+        ] {
+            let cursors = dir.join(theme).join("cursors");
+            std::fs::create_dir_all(&cursors).expect("a theme");
+            std::fs::write(cursors.join(cursor), file).expect("a cursor");
+        }
+        let before = std::env::var_os("XCURSOR_PATH");
+        // SAFETY: the guard keeps every other test that starts wlroots out.
+        unsafe { std::env::set_var("XCURSOR_PATH", &dir) };
+        let width = |rt: &Runtime, name: &std::ffi::CStr| {
+            let manager = rt.inner.xcursor.borrow().expect("a manager");
+            // SAFETY: the runtime's live manager; what it returns lives as long.
+            unsafe {
+                assert!(sys::wlr_xcursor_manager_load(manager.as_ptr(), 1.0));
+                let name = name.as_ptr();
+                let cursor = sys::wlr_xcursor_manager_get_xcursor(manager.as_ptr(), name, 1.0);
+                cursor.as_ref().map(|cursor| (**cursor.images).width)
+            }
+        };
+
+        let rt = seated_runtime();
+        rt.set_cursor_shape(CursorShape::Text);
+        assert_eq!(width(&rt, c"left_ptr"), Some(30));
+        rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+        assert_eq!(width(&rt, c"left_ptr"), Some(48));
+        assert_eq!(rt.cursor_shape(), Some(CursorShape::Text));
+        assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Text)));
+
+        for (name, size) in [("Broken", 48), ("Bi\0g", 48), ("Big", 0), ("Big", 1025)] {
+            assert!(rt.set_cursor_theme(Some(name), size).is_err(), "{name:?}");
+            assert_eq!(width(&rt, c"left_ptr"), Some(48));
+        }
+        // None by that name, or nothing in it: that is the usual one.
+        for name in ["Gone", "Empty"] {
+            rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+            rt.set_cursor_theme(Some(name), 48).expect("a theme");
+            assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Text)));
+            assert_eq!(width(&rt, c"left_ptr"), Some(30), "{name}");
+        }
+
+        // Set before there is a seat, it is that of the seat.
+        let display: &'static crate::Display =
+            Box::leak(Box::new(crate::Display::new().expect("display")));
+        let rt = Runtime::new().expect("runtime");
+        rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+        rt.create_seat(display, "seat0").expect("seat");
+        assert_eq!(rt.applied_cursor(), None);
+        assert_eq!(width(&rt, c"left_ptr"), Some(48));
+
+        // The next seat has it too, and an image of its own.
+        rt.set_cursor_shape(CursorShape::Text);
+        assert!(rt.destroy_seat());
+        assert!(rt.inner.xcursor.borrow().is_none());
+        assert_eq!((rt.cursor_shape(), rt.applied_cursor()), (None, None));
+        assert!(!rt.inner.cursor_image_loaded.get());
+        for (name, side) in [("Big", 48), ("Broken", 30), ("Gone", 30)] {
+            rt.set_cursor_theme(Some(name), 48)
+                .expect("nothing is read");
+            rt.create_seat(display, "seat0").expect("seat");
+            assert_eq!(width(&rt, c"left_ptr"), Some(side), "{name}");
+            rt.ensure_cursor_image();
+            assert_eq!(rt.applied_cursor(), Some(None));
+            assert!(rt.destroy_seat());
+        }
+
+        // With no `default` either, wlroots has images of its own.
+        std::fs::remove_dir_all(dir.join("default")).expect("our own directory");
+        rt.create_seat(display, "seat0").expect("seat");
+        assert!(width(&rt, c"left_ptr").is_some_and(|width| width < 30));
+
+        // SAFETY: as above.
+        unsafe {
+            match before {
+                Some(before) => std::env::set_var("XCURSOR_PATH", before),
+                None => std::env::remove_var("XCURSOR_PATH"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("our own directory");
     }
 
     /// Record a popup with a heap-allocated `wlr_xdg_popup`/`wlr_xdg_surface`

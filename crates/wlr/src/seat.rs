@@ -71,6 +71,7 @@ impl Modifiers {
 
 /// A key press or release, borrowed for the duration of the handler call.
 pub struct KeyEvent<'h> {
+    keycode: u32,
     keysym: u32,
     modifiers: Modifiers,
     pressed: bool,
@@ -83,6 +84,7 @@ pub struct KeyEvent<'h> {
 impl std::fmt::Debug for KeyEvent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyEvent")
+            .field("keycode", &self.keycode)
             .field("keysym", &format_args!("{:#x}", self.keysym))
             .field("modifiers", &self.modifiers)
             .field("pressed", &self.pressed)
@@ -99,6 +101,7 @@ impl<'h> KeyEvent<'h> {
         time_msec: u32,
     ) -> KeyEvent<'h> {
         KeyEvent {
+            keycode: 0,
             keysym,
             modifiers,
             pressed,
@@ -146,6 +149,19 @@ impl<'h> KeyEvent<'h> {
         self.keysym
     }
 
+    /// Which key it is, by its place on the keyboard: a Linux input event code,
+    /// as `wl_keyboard.key` has it. `KEY_A` is 30 whatever the layout. xkbcommon
+    /// counts from 8 more.
+    ///
+    /// Tells keys apart that have the same [`keysym`](KeyEvent::keysym), and a
+    /// press and its release have the same. A virtual keyboard has a keymap of its
+    /// client's making, for which the code may mean anything.
+    ///
+    /// Added in 0.20.43.
+    pub fn keycode(&self) -> u32 {
+        self.keycode
+    }
+
     /// The modifiers held when this event was produced.
     pub fn modifiers(&self) -> Modifiers {
         self.modifiers
@@ -188,6 +204,18 @@ impl KeyEvent<'static> {
         time_msec: u32,
     ) -> KeyEvent<'static> {
         KeyEvent::new(keysym, modifiers, pressed, time_msec)
+    }
+}
+
+impl KeyEvent<'_> {
+    /// This event with another [`keycode`](KeyEvent::keycode), which is 0 in one
+    /// made by [`for_test`](KeyEvent::for_test).
+    ///
+    /// Added in 0.20.43.
+    #[must_use]
+    pub fn with_keycode(mut self, keycode: u32) -> Self {
+        self.keycode = keycode;
+        self
     }
 }
 

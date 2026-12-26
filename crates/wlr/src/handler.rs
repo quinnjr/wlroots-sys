@@ -1340,22 +1340,23 @@ pub trait SeatHandler {
     /// or the matching release never reaches the client and it will believe
     /// the key is still held.
     ///
-    /// # A deferred key is forwarded whatever you return
+    /// Also called for a second press of a key that has not been released, which
+    /// a client with a virtual keyboard may send. That one is not forwarded,
+    /// whatever you return, as `wl_keyboard` has no such thing. Up to 0.20.42 it
+    /// was.
+    ///
+    /// # A key that comes while another handler runs
     ///
     /// Events are queued behind a handler that is already running (see
-    /// [`OutputHandler::frame`]'s own note on deferral, which is the same
-    /// mechanism), and a key that is queued has already had its forwarding
-    /// decided by the time this runs: the library forwards it, because the
-    /// compositor's answer is not known yet and dropping a keystroke is
-    /// worse than sending one. So a binding that happens to fire from a
-    /// deferred key still fires — this method is always called — but the
-    /// client sees the key as well.
+    /// [`OutputHandler::frame`]'s own note on deferral), and so is this one. The
+    /// key waits for your answer all the same, and what is typed after it waits
+    /// behind it. Up to 0.20.42 such a key was forwarded whatever you returned.
     ///
-    /// It is rare, since it needs a key to arrive during a handler, and it
-    /// is not fixable without holding wlroots' emission open across a
-    /// second `&mut Self`. Do not write a binding whose correctness depends
-    /// on the client never seeing the key; treat consumption as an
-    /// optimisation, not a guarantee.
+    /// It is not forwarded if the session is locked before you were asked.
+    ///
+    /// # Keys for something that is not there yet
+    ///
+    /// See [`Runtime::hold_keys`](crate::Runtime::hold_keys).
     fn key(&mut self, event: &KeyEvent<'_>) -> bool {
         let _ = event;
         false
@@ -1468,8 +1469,9 @@ pub trait SeatHandler {
     /// Whoever may lock the session **may also unlock it**, without a password:
     /// what asks the user for one is the client. Without an answer of its own a
     /// compositor lets everyone, so if the locker dies, any client can take its
-    /// place and unlock. The global cannot be hidden from a client, as this
-    /// crate has no way to filter globals, and need not be, given this.
+    /// place and unlock. To hide the global from a client, as
+    /// [`set_global_filter`](crate::Runtime::set_global_filter) can, does not
+    /// replace this.
     ///
     /// Start the locker yourself, and accept none but that process, by
     /// [`pid`](crate::SessionLockRequest::pid): a child that has not been waited
@@ -1487,6 +1489,58 @@ pub trait SeatHandler {
     fn session_lock_requested(&mut self, request: &crate::SessionLockRequest) -> bool {
         let _ = request;
         true
+    }
+
+    /// The locker asks to unlock the session. Return whether to let it. If not, the
+    /// session stays locked, as after a locker that died: nothing of the desktop is
+    /// shown or gets any input, not for a moment, and another locker may take over.
+    ///
+    /// The one that is refused is not told, as the protocol has nothing for that. Its
+    /// request ends the lock for it, with its surfaces. So start another one, or the
+    /// user has no way in. This is for when the machine is about to sleep, say, and
+    /// must not wake up unlocked.
+    ///
+    /// Asked before anything of the unlock takes effect, and so before
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed). Not asked while no
+    /// run is there: the locker is let then. Defaulted to `true`.
+    ///
+    /// Added in 0.20.43.
+    fn session_unlock_requested(&mut self) -> bool {
+        true
+    }
+
+    /// Whether a keyboard or a pointer that a client brought along counts while the
+    /// session is locked. Only by this does one, so that no program can try passwords
+    /// at the lock screen, or give the seat its own keymap. **Up to 0.20.42 all of
+    /// them did.**
+    ///
+    /// Let that of a lock screen's own on-screen keyboard, for one, and know it by
+    /// [`security_context`](crate::VirtualInput::security_context): see
+    /// [`VirtualInput::pid`](crate::VirtualInput::pid) for what the process does not
+    /// prove.
+    ///
+    /// One that does not count is not the seat's keyboard, and nothing that is done
+    /// with it goes anywhere: not to the lock screen, not to
+    /// [`key`](SeatHandler::key) and its like, and not to idle clients as activity.
+    /// The seat's keyboard is the last of the others then, with its own keymap and
+    /// modifiers. If there is no other, the seat has none, and the lock screen, which
+    /// has the focus all the same, gets the keys of the first that is plugged in.
+    ///
+    /// What such a device has down as the session is locked is let go of: right after
+    /// [`session_lock_changed`](SeatHandler::session_lock_changed) you are told of the
+    /// release, at a time of 0. After the unlock all of them count again. You are not
+    /// told of the release of what was pressed meanwhile.
+    ///
+    /// Asked about each as a locker takes the lock, before `session_lock_changed`, and
+    /// about one that is made while the session is locked, before
+    /// [`virtual_keyboard_created`](SeatHandler::virtual_keyboard_created). The answer
+    /// is for as long as that locker has the lock, and after it if it dies. Defaulted
+    /// to `false`.
+    ///
+    /// Added in 0.20.43.
+    fn virtual_input_while_locked(&mut self, input: &crate::VirtualInput) -> bool {
+        let _ = input;
+        false
     }
 
     /// The session's lock state changed. `locked = true` when a locker takes a
