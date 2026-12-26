@@ -12,6 +12,8 @@ use crate::{Error, Result, sys};
 /// An owned Wayland display.
 pub struct Display {
     raw: NonNull<sys::wl_display>,
+    /// Goes after `raw`, which calls it.
+    pub(crate) global_filter: std::cell::OnceCell<Box<crate::global_filter::GlobalFilter>>,
 }
 
 impl Display {
@@ -40,7 +42,10 @@ impl Display {
             )
         };
         let raw = NonNull::new(raw).ok_or(Error::Create("wl_display_create"))?;
-        Ok(Display { raw })
+        Ok(Display {
+            raw,
+            global_filter: std::cell::OnceCell::new(),
+        })
     }
 
     /// Create a Wayland socket with the first free `wayland-N` name and

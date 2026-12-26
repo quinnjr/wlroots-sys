@@ -100,6 +100,7 @@ mod ext_workspace;
 mod fixes;
 mod foreign_toplevel;
 mod geom;
+mod global_filter;
 mod handler;
 mod id;
 mod interest;
@@ -182,6 +183,7 @@ pub use render::{
 pub use render::{Gles2, Gles2TextureAttribs};
 #[cfg(wlr_has_vulkan_renderer)]
 pub use render::{Vk, VkImageAttribs};
+pub use global_filter::{GlobalRequest, SecurityContextRef};
 pub use renderer_switch::RendererChoice;
 pub use runtime::{
     Band, CommittedImeState, CommittedTextInputState, ConstraintId, ConstraintLifetime,

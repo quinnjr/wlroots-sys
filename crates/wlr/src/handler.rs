@@ -1469,8 +1469,9 @@ pub trait SeatHandler {
     /// Whoever may lock the session **may also unlock it**, without a password:
     /// what asks the user for one is the client. Without an answer of its own a
     /// compositor lets everyone, so if the locker dies, any client can take its
-    /// place and unlock. The global cannot be hidden from a client, as this
-    /// crate has no way to filter globals, and need not be, given this.
+    /// place and unlock. To hide the global from a client, as
+    /// [`set_global_filter`](crate::Runtime::set_global_filter) can, does not
+    /// replace this.
     ///
     /// Start the locker yourself, and accept none but that process, by
     /// [`pid`](crate::SessionLockRequest::pid): a child that has not been waited
