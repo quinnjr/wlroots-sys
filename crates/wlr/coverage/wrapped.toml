@@ -2029,9 +2029,24 @@ module = "runtime"
 item   = "Runtime::create_seat"
 
 [[wrapped]]
+symbol = "wlr_xcursor_manager_destroy"
+module = "runtime"
+item   = "Runtime::set_cursor_theme"
+
+[[wrapped]]
+symbol = "wlr_xcursor_manager_get_xcursor"
+module = "runtime"
+item   = "Runtime::set_cursor_theme"
+
+[[wrapped]]
 symbol = "wlr_xcursor_manager_load"
 module = "runtime"
 item   = "Runtime::pointer_position"
+
+[[wrapped]]
+symbol = "wlr_xcursor_manager_theme"
+module = "runtime"
+item   = "Runtime::set_cursor_theme"
 
 [[wrapped]]
 symbol = "wlr_xcursor_theme"

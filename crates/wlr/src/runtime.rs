@@ -3232,6 +3232,8 @@ pub(crate) struct RuntimeInner {
     /// The xcursor theme manager, created alongside the seat. `None` exactly
     /// when `seat` is.
     pub(crate) xcursor: RefCell<Option<NonNull<sys::wlr_xcursor_manager>>>,
+    /// What [`Runtime::set_cursor_theme`] was last given.
+    pub(crate) cursor_theme: RefCell<(Option<std::ffi::CString>, u32)>,
     /// Whether [`Runtime::create_seat`] has already asked the xcursor
     /// manager to load its theme at the default scale — done once, lazily,
     /// on the first pointer event rather than eagerly in `create_seat`,
@@ -4410,6 +4412,7 @@ impl Runtime {
                 cursor_has_layout: std::cell::Cell::new(false),
                 cursor_told_at: std::cell::Cell::new((0.0, 0.0)),
                 xcursor: RefCell::new(None),
+                cursor_theme: RefCell::new((None, 24)),
                 cursor_image_loaded: std::cell::Cell::new(false),
                 named_cursor: std::cell::Cell::new(None),
                 applied_cursor: std::cell::Cell::new(None),
@@ -14532,9 +14535,16 @@ impl Runtime {
                 sys::wlr_cursor_attach_output_layout(cursor.as_ptr(), layout.as_ptr());
             }
 
-            let xcursor = sys::wlr_xcursor_manager_create(std::ptr::null(), 24);
-            let xcursor =
-                NonNull::new(xcursor).ok_or(Error::Create("wlr_xcursor_manager_create"))?;
+            let (theme, size) = &*self.inner.cursor_theme.borrow();
+            // Without a name it is only read once a pointer moves.
+            let xcursor = match theme.as_deref() {
+                Some(name) => Self::load_cursor_theme(Some(name), *size).ok(),
+                None => None,
+            };
+            let xcursor = match xcursor {
+                Some(xcursor) => xcursor,
+                None => Self::create_xcursor_manager(None, *size)?,
+            };
 
             *self.inner.seat.borrow_mut() = Some(seat);
             *self.inner.cursor.borrow_mut() = Some(cursor);
@@ -15529,6 +15539,108 @@ impl Runtime {
         self.apply_cursor(named);
     }
 
+    /// Have the cursor's images from the xcursor theme `name`, or the one named
+    /// `default` for `None`, at `size` pixels for an output of scale 1. Before
+    /// the first call, it is `None` at 24.
+    ///
+    /// The image that is shown changes at once, and a shape that a client named
+    /// stays named. Images set through [`crate::OutputCursor`] are not touched,
+    /// and neither are clients that draw their own cursor: tell them by other
+    /// means. The pointer that Xwayland itself shows, over X11 windows that set
+    /// none, does not change either. The theme is read anew by each call, also if
+    /// it is the same one.
+    ///
+    /// Before [`Runtime::create_seat`] nothing is read. The theme is used from
+    /// then on, as if it was set right after.
+    ///
+    /// wlroots reads the theme on this thread, with all its files. If there is no
+    /// cursor at all in `name` and what it inherits, the theme is `default`. If
+    /// there is none in that either, the images are the few that wlroots has built
+    /// in, which have only one size.
+    ///
+    /// Added in 0.20.43.
+    ///
+    /// # Errors
+    ///
+    /// If `name` has a NUL, `size` is 0 or more than 1024, or the theme has
+    /// cursors, but not the ordinary pointer, which would leave none to be seen.
+    /// Then all stays as it was. With no seat yet, that last one is not known: the
+    /// seat then has `default`.
+    pub fn set_cursor_theme(&self, name: Option<&str>, size: u32) -> Result<()> {
+        let name = name
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|_| Error::Operation("Runtime::set_cursor_theme name contains a NUL"))?;
+        if !(1..=1024).contains(&size) {
+            return Err(Error::Operation("Runtime::set_cursor_theme size"));
+        }
+        if self.cursor_ptr().is_some() {
+            let new = Self::load_cursor_theme(name.as_deref(), size)?;
+            let old = self.inner.xcursor.replace(Some(new));
+            self.inner.cursor_image_loaded.set(true);
+            if let Some(shape) = self.inner.applied_cursor.take() {
+                self.apply_cursor(shape);
+            }
+            if let Some(old) = old {
+                // SAFETY: it was this runtime's own. Only the cursor had it, and
+                // only while an image of it was applied, which the one of the new
+                // manager has just replaced.
+                unsafe { sys::wlr_xcursor_manager_destroy(old.as_ptr()) };
+            }
+        }
+        *self.inner.cursor_theme.borrow_mut() = (name, size);
+        Ok(())
+    }
+
+    /// A manager with the theme `name` loaded, or else `default`, in which there
+    /// is an ordinary pointer.
+    fn load_cursor_theme(
+        name: Option<&std::ffi::CStr>,
+        size: u32,
+    ) -> Result<NonNull<sys::wlr_xcursor_manager>> {
+        let manager = Self::create_xcursor_manager(name, size)?;
+        // SAFETY: `manager` is live and nobody else has it. Loaded once, it has
+        // one theme, whose link is in its list. The names are NUL-terminated.
+        let (is_there, is_usable) = unsafe {
+            if sys::wlr_xcursor_manager_load(manager.as_ptr(), 1.0) {
+                let link = (*manager.as_ptr()).scaled_themes.next;
+                let offset = std::mem::offset_of!(sys::wlr_xcursor_manager_theme, link);
+                let theme = link
+                    .byte_sub(offset)
+                    .cast::<sys::wlr_xcursor_manager_theme>();
+                // wlroots calls what it has built in `default`, whatever it was
+                // asked for.
+                let loaded = std::ffi::CStr::from_ptr((*(*theme).theme).name);
+                let is_usable = [c"left_ptr", c"default"].iter().any(|name| {
+                    !sys::wlr_xcursor_manager_get_xcursor(manager.as_ptr(), name.as_ptr(), 1.0)
+                        .is_null()
+                });
+                (name.is_none_or(|name| name == loaded), is_usable)
+            } else {
+                (true, false)
+            }
+        };
+        if is_there && is_usable {
+            return Ok(manager);
+        }
+        // SAFETY: as above, and it goes out of use here.
+        unsafe { sys::wlr_xcursor_manager_destroy(manager.as_ptr()) };
+        if is_there {
+            return Err(Error::Operation("Runtime::set_cursor_theme has no pointer"));
+        }
+        Self::load_cursor_theme(None, size)
+    }
+
+    fn create_xcursor_manager(
+        name: Option<&std::ffi::CStr>,
+        size: u32,
+    ) -> Result<NonNull<sys::wlr_xcursor_manager>> {
+        let name = name.map_or(std::ptr::null(), std::ffi::CStr::as_ptr);
+        // SAFETY: null or a NUL-terminated string, which wlroots copies.
+        let manager = unsafe { sys::wlr_xcursor_manager_create(name, size) };
+        NonNull::new(manager).ok_or(Error::Create("wlr_xcursor_manager_create"))
+    }
+
     /// The shape a `cursor-shape-v1` client named through
     /// [`Runtime::set_cursor_shape`] and that is still in force, or `None`
     /// when the cursor is showing the default `left_ptr` image.
@@ -16046,9 +16158,8 @@ impl Runtime {
     /// devices live on (they are backend-owned): wlroots detaches them as
     /// part of the cursor destroy, and this crate's device vectors keep
     /// counting them, so a seat recreated afterwards re-resolves its
-    /// capabilities on the next device change. The xcursor manager object is
-    /// inert data with no listeners and is freed with the display; it is
-    /// left standing.
+    /// capabilities on the next device change. The xcursor manager goes too:
+    /// the next seat has its own, of the theme that was set last.
     pub fn destroy_seat(&self) -> bool {
         let Some(seat) = self.seat_ptr() else {
             return false;
@@ -16073,6 +16184,15 @@ impl Runtime {
             // no run holding listeners into it.
             unsafe { sys::wlr_cursor_destroy(cursor.as_ptr()) };
         }
+        if let Some(xcursor) = self.inner.xcursor.take() {
+            // SAFETY: this runtime's own, and the only one who had it was the
+            // cursor, which is gone.
+            unsafe { sys::wlr_xcursor_manager_destroy(xcursor.as_ptr()) };
+        }
+        // The next cursor has no image yet, and a manager that has loaded nothing.
+        self.inner.cursor_image_loaded.set(false);
+        self.inner.named_cursor.set(None);
+        self.inner.applied_cursor.set(None);
         *self.inner.seat.borrow_mut() = None;
         *self.inner.cursor.borrow_mut() = None;
         self.forget_cursor();
@@ -17233,6 +17353,7 @@ mod tests {
         impl crate::LoopHandler for App {}
 
         let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
         let display = crate::Display::new().expect("display");
         let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
         let rt = Runtime::new().expect("runtime");
@@ -17393,6 +17514,7 @@ mod tests {
         }
 
         let _guard = crate::test_support::test_display_guard();
+        crate::interest::tests::headless_env();
         let display = crate::Display::new().expect("display");
         let backend = crate::Backend::autocreate(&display.event_loop()).expect("backend");
         let rt = Runtime::new().expect("runtime");
@@ -20172,6 +20294,111 @@ mod tests {
         assert_eq!(rt.cursor_shape(), Some(CursorShape::Pointer));
         rt.ensure_cursor_image();
         assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Pointer)));
+    }
+
+    /// An xcursor file with one image of `size` pixels, all of one color.
+    fn xcursor_file(size: u32) -> Vec<u8> {
+        let image = 0xfffd_0002_u32;
+        let header = [0x7275_6358, 16, 0x1_0000, 1, image, size, 28];
+        let chunk = [36, image, size, 1, size, size, 0, 0, 0];
+        let pixels = std::iter::repeat_n(0xffff_0000, (size * size) as usize);
+        let words = header.into_iter().chain(chunk).chain(pixels);
+        words.flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// Another theme is there at once, with the shape that a client named, and
+    /// one without a pointer changes nothing.
+    // Mutation checks: do not apply the shape again; keep the old manager; do not
+    // look for the pointer; leave `create_seat` at 24; forget what was set; take
+    // what wlroots has built in for the theme; keep any of it all past the seat.
+    #[test]
+    fn another_cursor_theme_is_used_at_once() {
+        let _guard = crate::test_support::test_display_guard();
+        let dir = std::env::temp_dir().join(format!("wlr-cursors-{}", std::process::id()));
+        for (theme, cursor, file) in [
+            ("Big", "left_ptr", xcursor_file(48)),
+            ("Big", "text", xcursor_file(40)),
+            ("Broken", "left_ptr", b"no cursor".to_vec()),
+            ("Broken", "text", xcursor_file(40)),
+            ("Empty", "left_ptr", b"no cursor".to_vec()),
+            ("default", "left_ptr", xcursor_file(30)),
+        ] {
+            let cursors = dir.join(theme).join("cursors");
+            std::fs::create_dir_all(&cursors).expect("a theme");
+            std::fs::write(cursors.join(cursor), file).expect("a cursor");
+        }
+        let before = std::env::var_os("XCURSOR_PATH");
+        // SAFETY: the guard keeps every other test that starts wlroots out.
+        unsafe { std::env::set_var("XCURSOR_PATH", &dir) };
+        let width = |rt: &Runtime, name: &std::ffi::CStr| {
+            let manager = rt.inner.xcursor.borrow().expect("a manager");
+            // SAFETY: the runtime's live manager; what it returns lives as long.
+            unsafe {
+                assert!(sys::wlr_xcursor_manager_load(manager.as_ptr(), 1.0));
+                let name = name.as_ptr();
+                let cursor = sys::wlr_xcursor_manager_get_xcursor(manager.as_ptr(), name, 1.0);
+                cursor.as_ref().map(|cursor| (**cursor.images).width)
+            }
+        };
+
+        let rt = seated_runtime();
+        rt.set_cursor_shape(CursorShape::Text);
+        assert_eq!(width(&rt, c"left_ptr"), Some(30));
+        rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+        assert_eq!(width(&rt, c"left_ptr"), Some(48));
+        assert_eq!(rt.cursor_shape(), Some(CursorShape::Text));
+        assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Text)));
+
+        for (name, size) in [("Broken", 48), ("Bi\0g", 48), ("Big", 0), ("Big", 1025)] {
+            assert!(rt.set_cursor_theme(Some(name), size).is_err(), "{name:?}");
+            assert_eq!(width(&rt, c"left_ptr"), Some(48));
+        }
+        // None by that name, or nothing in it: that is the usual one.
+        for name in ["Gone", "Empty"] {
+            rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+            rt.set_cursor_theme(Some(name), 48).expect("a theme");
+            assert_eq!(rt.applied_cursor(), Some(Some(CursorShape::Text)));
+            assert_eq!(width(&rt, c"left_ptr"), Some(30), "{name}");
+        }
+
+        // Set before there is a seat, it is that of the seat.
+        let display: &'static crate::Display =
+            Box::leak(Box::new(crate::Display::new().expect("display")));
+        let rt = Runtime::new().expect("runtime");
+        rt.set_cursor_theme(Some("Big"), 48).expect("a theme");
+        rt.create_seat(display, "seat0").expect("seat");
+        assert_eq!(rt.applied_cursor(), None);
+        assert_eq!(width(&rt, c"left_ptr"), Some(48));
+
+        // The next seat has it too, and an image of its own.
+        rt.set_cursor_shape(CursorShape::Text);
+        assert!(rt.destroy_seat());
+        assert!(rt.inner.xcursor.borrow().is_none());
+        assert_eq!((rt.cursor_shape(), rt.applied_cursor()), (None, None));
+        assert!(!rt.inner.cursor_image_loaded.get());
+        for (name, side) in [("Big", 48), ("Broken", 30), ("Gone", 30)] {
+            rt.set_cursor_theme(Some(name), 48)
+                .expect("nothing is read");
+            rt.create_seat(display, "seat0").expect("seat");
+            assert_eq!(width(&rt, c"left_ptr"), Some(side), "{name}");
+            rt.ensure_cursor_image();
+            assert_eq!(rt.applied_cursor(), Some(None));
+            assert!(rt.destroy_seat());
+        }
+
+        // With no `default` either, wlroots has images of its own.
+        std::fs::remove_dir_all(dir.join("default")).expect("our own directory");
+        rt.create_seat(display, "seat0").expect("seat");
+        assert!(width(&rt, c"left_ptr").is_some_and(|width| width < 30));
+
+        // SAFETY: as above.
+        unsafe {
+            match before {
+                Some(before) => std::env::set_var("XCURSOR_PATH", before),
+                None => std::env::remove_var("XCURSOR_PATH"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("our own directory");
     }
 
     /// Record a popup with a heap-allocated `wlr_xdg_popup`/`wlr_xdg_surface`
