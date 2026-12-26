@@ -971,10 +971,14 @@ fn nor_does_it_get_what_is_typed_after_them() {
         );
 
         // The text field has the focus again, and it is active with the same grab.
+        // What modifiers there are is news to it.
+        client.modifiers(4);
+        assert_eq!(client.told(), ["^4"]);
         client.run(|app| app.focus_window());
         client.enable_text_field();
         assert!(client.run(|app| app.runtime.input_method_active()));
-        client.told();
+        let told = client.told();
+        assert!(told.ends_with(&["im^4".into()]), "{told:?}");
         client.tap(A);
         assert_eq!(client.told(), ["im+30", "im-30"]);
     });

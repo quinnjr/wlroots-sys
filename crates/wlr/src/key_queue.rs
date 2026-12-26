@@ -474,7 +474,9 @@ impl Runtime {
     /// shortcuts work. This goes for all keyboards, virtual ones included, and
     /// for an input method that has grabbed the keyboard. That is sent the held keys
     /// if it is active then, for a text field of what has the focus. Otherwise they
-    /// go to what has the focus themselves.
+    /// go to what has the focus themselves, and so does all that is typed later,
+    /// until the input method is active or grabs the keyboard again. One that holds
+    /// a grab for good and is never active gets no more keys after that.
     ///
     /// The key whose handler calls this is not held. If the handler does not
     /// consume it, it goes where it would have gone without.
