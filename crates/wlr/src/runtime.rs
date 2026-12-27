@@ -2918,8 +2918,7 @@ pub(crate) struct RuntimeInner {
     /// `extern "C"` frames that must not be able to fail on a borrow.
     pub(crate) pointer_grab: std::cell::Cell<Option<PointerGrab>>,
 
-    /// Each idle inhibitor there is.
-    pub(crate) idle_inhibitors: RefCell<Vec<IdleInhibitorEntry>>,
+    idle_inhibitors: RefCell<IdleInhibitors>,
 
     /// The toplevels whose idle inhibitors do not count, by
     /// [`Runtime::set_toplevel_idle_inhibit`]. Each has an entry in `toplevels`.
@@ -3538,13 +3537,41 @@ pub(crate) struct RuntimeInner {
     pub(crate) pinned_display: std::cell::Cell<usize>,
 }
 
-/// An idle inhibitor. Its surface is live, as it goes with that.
-pub(crate) struct IdleInhibitorEntry {
-    pub(crate) surface: NonNull<sys::wlr_surface>,
-    /// Takes it out.
-    pub(crate) destroy: crate::backend::Registration,
-    /// The surface's `map`, `unmap` and `client_commit`.
-    pub(crate) _watch: [crate::backend::Registration; 3],
+/// The idle inhibitors there are. A client may make as many as it likes, so whatever
+/// it does costs the same however many there are.
+#[derive(Default)]
+struct IdleInhibitors {
+    /// The surface of each, by the listener that takes it out. The surface is live, as
+    /// the inhibitor goes with it.
+    each: HashMap<usize, (NonNull<sys::wlr_surface>, crate::backend::Registration)>,
+    surfaces: HashMap<NonNull<sys::wlr_surface>, InhibitingSurface>,
+    /// How many of the surfaces count.
+    counting: usize,
+}
+
+/// A surface with idle inhibitors.
+struct InhibitingSurface {
+    inhibitors: usize,
+    counts: bool,
+    watch: IdleSurfaceWatch,
+}
+
+/// What tells when a surface with idle inhibitors may begin to count, or cease to.
+pub(crate) struct IdleSurfaceWatch {
+    /// Its `map` and `unmap`.
+    pub(crate) _shown: [crate::backend::Registration; 2],
+    /// Its `client_commit`, until it has a role.
+    pub(crate) role: Option<crate::backend::Registration>,
+}
+
+impl IdleInhibitors {
+    fn set_counts(&mut self, surface: NonNull<sys::wlr_surface>, counts: bool) {
+        if let Some(entry) = self.surfaces.get_mut(&surface) {
+            self.counting -= usize::from(entry.counts);
+            self.counting += usize::from(counts);
+            entry.counts = counts;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4433,7 +4460,7 @@ impl Runtime {
                 pointer_grab: std::cell::Cell::new(None),
                 idle_notifier: RefCell::new(None),
                 idle_inhibit_manager: RefCell::new(None),
-                idle_inhibitors: RefCell::new(Vec::new()),
+                idle_inhibitors: RefCell::default(),
                 no_idle_inhibit: RefCell::new(HashSet::new()),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
@@ -10485,16 +10512,100 @@ impl Runtime {
         surfaces.iter().any(|entry| entry.surface.as_ptr() == root)
     }
 
-    /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
-    /// another one or one less, and when others may count. wlroots begins the time until
-    /// someone is idle anew if that changes something, and only then.
+    /// There is another idle inhibitor of this surface. `destroy` takes it out.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live until all of its inhibitors were forgotten.
+    pub(crate) unsafe fn record_idle_inhibitor(
+        &self,
+        surface: NonNull<sys::wlr_surface>,
+        destroy: crate::backend::Registration,
+        watch: impl FnOnce() -> IdleSurfaceWatch,
+    ) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        all.each.insert(destroy.listener_addr(), (surface, destroy));
+        let entry = all.surfaces.entry(surface);
+        let entry = entry.or_insert_with(|| InhibitingSurface {
+            inhibitors: 0,
+            counts: false,
+            watch: watch(),
+        });
+        entry.inhibitors += 1;
+        let is_first = entry.inhibitors == 1;
+        drop(all);
+        if is_first {
+            self.refresh_idle_inhibited_by(surface);
+        }
+    }
+
+    /// The idle inhibitor with this listener goes.
+    pub(crate) fn forget_idle_inhibitor(&self, listener: usize) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let Some((surface, _)) = all.each.remove(&listener) else {
+            return;
+        };
+        let Some(entry) = all.surfaces.get_mut(&surface) else {
+            return;
+        };
+        entry.inhibitors -= 1;
+        if entry.inhibitors == 0 {
+            all.set_counts(surface, false);
+            all.surfaces.remove(&surface);
+        }
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// Whether the idle inhibitors of this surface count may have changed, by what
+    /// concerns no other surface.
+    pub(crate) fn refresh_idle_inhibited_by(&self, surface: NonNull<sys::wlr_surface>) {
+        if !(self.inner.idle_inhibitors.borrow().surfaces).contains_key(&surface) {
+            return;
+        }
+        // SAFETY: it is live, as it has one.
+        let counts = unsafe { self.may_inhibit_idle(surface) };
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        all.set_counts(surface, counts);
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// The client of a surface with idle inhibitors, which had no role, commits it. It
+    /// keeps the one that it is given, so it is not looked at again.
+    pub(crate) fn refresh_idle_inhibited_by_role(&self, surface: NonNull<sys::wlr_surface>) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let Some(entry) = all.surfaces.get_mut(&surface) else {
+            return;
+        };
+        // SAFETY: as above.
+        if unsafe { (*surface.as_ptr()).role.is_null() } {
+            return;
+        }
+        entry.watch.role = None;
+        drop(all);
+        self.refresh_idle_inhibited_by(surface);
+    }
+
+    /// Any of the idle inhibitors may count now that did not, or the other way round.
     pub(crate) fn refresh_idle_inhibited(&self) {
-        if let Some(notifier) = self.idle_notifier() {
-            let inhibitors = self.inner.idle_inhibitors.borrow();
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let mut counting = 0;
+        for (surface, entry) in &mut all.surfaces {
             // SAFETY: the surface of each is live.
-            let inhibited =
-                (inhibitors.iter()).any(|it| unsafe { self.may_inhibit_idle(it.surface) });
-            drop(inhibitors);
+            entry.counts = unsafe { self.may_inhibit_idle(*surface) };
+            counting += usize::from(entry.counts);
+        }
+        all.counting = counting;
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// Tell the idle notifier whether an idle inhibitor counts. wlroots begins the time
+    /// until someone is idle anew if that changes something, and only then.
+    fn tell_idle_inhibited(&self) {
+        if let Some(notifier) = self.idle_notifier() {
+            let inhibited = self.inner.idle_inhibitors.borrow().counting > 0;
             // SAFETY: `notifier` is display-owned and lives as long as this
             // runtime.
             unsafe { sys::wlr_idle_notifier_v1_set_inhibited(notifier.as_ptr(), inhibited) };

@@ -165,6 +165,9 @@ enum BoundKind {
     /// The keyboard whose key it is. The seat's may be another one.
     Keyboard(NonNull<sys::wlr_keyboard>),
 
+    /// The surface with idle inhibitors whose signal it is, which is live then.
+    IdleSurface(NonNull<sys::wlr_surface>),
+
     /// The output this listener belongs to, for the per-output listeners.
     ///
     /// Carried here rather than looked up from the output's addon set at
@@ -6103,42 +6106,75 @@ unsafe extern "C" fn on_new_idle_inhibitor<S: Handlers>(
         let Some(surface) = NonNull::new((*inhibitor).surface) else {
             return;
         };
-        let link = |signal, notify| {
+        let link = |signal, notify, kind| {
             let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
-            Registration::link_bare(signal, notify, inner, std::ptr::null())
+            Registration::link(
+                signal,
+                notify,
+                inner,
+                std::ptr::null(),
+                std::ptr::null(),
+                kind,
+            )
         };
-        let events = &raw mut (*surface.as_ptr()).events;
-        let entry = crate::runtime::IdleInhibitorEntry {
-            surface,
-            destroy: link(
-                &raw mut (*inhibitor).events.destroy,
-                on_idle_inhibitor_destroy,
-            ),
-            _watch: [
-                link(&raw mut (*events).map, on_idle_inhibitor_shown_or_not),
-                link(&raw mut (*events).unmap, on_idle_inhibitor_shown_or_not),
-                // It may have a role by now that `install_surface_listeners` is not
-                // told of, such as one on a surface that nobody knows.
-                link(
-                    &raw mut (*events).client_commit,
-                    on_idle_inhibitor_shown_or_not,
-                ),
-            ],
-        };
-        runtime.inner.idle_inhibitors.borrow_mut().push(entry);
-        runtime.refresh_idle_inhibited();
+        let destroy = link(
+            &raw mut (*inhibitor).events.destroy,
+            on_idle_inhibitor_destroy,
+            BoundKind::Bare,
+        );
+        runtime.record_idle_inhibitor(surface, destroy, || {
+            let events = &raw mut (*surface.as_ptr()).events;
+            let kind = BoundKind::IdleSurface(surface);
+            let has_role = !(*surface.as_ptr()).role.is_null();
+            crate::runtime::IdleSurfaceWatch {
+                _shown: [
+                    link(&raw mut (*events).map, on_idle_surface_shown_or_not, kind),
+                    link(&raw mut (*events).unmap, on_idle_surface_shown_or_not, kind),
+                ],
+                // `install_surface_listeners` is not told of every role, such as one on
+                // a surface that nobody knows.
+                role: (!has_role).then(|| {
+                    link(
+                        &raw mut (*events).client_commit,
+                        on_idle_surface_client_commit,
+                        kind,
+                    )
+                }),
+            }
+        });
     }
 }
 
-/// The surface of an idle inhibitor is mapped or unmapped, which wlroots has noted by
-/// now, or may have a role that it had not.
-unsafe extern "C" fn on_idle_inhibitor_shown_or_not(
+/// A surface with idle inhibitors is mapped or unmapped, which wlroots has noted by
+/// now.
+unsafe extern "C" fn on_idle_surface_shown_or_not(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
 ) {
     // SAFETY: as for `on_idle_inhibitor_destroy`, but it stays linked.
-    let runtime = unsafe { Runtime::from_inner((*bound_of(l)).session.cast()) };
-    runtime.refresh_idle_inhibited();
+    let (runtime, kind) = unsafe {
+        let bound = bound_of(l);
+        (Runtime::from_inner((*bound).session.cast()), (*bound).kind)
+    };
+    if let BoundKind::IdleSurface(surface) = kind {
+        runtime.refresh_idle_inhibited_by(surface);
+    }
+}
+
+/// A surface with idle inhibitors may have a role that it had not. That unlinks this.
+unsafe extern "C" fn on_idle_surface_client_commit(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as for `on_idle_inhibitor_destroy`. All that is needed of it is copied
+    // before it goes.
+    let (runtime, kind) = unsafe {
+        let bound = bound_of(l);
+        (Runtime::from_inner((*bound).session.cast()), (*bound).kind)
+    };
+    if let BoundKind::IdleSurface(surface) = kind {
+        runtime.refresh_idle_inhibited_by_role(surface);
+    }
 }
 
 /// An idle inhibitor goes. The signal carries its surface, so it is known by the
@@ -6152,10 +6188,7 @@ unsafe extern "C" fn on_idle_inhibitor_destroy(
     // has moved on from.
     unsafe {
         let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
-        let mut inhibitors = runtime.inner.idle_inhibitors.borrow_mut();
-        inhibitors.retain(|it| it.destroy.listener_addr() != l as usize);
-        drop(inhibitors);
-        runtime.refresh_idle_inhibited();
+        runtime.forget_idle_inhibitor(l as usize);
     }
 }
 
@@ -9980,7 +10013,7 @@ unsafe fn install_surface_listeners<S: Handlers>(
 
         (*session).runtime.record_surface(id, raw);
         // An idle inhibitor of it may be older than its role.
-        (*session).runtime.refresh_idle_inhibited();
+        (*session).runtime.refresh_idle_inhibited_by(raw);
         Some((id, true))
     }
 }
