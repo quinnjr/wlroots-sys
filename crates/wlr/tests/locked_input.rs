@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::cell::OnceCell;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -299,6 +300,8 @@ struct Client {
     queue: EventQueue<Log>,
     globals: GlobalList,
     seat: wl_seat::WlSeat,
+    /// One for all, as popups of another one's surfaces are not allowed.
+    shell: OnceCell<xdg_wm_base::XdgWmBase>,
     log: Log,
     /// Its lock screen keeps the session from being idle.
     inhibits: bool,
@@ -322,6 +325,7 @@ impl Client {
             seat: globals.bind(&qh, 1..=5, ()).expect("wl_seat"),
             queue,
             globals,
+            shell: OnceCell::new(),
             log: Log {
                 name,
                 ..Log::default()
@@ -422,16 +426,38 @@ impl Client {
 
     /// It is not mapped yet.
     fn window_of(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
-        let window = self
-            .shell()
-            .get_xdg_surface(surface, &self.queue.handle(), ());
+        let window = self.xdg(surface);
         window.get_toplevel(&self.queue.handle(), ());
         window
     }
 
-    fn shell(&self) -> xdg_wm_base::XdgWmBase {
-        let shell = self.globals.bind(&self.queue.handle(), 1..=1, ());
-        shell.expect("xdg")
+    fn shell(&self) -> &xdg_wm_base::XdgWmBase {
+        self.shell.get_or_init(|| {
+            let shell = self.globals.bind(&self.queue.handle(), 3..=3, ());
+            shell.expect("xdg")
+        })
+    }
+
+    fn xdg(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
+        self.shell()
+            .get_xdg_surface(surface, &self.queue.handle(), ())
+    }
+
+    /// Where a popup is to be.
+    fn place(&self) -> xdg_positioner::XdgPositioner {
+        let place = self.shell().create_positioner(&self.queue.handle(), ());
+        place.set_size(64, 64);
+        place.set_anchor_rect(0, 0, 1, 1);
+        place
+    }
+
+    /// It is not mapped yet.
+    fn popup_of(
+        &self,
+        surface: &xdg_surface::XdgSurface,
+        parent: &xdg_surface::XdgSurface,
+    ) -> xdg_popup::XdgPopup {
+        surface.get_popup(Some(parent), &self.place(), &self.queue.handle(), ())
     }
 
     /// Map a surface that has a role, for the first time or again.
@@ -1452,13 +1478,8 @@ fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
         let window = film.surface();
         let parent = film.window_of(&window);
         film.show(&window);
-        let qh = film.queue.handle();
-        let positioner = film.shell().create_positioner(&qh, ());
-        positioner.set_size(64, 64);
-        positioner.set_anchor_rect(0, 0, 1, 1);
         let surface = film.surface();
-        let popup = film.shell().get_xdg_surface(&surface, &qh, ());
-        popup.get_popup(Some(&parent), &positioner, &qh, ());
+        film.popup_of(&film.xdg(&surface), &parent);
         let on_it = film.on(&surface);
         film.show(&surface);
         film.inhibit(&on_it);
@@ -1474,6 +1495,41 @@ fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
         film.hide(&window);
         watcher.sees_inhibited(false, "closed with the window");
     });
+}
+
+/// wlroots lets a client close a circle of popups, as an `xdg_surface` is a popup from
+/// before its parent is looked at, and stays one when its popup is gone.
+// Mutation check: go by the parents that wlroots has.
+#[test]
+fn popups_in_a_circle_are_seen_nowhere() {
+    for others in [false, true] {
+        with_stage(move |stage| {
+            let mut watcher = Watcher::new(stage);
+            let mut rogue = stage.connect("rogue");
+            let window = rogue.surface();
+            let parent = rogue.window_of(&window);
+            rogue.show(&window);
+            let surface = rogue.surface();
+            let first = rogue.xdg(&surface);
+            let mut popups = Vec::new();
+            if others {
+                rogue.popup_of(&first, &parent).destroy();
+                let second = rogue.xdg(&rogue.surface());
+                popups.push(rogue.popup_of(&second, &first));
+                popups.push(rogue.popup_of(&first, &second));
+            } else {
+                popups.push(rogue.popup_of(&first, &first));
+            }
+            rogue.inhibit(&surface);
+            surface.commit();
+            // Nobody else has it told that it may be mapped.
+            let popup = popups.last().expect("one");
+            popup.reposition(&rogue.place(), 1);
+            rogue.sync();
+            rogue.paint(&surface, 64, 64);
+            watcher.sees_inhibited(false, "in a circle");
+        });
+    }
 }
 
 #[test]

@@ -10419,8 +10419,7 @@ impl Runtime {
     ///
     /// `surface` must be live.
     unsafe fn may_inhibit_idle(&self, surface: NonNull<sys::wlr_surface>) -> bool {
-        // SAFETY: the caller's. A popup's parent is live for as long as the popup is a
-        // popup, and all of this only reads.
+        // SAFETY: the caller's. All of this only reads.
         unsafe {
             let is_mapped = (*surface.as_ptr()).mapped;
             if self.is_session_locked() {
@@ -10432,17 +10431,22 @@ impl Runtime {
             if !is_mapped {
                 return false;
             }
-            let mut root = sys::wlr_surface_get_root_surface(surface.as_ptr());
-            loop {
-                let popup = sys::wlr_xdg_popup_try_from_wlr_surface(root);
-                if popup.is_null() || (*popup).parent.is_null() {
-                    break;
+            let root = sys::wlr_surface_get_root_surface(surface.as_ptr());
+            let id = find_id(&raw const (*root).addons);
+            let window = if sys::wlr_xdg_popup_try_from_wlr_surface(root).is_null() {
+                id.map(ToplevelId)
+            } else {
+                // Not by wlroots' own parents: a client can make a popup its own.
+                let parent = id.and_then(|id| self.popup_parent(PopupId(id)));
+                match parent.and_then(|parent| parent.root(self)) {
+                    Some(PopupParent::Toplevel(id)) => Some(id),
+                    Some(PopupParent::Layer(_)) => None,
+                    // Nobody placed it, so it is not to be seen.
+                    Some(PopupParent::Popup(_)) | None => return false,
                 }
-                root = sys::wlr_surface_get_root_surface((*popup).parent);
-            }
-            let id = find_id(&raw const (*root).addons).map(ToplevelId);
+            };
             let ignored = self.inner.no_idle_inhibit.borrow();
-            id.is_none_or(|id| !ignored.contains(&id))
+            window.is_none_or(|id| !ignored.contains(&id))
         }
     }
 
@@ -13169,9 +13173,10 @@ impl Runtime {
 
     /// The maximum popup nesting this crate will walk.
     ///
-    /// wlroots cannot produce a cycle — a popup's parent is fixed when the role
-    /// object is created and a client cannot re-parent one — and no real menu
-    /// is anywhere near this deep. The cap is not about correctness of the
+    /// The table cannot have a cycle — a popup is recorded once, under a parent
+    /// that was recorded before it — and no real menu is anywhere near this
+    /// deep. wlroots' own `wlr_xdg_popup.parent` can have one, so never walk
+    /// that. The cap is not about correctness of the
     /// happy path; it is about the failure mode. Every walk here runs on the
     /// compositor's input path, and an unbounded walk over a corrupted table
     /// would hang the session, which a user cannot distinguish from a freeze. A
