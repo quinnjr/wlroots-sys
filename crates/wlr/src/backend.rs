@@ -6082,17 +6082,36 @@ unsafe extern "C" fn on_new_idle_inhibitor<S: Handlers>(
         let Some(surface) = NonNull::new((*inhibitor).surface) else {
             return;
         };
-        let destroy = Registration::link_bare(
-            &raw mut (*inhibitor).events.destroy,
-            on_idle_inhibitor_destroy,
-            Rc::as_ptr(&runtime.inner).cast::<()>(),
-            std::ptr::null(),
-        );
-        let mut inhibitors = runtime.inner.idle_inhibitors.borrow_mut();
-        inhibitors.push((surface, destroy));
-        drop(inhibitors);
+        let link = |signal, notify| {
+            let inner = Rc::as_ptr(&runtime.inner).cast::<()>();
+            Registration::link_bare(signal, notify, inner, std::ptr::null())
+        };
+        let events = &raw mut (*surface.as_ptr()).events;
+        let entry = crate::runtime::IdleInhibitorEntry {
+            surface,
+            destroy: link(
+                &raw mut (*inhibitor).events.destroy,
+                on_idle_inhibitor_destroy,
+            ),
+            _watch: [
+                link(&raw mut (*events).map, on_idle_inhibitor_shown_or_not),
+                link(&raw mut (*events).unmap, on_idle_inhibitor_shown_or_not),
+            ],
+        };
+        runtime.inner.idle_inhibitors.borrow_mut().push(entry);
         runtime.refresh_idle_inhibited();
     }
+}
+
+/// The surface of an idle inhibitor is mapped or unmapped, which wlroots has noted by
+/// now.
+unsafe extern "C" fn on_idle_inhibitor_shown_or_not(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: as for `on_idle_inhibitor_destroy`, but it stays linked.
+    let runtime = unsafe { Runtime::from_inner((*bound_of(l)).session.cast()) };
+    runtime.refresh_idle_inhibited();
 }
 
 /// An idle inhibitor goes. The signal carries its surface, so it is known by the
@@ -6107,7 +6126,7 @@ unsafe extern "C" fn on_idle_inhibitor_destroy(
     unsafe {
         let runtime = Runtime::from_inner((*bound_of(l)).session.cast());
         let mut inhibitors = runtime.inner.idle_inhibitors.borrow_mut();
-        inhibitors.retain(|(_, destroy)| destroy.listener_addr() != l as usize);
+        inhibitors.retain(|it| it.destroy.listener_addr() != l as usize);
         drop(inhibitors);
         runtime.refresh_idle_inhibited();
     }

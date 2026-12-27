@@ -1,6 +1,6 @@
 //! What keyboards and pointers that clients bring along can do while the session is
 //! locked, whether an input method writes or reads anything there, whether it can be
-//! idle then, and what a locker that may not unlock can.
+//! idle then or at other times, and what a locker that may not unlock can.
 //!
 //! The clients are real ones, on a thread of their own, and log what they are told.
 //! What nobody brought along is a `wlr_keyboard` that the test makes itself and has
@@ -38,7 +38,9 @@ use wayland_protocols::wp::security_context::v1::client::{
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
     zwp_input_popup_surface_v2,
@@ -46,12 +48,13 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use wlr::{
-    AxisSource, Backend, Display, Interest, KeyEvent, Output, PointerAxis, Readiness, Runtime,
-    SourceId, Toplevel, ToplevelId, Until, VirtualDevice, VirtualInput, VirtualKeyboardId,
+    AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, Output, PointerAxis, Readiness,
+    Runtime, SourceId, Toplevel, ToplevelId, Until, VirtualDevice, VirtualInput, VirtualKeyboardId,
 };
 use wlr_sys as sys;
 
@@ -171,6 +174,9 @@ impl wlr::FdHandler for App {
 impl wlr::ToplevelHandler for App {
     fn mapped(&mut self, toplevel: &Toplevel<'_>) {
         self.window = Some(toplevel.id());
+    }
+    fn layer_surface_commit(&mut self, surface: &LayerSurface<'_>) {
+        self.runtime.configure_layer_surface(surface.id(), 64, 64);
     }
 }
 impl wlr::SeatHandler for App {
@@ -402,17 +408,50 @@ impl Client {
         self.log.lines.clear();
     }
 
-    fn open_window(&mut self) {
-        let qh = self.queue.handle();
-        let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&qh, 1..=1, ()).expect("xdg");
+    fn open_window(&mut self) -> wl_surface::WlSurface {
         let surface = self.surface();
-        shell
-            .get_xdg_surface(&surface, &qh, ())
-            .get_toplevel(&qh, ());
+        self.window_of(&surface);
+        self.show(&surface);
+        surface
+    }
+
+    /// It is not mapped yet.
+    fn window_of(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
+        let window = self
+            .shell()
+            .get_xdg_surface(surface, &self.queue.handle(), ());
+        window.get_toplevel(&self.queue.handle(), ());
+        window
+    }
+
+    fn shell(&self) -> xdg_wm_base::XdgWmBase {
+        let shell = self.globals.bind(&self.queue.handle(), 1..=1, ());
+        shell.expect("xdg")
+    }
+
+    /// Map a surface that has a role, for the first time or again.
+    fn show(&mut self, surface: &wl_surface::WlSurface) {
         surface.commit();
         self.sync();
         self.sync();
-        self.paint(&surface, 64, 64);
+        self.paint(surface, 64, 64);
+    }
+
+    fn hide(&mut self, surface: &wl_surface::WlSurface) {
+        surface.attach(None, 0, 0);
+        surface.commit();
+        self.sync();
+    }
+
+    /// A surface on this one, to be seen once this one is committed.
+    fn on(&mut self, surface: &wl_surface::WlSurface) -> wl_surface::WlSurface {
+        let qh = self.queue.handle();
+        let compositor: wl_subcompositor::WlSubcompositor =
+            self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
+        let on_it = self.surface();
+        compositor.get_subsurface(&on_it, surface, &qh, ());
+        self.paint(&on_it, 16, 16);
+        on_it
     }
 
     /// Lock the session, and wait until it is.
@@ -426,10 +465,7 @@ impl Client {
             let surface = self.surface();
             if self.inhibits {
                 // On what is on it, which is the same.
-                let compositor: wl_subcompositor::WlSubcompositor =
-                    self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
-                let on_it = self.surface();
-                compositor.get_subsurface(&on_it, &surface, &qh, ());
+                let on_it = self.on(&surface);
                 self.inhibit(&on_it);
             }
             self.lock_surface = Some(lock.get_lock_surface(&surface, &output, &qh, ()));
@@ -644,6 +680,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
     let runtime = Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 3).expect("xdg-shell");
+    runtime
+        .create_layer_shell(&display, 4)
+        .expect("layer-shell");
     runtime.create_seat(&display, "seat0").expect("seat");
     runtime
         .create_virtual_keyboard_manager(&display)
@@ -1211,7 +1250,7 @@ fn a_lock_screen_that_is_none_any_more_does_not_keep_the_screen_on() {
 fn only_the_lock_screen_keeps_a_locked_screen_on() {
     with_stage(|stage| {
         let mut film = stage.connect("film");
-        let surface = film.surface();
+        let surface = film.open_window();
         let inhibitor = film.inhibit(&surface);
         film.sync();
         let mut watcher = stage.connect("watcher");
@@ -1252,6 +1291,153 @@ fn only_the_lock_screen_keeps_a_locked_screen_on() {
         assert_eq!(watcher.told(), ["back"]);
         std::thread::sleep(2 * IDLE);
         assert_eq!(watcher.told(), [""; 0]);
+    });
+}
+
+/// A client that is told when nobody is there.
+struct Watcher {
+    client: Client,
+    is_idle: bool,
+}
+
+impl Watcher {
+    fn new(stage: &Stage) -> Self {
+        let mut client = stage.connect("watcher");
+        client.watch_idle();
+        let is_idle = false;
+        Self { client, is_idle }
+    }
+
+    /// Whether something keeps the session from being idle from now on, and nothing
+    /// changes that by itself.
+    fn sees_inhibited(&mut self, inhibited: bool, when: &str) {
+        match (self.is_idle, inhibited) {
+            (true, true) => assert_eq!(self.client.told(), ["back"], "{when}"),
+            (false, false) => self.client.until("idle"),
+            _ => {}
+        }
+        self.is_idle = !inhibited;
+        std::thread::sleep(2 * IDLE);
+        assert_eq!(self.client.told(), [""; 0], "{when}");
+    }
+}
+
+/// Also one that is made before the surface is a window, on the window itself or on
+/// something in it.
+// Mutation checks: count one that is not mapped; do not hear of the map, or of the
+// unmap; let a surface on the window go by itself; count what is said not to; forget
+// that when the window is unmapped.
+#[test]
+fn an_idle_inhibitor_counts_while_its_window_is_there_to_be_seen() {
+    for within in [false, true] {
+        with_stage(move |stage| {
+            let mut watcher = Watcher::new(stage);
+            let mut film = stage.connect("film");
+            let window = film.surface();
+            let surface = if within {
+                film.on(&window)
+            } else {
+                window.clone()
+            };
+            let inhibitor = film.inhibit(&surface);
+            film.window_of(&window);
+            film.sync();
+            watcher.sees_inhibited(false, "not mapped yet");
+            film.show(&window);
+            watcher.sees_inhibited(true, "mapped");
+            film.hide(&window);
+            watcher.sees_inhibited(false, "unmapped");
+            film.show(&window);
+            watcher.sees_inhibited(true, "mapped again");
+
+            let say = |stage: &mut Stage, counts| {
+                let said = stage.run(move |app| {
+                    let window = app.window.expect("a window");
+                    app.runtime.set_toplevel_idle_inhibit(window, counts)
+                });
+                assert_eq!(said, Some(()));
+            };
+            say(stage, false);
+            watcher.sees_inhibited(false, "minimized");
+            say(stage, false);
+            film.hide(&window);
+            film.show(&window);
+            watcher.sees_inhibited(false, "minimized still");
+            // Another window is not concerned.
+            let mut other = stage.connect("other");
+            let others = other.open_window();
+            let its = other.inhibit(&others);
+            other.sync();
+            watcher.sees_inhibited(true, "another one");
+            its.destroy();
+            other.sync();
+            watcher.sees_inhibited(false, "the other one gone");
+            stage.run(|app| app.window = None);
+            film.hide(&window);
+            film.show(&window);
+            say(stage, true);
+            watcher.sees_inhibited(true, "shown again");
+            inhibitor.destroy();
+            film.sync();
+            watcher.sees_inhibited(false, "gone");
+        });
+    }
+}
+
+// Mutation check: go by the popup itself.
+#[test]
+fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut film = stage.connect("film");
+        let window = film.surface();
+        let parent = film.window_of(&window);
+        film.show(&window);
+        let qh = film.queue.handle();
+        let positioner = film.shell().create_positioner(&qh, ());
+        positioner.set_size(64, 64);
+        positioner.set_anchor_rect(0, 0, 1, 1);
+        let surface = film.surface();
+        let popup = film.shell().get_xdg_surface(&surface, &qh, ());
+        popup.get_popup(Some(&parent), &positioner, &qh, ());
+        let on_it = film.on(&surface);
+        film.show(&surface);
+        film.inhibit(&on_it);
+        film.sync();
+        watcher.sees_inhibited(true, "open");
+        for counts in [false, true] {
+            stage.run(move |app| {
+                let window = app.window.expect("a window");
+                app.runtime.set_toplevel_idle_inhibit(window, counts);
+            });
+            watcher.sees_inhibited(counts, "by the window");
+        }
+        film.hide(&window);
+        watcher.sees_inhibited(false, "closed with the window");
+    });
+}
+
+#[test]
+fn an_idle_inhibitor_of_a_panel_counts_while_that_is_mapped() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut panel = stage.connect("panel");
+        let surface = panel.surface();
+        panel.inhibit(&surface);
+        panel.sync();
+        watcher.sees_inhibited(false, "it is nothing yet");
+        let qh = panel.queue.handle();
+        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+            panel.globals.bind(&qh, 1..=4, ()).expect("layer shell");
+        let layer = zwlr_layer_shell_v1::Layer::Top;
+        let on_it = shell.get_layer_surface(&surface, None, layer, "panel".into(), &qh, ());
+        on_it.set_size(64, 64);
+        panel.show(&surface);
+        watcher.sees_inhibited(true, "mapped");
+        panel.hide(&surface);
+        watcher.sees_inhibited(false, "unmapped");
+        panel.show(&surface);
+        watcher.sees_inhibited(true, "mapped again");
     });
 }
 
@@ -1520,6 +1706,21 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Log {
     }
 }
 
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Log {
+    fn event(
+        _: &mut Self,
+        surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            surface.ack_configure(serial);
+        }
+    }
+}
+
 impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for Log {
     fn event(
         log: &mut Self,
@@ -1578,3 +1779,6 @@ delegate_noop!(Log: ignore wl_buffer::WlBuffer);
 delegate_noop!(Log: ignore wl_surface::WlSurface);
 delegate_noop!(Log: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Log: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Log: ignore xdg_popup::XdgPopup);
+delegate_noop!(Log: xdg_positioner::XdgPositioner);
+delegate_noop!(Log: zwlr_layer_shell_v1::ZwlrLayerShellV1);

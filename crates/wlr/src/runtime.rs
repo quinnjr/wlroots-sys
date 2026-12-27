@@ -2911,10 +2911,12 @@ pub(crate) struct RuntimeInner {
     /// `extern "C"` frames that must not be able to fail on a borrow.
     pub(crate) pointer_grab: std::cell::Cell<Option<PointerGrab>>,
 
-    /// The surface of each idle inhibitor there is, with the listener that takes it
-    /// out. The surface is live, as the inhibitor goes with it.
-    pub(crate) idle_inhibitors:
-        RefCell<Vec<(NonNull<sys::wlr_surface>, crate::backend::Registration)>>,
+    /// Each idle inhibitor there is.
+    pub(crate) idle_inhibitors: RefCell<Vec<IdleInhibitorEntry>>,
+
+    /// The toplevels whose idle inhibitors do not count, by
+    /// [`Runtime::set_toplevel_idle_inhibit`]. Each has an entry in `toplevels`.
+    no_idle_inhibit: RefCell<HashSet<ToplevelId>>,
 
     /// The `ext_session_lock_manager_v1` global, once created — lets a locker
     /// (e.g. a lock screen) lock the session. `Option`, same rationale as the
@@ -3527,6 +3529,15 @@ pub(crate) struct RuntimeInner {
     /// equal and pass falsely (ABA) — tolerable for a debug-only detector that
     /// makes no safety guarantee a release build relies on.
     pub(crate) pinned_display: std::cell::Cell<usize>,
+}
+
+/// An idle inhibitor. Its surface is live, as it goes with that.
+pub(crate) struct IdleInhibitorEntry {
+    pub(crate) surface: NonNull<sys::wlr_surface>,
+    /// Takes it out.
+    pub(crate) destroy: crate::backend::Registration,
+    /// The surface's `map` and `unmap`.
+    pub(crate) _watch: [crate::backend::Registration; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -4414,6 +4425,7 @@ impl Runtime {
                 idle_notifier: RefCell::new(None),
                 idle_inhibit_manager: RefCell::new(None),
                 idle_inhibitors: RefCell::new(Vec::new()),
+                no_idle_inhibit: RefCell::new(HashSet::new()),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
                 security_context_manager_alive: std::cell::Cell::new(false),
@@ -10346,12 +10358,14 @@ impl Runtime {
     /// [`create_idle_notifier`](Runtime::create_idle_notifier) is for from taking
     /// the session for idle. Errors if called twice.
     ///
-    /// Each inhibitor counts for as long as it is there, whether its surface can be
-    /// seen or not. But while the session is locked only those of the lock screen
-    /// count, since 0.20.43: nothing else can be seen then, for which the protocol
-    /// has an inhibitor do nothing. The others count again after the unlock. As
-    /// either changes whether the session can be idle, the time until it is begins
-    /// anew.
+    /// By the protocol an inhibitor does nothing while its surface can't be seen. So
+    /// it counts while the surface is mapped, since 0.20.44, and one whose surface is
+    /// no window, panel or the like never does. What else hides a window only you
+    /// know: say so by
+    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). While the
+    /// session is locked only those of the lock screen count, since 0.20.43. The
+    /// others count again after the unlock. As each of these changes whether the
+    /// session can be idle, the time until it is begins anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10372,6 +10386,61 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
+    /// Whether idle inhibitors of this window count, of its popups and subsurfaces as
+    /// well. They do unless you say otherwise. Say so when the user minimizes the
+    /// window or goes to another workspace, or a film that nobody can see keeps the
+    /// screen on, and take it back when it is shown again. It stays as you set it
+    /// while the client unmaps the window and maps it again. A window that is not
+    /// mapped has none that count either way, nor has any but the lock screen while
+    /// the session is locked.
+    ///
+    /// There is no such thing for X11 windows, as Xwayland makes no inhibitors.
+    ///
+    /// `None` for an unknown or stale id.
+    pub fn set_toplevel_idle_inhibit(&self, id: ToplevelId, counts: bool) -> Option<()> {
+        self.toplevel_entry(id)?;
+        let mut ignored = self.inner.no_idle_inhibit.borrow_mut();
+        let changed = if counts {
+            ignored.remove(&id)
+        } else {
+            ignored.insert(id)
+        };
+        drop(ignored);
+        if changed {
+            self.refresh_idle_inhibited();
+        }
+        Some(())
+    }
+
+    /// Whether an idle inhibitor of `surface` counts now.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live.
+    unsafe fn may_inhibit_idle(&self, surface: NonNull<sys::wlr_surface>) -> bool {
+        // SAFETY: the caller's. A popup's parent is live for as long as the popup is a
+        // popup, and all of this only reads.
+        unsafe {
+            if !(*surface.as_ptr()).mapped {
+                return false;
+            }
+            if self.is_session_locked() {
+                return self.is_of_lock_screen(surface);
+            }
+            let mut root = sys::wlr_surface_get_root_surface(surface.as_ptr());
+            loop {
+                let popup = sys::wlr_xdg_popup_try_from_wlr_surface(root);
+                if popup.is_null() || (*popup).parent.is_null() {
+                    break;
+                }
+                root = sys::wlr_surface_get_root_surface((*popup).parent);
+            }
+            let id = find_id(&raw const (*root).addons).map(ToplevelId);
+            let ignored = self.inner.no_idle_inhibit.borrow();
+            id.is_none_or(|id| !ignored.contains(&id))
+        }
+    }
+
     /// Whether `surface` is one of the active lock's, or on one.
     ///
     /// # Safety
@@ -10385,15 +10454,14 @@ impl Runtime {
     }
 
     /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
-    /// another one or one less, and when others count. wlroots begins the time until
+    /// another one or one less, and when others may count. wlroots begins the time until
     /// someone is idle anew if that changes something, and only then.
     pub(crate) fn refresh_idle_inhibited(&self) {
         if let Some(notifier) = self.idle_notifier() {
             let inhibitors = self.inner.idle_inhibitors.borrow();
-            let inhibited = inhibitors.iter().any(|(surface, _)| {
-                // SAFETY: the surface is live. This only reads it and its role.
-                !self.is_session_locked() || unsafe { self.is_of_lock_screen(*surface) }
-            });
+            // SAFETY: the surface of each is live.
+            let inhibited =
+                (inhibitors.iter()).any(|it| unsafe { self.may_inhibit_idle(it.surface) });
             drop(inhibitors);
             // SAFETY: `notifier` is display-owned and lives as long as this
             // runtime.
@@ -12875,6 +12943,7 @@ impl Runtime {
             .borrow_mut()
             .retain(|_, entry| entry.parent != Some(id));
 
+        self.inner.no_idle_inhibit.borrow_mut().remove(&id);
         let entry = self.inner.toplevels.borrow_mut().remove(&id);
         if let Some(entry) = entry {
             self.inner
@@ -12952,6 +13021,7 @@ impl Runtime {
             .borrow_mut()
             .retain(|_, entry| entry.parent.is_none());
         self.inner.toplevels.borrow_mut().clear();
+        self.inner.no_idle_inhibit.borrow_mut().clear();
         self.inner.tree_to_toplevel.borrow_mut().clear();
         // Mirrors `forget_toplevel`'s own decoration purge, at run
         // granularity instead of per-toplevel — see that method's comment.

@@ -570,6 +570,11 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 - `ToplevelHandler::decoration_created` and `decoration_destroyed` tell of the xdg-decoration object itself. A client without one draws its own title bar, and one that has it and states no preference leaves that to you. The first comes before `initial_commit`, so in time for the size.
 - `ToplevelHandler::request_minimize` is the request to be minimized, which was read into `ToplevelRequested` only. Offer it by `WmCapabilities::MINIMIZE`, or most clients show no button for it.
 - `XwaylandSurface::decorations` says whether an X11 window wants a title bar and borders from you (`_MOTIF_WM_HINTS`), and `ToplevelHandler::xwayland_decorations_changed` that it may have changed.
+- `Runtime::set_toplevel_idle_inhibit` says whether the idle inhibitors of a window count. Say `false` while it is minimized or on a workspace that is not shown.
+
+### Changed behaviour
+
+- An idle inhibitor counts only while its surface is mapped, as the protocol has it. It used to count for as long as it existed, so a video player that had hidden its window kept the screen on. One whose surface is never mapped, as some tools without a window make it, does nothing now.
 
 No public signatures changed.
 
