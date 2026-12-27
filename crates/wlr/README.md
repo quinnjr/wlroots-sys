@@ -561,7 +561,7 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
-## Unreleased
+## 0.20.45 — sliders and menus with the button held
 
 ### Fixed
 
