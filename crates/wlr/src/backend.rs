@@ -12922,8 +12922,10 @@ fn button_action(pressed: bool, held_before: usize) -> ButtonAction {
 ///   *dropped*, not merely bypassed: a drag that ends mid-chord frees its
 ///   surface, and a later allocation can hand the same address back. Keeping
 ///   the record around would leave that recycled address able to compare equal
-///   to a surface the user never pressed. A popup grab is another matter: it
-///   says which client gets the pointer, and the pressed surface keeps it.
+///   to a surface the user never pressed. (wlroots 0.20.3 takes the focus away
+///   as a drag starts and gives it to nothing until the end, so `focus_matches`
+///   is false as well then. It is not promised.) A popup grab is another matter:
+///   it says which client gets the pointer, and the pressed surface keeps it.
 /// * `held == 0` — no button is down, so there is nothing to grab for.
 ///   Cannot normally arise (the release clears the grab), but a release
 ///   wlroots never saw would otherwise wedge one.
@@ -12960,7 +12962,13 @@ unsafe fn grab_in_force(runtime: &Runtime, seat: *mut sys::wlr_seat) -> Option<P
             pointer_focused_surface(seat),
         )
     };
-    let focus_matches = !focused.is_null() && focused == grab.surface;
+    // A menu that was opened by the press may have closed under the pointer. The
+    // button is still for the others then: another menu, or the one it was on.
+    let focus_matches = if focused.is_null() {
+        grab.opened_for.is_some() && grab.opened_for == runtime.client_of_popups_with_pointer()
+    } else {
+        focused == grab.surface
+    };
     if grab_still_applies(dragging, held, focus_matches) {
         return Some(grab);
     }
@@ -12998,7 +13006,63 @@ unsafe fn record_pointer_grab(runtime: &Runtime, seat: *mut sys::wlr_seat, x: f6
         ref_ly: y,
         ref_sx: sx,
         ref_sy: sy,
+        opened_for: None,
     }));
+}
+
+/// Hand the implicit grab on to what is under the cursor, if the press opened a
+/// popup: with a menu that opens on a press, the user goes on to an item with the
+/// button held, and lets go there. Returns the grab as it is after that.
+///
+/// It goes to surfaces of the client only that has the popups, back to the one
+/// that was pressed as well. Over anything else the last one keeps it, so that it
+/// hears of the release. A slider in a popup keeps it all the time, as no popup
+/// came since that was pressed.
+///
+/// GTK's menus take no part in it without the enter: nothing in one lights up, and
+/// the release does nothing.
+///
+/// # Safety
+///
+/// `session` must be this callback's own live `Session`, `seat` its live seat and
+/// `grab` in force: see [`grab_in_force`].
+unsafe fn follow_into_popup<S: Handlers>(
+    session: *const Session<'_, S>,
+    frame: &PointerFrame,
+    seat: *mut sys::wlr_seat,
+    grab: PointerGrab,
+    x: f64,
+    y: f64,
+) -> PointerGrab {
+    // SAFETY: `session` is live per this function's contract.
+    let runtime = unsafe { (*session).runtime };
+    let Some(client) = grab.opened_for else {
+        return grab;
+    };
+    if runtime.client_of_popups_with_pointer() != Some(client) {
+        return grab;
+    }
+    let Some((surface, sx, sy)) = runtime.leaf_surface_at(x, y) else {
+        return grab;
+    };
+    // SAFETY: the hit test returns a live surface, and `seat` is live.
+    unsafe {
+        if surface == pointer_focused_surface(seat) || Runtime::surface_client(surface) != client {
+            return grab;
+        }
+        frame.send_enter_with_buttons(surface, sx, sy);
+        update_pointer_constraint_activation(session, surface, seat);
+    }
+    let grab = PointerGrab {
+        surface,
+        ref_lx: x,
+        ref_ly: y,
+        ref_sx: sx,
+        ref_sy: sy,
+        ..grab
+    };
+    runtime.set_pointer_grab(Some(grab));
+    grab
 }
 
 /// Deliver a motion for a cursor now at layout `(x, y)`: to the surface
@@ -13018,6 +13082,7 @@ unsafe fn record_pointer_grab(runtime: &Runtime, seat: *mut sys::wlr_seat, x: f6
 ///   pointer-constraint activation either — which is correct, because
 ///   activation follows the focused surface and the focused surface is
 ///   exactly what does not change here.
+/// * Unless the press opened a popup: see [`follow_into_popup`].
 /// * If the grab no longer applies — the surface was destroyed (wlroots
 ///   nulls the seat's focus) or focus moved out from under it — the grab is
 ///   dropped and the ordinary path runs.
@@ -13040,6 +13105,8 @@ unsafe fn pointer_motion_to_focus<S: Handlers>(
     };
     // SAFETY: `seat` is the frame's captured live seat.
     if let Some(grab) = unsafe { grab_in_force(runtime, seat.as_ptr()) } {
+        // SAFETY: as above, and the grab is in force.
+        let grab = unsafe { follow_into_popup(session, frame, seat.as_ptr(), grab, x, y) };
         let (sx, sy) = grab.surface_coords(x, y);
         frame.send_motion(time_msec, sx, sy);
         return;
@@ -13396,14 +13463,20 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
             let action = button_action(pressed, pointer_button_count(seat));
             // Also drops one that a drag, or the end of its surface, has
             // invalidated: a stale one must not outlive the surface it names.
-            let is_held = grab_in_force(runtime, seat).is_some();
+            let held = grab_in_force(runtime, seat);
+            if let Some(grab) = held
+                && pointer_focused_surface(seat).is_null()
+            {
+                // What it was handed on to has gone, with no motion since.
+                follow_into_popup(session, &frame, seat, grab, x, y);
+            }
             let popups = runtime.popups_have_pointer();
             // A drag owns the routing of both the enter and the button. So does
             // a popup grab when the surface that was pressed is gone: it closes
             // the popups for a button that no surface gets, so there has to be
             // one before the button.
-            let routes_itself =
-                is_dragging(runtime, seat) || (popups && !is_held && action != ButtonAction::Begin);
+            let routes_itself = is_dragging(runtime, seat)
+                || (popups && held.is_none() && action != ButtonAction::Begin);
             if routes_itself {
                 enter_surface_under_cursor(session, &frame, x, y, time_msec);
                 notify();
@@ -13417,10 +13490,8 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
                     // the grab from whatever that left focused.
                     ButtonAction::Begin => {
                         enter_surface_under_cursor(session, &frame, x, y, time_msec);
-                        if !popups {
-                            let pressed = (*seat).pointer_state.focused_surface;
-                            runtime.focus_pressed_lock_surface(pressed);
-                        }
+                        let pressed = (*seat).pointer_state.focused_surface;
+                        runtime.focus_pressed_lock_surface(pressed);
                         notify();
                         record_pointer_grab(runtime, seat, x, y);
                     }
@@ -18248,6 +18319,7 @@ mod implicit_grab_tests {
             ref_ly: ly,
             ref_sx: sx,
             ref_sy: sy,
+            opened_for: None,
         }
     }
 

@@ -25,6 +25,9 @@ use wayland_client::{
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_pointer_constraints_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -90,7 +93,7 @@ impl wlr::SeatHandler for App {
 
 /// What a client was told of its pointer: `menu 5,5` for where it came in, `5,5` for where
 /// it went, `+` and `-` for the left button, `+273` for another, `leave`, and `done` for a
-/// popup. `drag 5,5` is where something that is dragged came in, and `drop` where it ended.
+/// popup, and `confined`. `drag 5,5` is where something that is dragged came in, and `drop` where it ended.
 #[derive(Default)]
 struct Log {
     lines: Vec<String>,
@@ -104,13 +107,20 @@ struct Log {
 struct Shown {
     surface: wl_surface::WlSurface,
     xdg: xdg_surface::XdgSurface,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
     popup: Option<xdg_popup::XdgPopup>,
 }
 
 impl Shown {
-    fn close(self) {
+    /// Once `client` has read what it is told of it: the library no longer knows whose
+    /// surface an event was for after this.
+    fn close(self, client: &mut Client) {
+        client.sync();
         if let Some(popup) = self.popup {
             popup.destroy();
+        }
+        if let Some(toplevel) = self.toplevel {
+            toplevel.destroy();
         }
         self.xdg.destroy();
         self.surface.destroy();
@@ -186,13 +196,14 @@ impl Client {
         let qh = self.queue.handle();
         let surface = self.surface(name);
         let xdg = self.shell.get_xdg_surface(&surface, &qh, ());
-        xdg.get_toplevel(&qh, ());
+        let toplevel = xdg.get_toplevel(&qh, ());
         surface.commit();
         self.sync();
         self.paint(&surface, SIZE, SIZE);
         Shown {
             surface,
             xdg,
+            toplevel: Some(toplevel),
             popup: None,
         }
     }
@@ -215,6 +226,7 @@ impl Client {
         Shown {
             surface,
             xdg,
+            toplevel: None,
             popup: Some(popup),
         }
     }
@@ -363,6 +375,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
         .create_virtual_pointer_manager(&display)
         .expect("virtual pointers");
     runtime
+        .create_pointer_constraints_manager(&display)
+        .expect("constraints");
+    runtime
         .create_session_lock_manager(&display)
         .expect("session lock");
     let socket = display.add_socket_auto().expect("socket");
@@ -457,23 +472,328 @@ fn what_is_pressed_in_a_popup_keeps_the_pointer() {
     });
 }
 
-/// The window has the pointer until the button that opened the popup is released.
+/// As in a menu bar: press, go on into the menu that opens, and let go over an item. That
+/// has to know that the pointer came in, and then of the release.
+// Mutation checks: keep what was pressed all the same; forget the button at the enter; do
+// not record what was entered.
 #[test]
-fn a_popup_that_opens_on_a_press_gets_the_pointer_after_the_release() {
+fn a_menu_that_opens_on_a_press_gets_the_pointer_and_the_release() {
     with_stage(|stage| {
         let mut client = stage.connect();
         let window = client.window("window");
         stage.to(5, 5);
         stage.press();
         client.told();
+        let menu = client.popup("menu", &window);
+        stage.to(6, 6);
+        assert_eq!(client.told(), ["6,6"], "not in it yet");
+        stage.to(5, 69);
+        assert_eq!(client.told(), ["leave", "menu 5,5"]);
+        stage.to(7, 70);
+        assert_eq!(client.told(), ["7,6"]);
+        stage.release();
+        assert_eq!(client.told(), ["-"]);
+        stage.press();
+        // What is pressed now is not what opened it.
+        stage.to(5, 5);
+        stage.release();
+        assert_eq!(client.told(), ["+", "5,-59", "-", "leave", "window 5,5"]);
+
+        // A click opens it as well, and is all the window's.
+        menu.close(&mut client);
+        stage.press();
+        client.popup("menu", &window);
+        stage.release();
+        stage.to(5, 69);
+        assert_eq!(client.told(), ["+", "-", "leave", "menu 5,5"]);
+    });
+}
+
+/// It is as in the menu itself, there and back, and on to what opened them all.
+// Mutation check: take the one that was entered for the one that was pressed.
+#[test]
+fn a_submenu_may_open_with_the_button_held() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        stage.to(5, 5);
+        stage.press();
+        client.told();
+        let menu = client.popup("menu", &window);
+        stage.to(5, 69);
+        assert_eq!(client.told(), ["leave", "menu 5,5"]);
+        let submenu = client.popup("submenu", &menu);
+        stage.to(5, 133);
+        assert_eq!(client.told(), ["leave", "submenu 5,5"]);
+        stage.to(5, 70);
+        assert_eq!(client.told(), ["leave", "menu 5,6"]);
+        stage.to(5, 134);
+        client.told();
+        // It goes with the pointer on it, and the menu has the button.
+        submenu.close(&mut client);
+        client.told();
+        stage.to(5, 71);
+        assert_eq!(client.told(), ["menu 5,7"]);
+        stage.to(7, 7);
+        assert_eq!(client.told(), ["leave", "window 7,7"]);
+        stage.release();
+        assert_eq!(client.told(), ["-"]);
+        stage.nothing_is_held(&mut client);
+    });
+}
+
+/// It keeps the pointer over what is not the client's, to hear of the release.
+// Mutation checks: hand the pointer to any client; to nothing.
+#[test]
+fn a_menu_that_opened_on_a_press_may_be_left() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        let mut other = stage.connect();
+        other.window("other");
+        stage.to(5, 5);
+        stage.press();
+        client.told();
         client.popup("menu", &window);
         stage.to(5, 69);
-        assert_eq!(client.told(), ["5,69"]);
+        client.told();
+        stage.to(205, 5);
+        assert_eq!(client.told(), ["205,-59"], "on another's window");
+        stage.to(5, 300);
+        assert_eq!(client.told(), ["5,236"], "on nothing");
+        stage.button_of(RIGHT, true);
         stage.release();
-        assert_eq!(client.told(), ["-", "leave", "menu 5,5"]);
+        stage.to(5, 70);
+        stage.to(5, 5);
+        assert_eq!(
+            client.told(),
+            ["+273", "-", "5,6", "leave", "window 5,5"],
+            "a button is held still"
+        );
+        stage.to(205, 5);
+        client.told();
+        stage.button_of(RIGHT, false);
+        assert_eq!(client.told(), ["-273", "leave"]);
+        assert_eq!(other.told(), [""; 0]);
+    });
+}
+
+/// As with the pointer moved along a menu bar. There are as many popups as before.
+// Mutation checks: count the popups; let go of the button when the first one closes.
+#[test]
+fn a_menu_may_give_way_to_another_with_the_button_held() {
+    with_stage(|stage| {
+        // It was open before the press.
+        let (mut client, window, menu) = stage.menu();
+        stage.to(5, 5);
         stage.press();
+        client.told();
+        menu.close(&mut client);
+        let menu = client.popup("second", &window);
+        stage.to(5, 69);
+        assert_eq!(client.told(), ["leave", "second 5,5"]);
+        // The pointer is on it as it goes, and does not move.
+        menu.close(&mut client);
+        let menu = client.popup("third", &window);
+        client.told();
         stage.release();
-        assert_eq!(client.told(), ["+", "-"]);
+        assert_eq!(client.told(), ["third 5,5", "-"]);
+
+        // With another button, which is held on, and with a move.
+        stage.to(5, 5);
+        stage.press();
+        client.told();
+        menu.close(&mut client);
+        let menu = client.popup("fourth", &window);
+        stage.to(5, 69);
+        client.told();
+        menu.close(&mut client);
+        let menu = client.popup("fifth", &window);
+        client.told();
+        stage.to(6, 70);
+        stage.button_of(RIGHT, true);
+        stage.button_of(RIGHT, false);
+        stage.release();
+        assert_eq!(client.told(), ["fifth 6,6", "+273", "-273", "-"]);
+
+        // With none after it the button is nobody's, as the window was told to forget it.
+        stage.to(5, 5);
+        stage.press();
+        client.told();
+        menu.close(&mut client);
+        let menu = client.popup("sixth", &window);
+        stage.to(5, 69);
+        client.told();
+        menu.close(&mut client);
+        client.told();
+        stage.to(5, 6);
+        assert_eq!(client.told(), ["window 5,6"]);
+        stage.release();
+        assert_eq!(client.told(), [""; 0]);
+        stage.nothing_is_held(&mut client);
+    });
+}
+
+/// As a menu of the right button does. The release of the click is the window's, or it would
+/// choose an item.
+// Mutation check: go on into the menu with a release as well.
+#[test]
+fn a_menu_may_open_under_the_pointer() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        stage.to(5, 5);
+        stage.press();
+        client.popup("menu", &window);
+        stage.run(|app| {
+            let _ = app.runtime.set_toplevel_position(app.windows[0], 0, -60);
+        });
+        client.told();
+        stage.release();
+        assert_eq!(client.told(), ["-", "leave", "menu 5,1"]);
+    });
+}
+
+/// The pointer has moved on since the last menu closed, and the button is nobody's from
+/// then on, also if another one opens.
+// Mutation check: keep the record of a grab that is over.
+#[test]
+fn a_menu_after_the_pointer_was_nowhere_does_not_get_the_release() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        stage.to(5, 5);
+        stage.press();
+        let menu = client.popup("menu", &window);
+        stage.to(5, 69);
+        menu.close(&mut client);
+        client.told();
+        stage.to(5, 300);
+        client.popup("second", &window);
+        stage.to(5, 69);
+        stage.release();
+        assert_eq!(client.told(), ["second 5,5"]);
+    });
+}
+
+/// Then it is as with a slider again: the window has the pointer, wherever that is, until
+/// the release or its end.
+// Mutation checks: do not look whether there is a popup; let what is gone have the pointer.
+#[test]
+fn a_menu_that_opened_on_a_press_may_close() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        client.window("second");
+        stage.to(5, 5);
+        stage.press();
+        let menu = client.popup("menu", &window);
+        menu.close(&mut client);
+        client.told();
+        stage.to(205, 5);
+        assert_eq!(client.told(), ["205,5"]);
+        stage.release();
+        assert_eq!(client.told(), ["-", "leave", "second 5,5"]);
+
+        stage.to(5, 5);
+        stage.press();
+        window.close(&mut client);
+        client.told();
+        stage.to(205, 5);
+        assert_eq!(client.told(), ["second 5,5"]);
+    });
+}
+
+/// A window can be dragged by its menu bar, and go along with the pointer. What the client
+/// is told is from where the pointer came in, as without a menu.
+// Mutation check: enter what has the pointer already.
+#[test]
+fn a_window_may_move_after_a_press_opened_a_menu() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        stage.to(5, 5);
+        stage.press();
+        client.popup("menu", &window);
+        client.told();
+        stage.run(|app| {
+            let _ = app.runtime.set_toplevel_position(app.windows[0], 10, 0);
+        });
+        stage.to(15, 6);
+        assert_eq!(client.told(), ["15,6"]);
+        stage.release();
+        assert_eq!(client.told(), ["-", "5,6"]);
+    });
+}
+
+/// It can't be what was pressed that opened it.
+// Mutation check: do not look whose popup it is.
+#[test]
+fn a_popup_of_another_client_is_not_what_a_press_opened() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        let mut other = stage.connect();
+        let its = other.window("other");
+        stage.to(5, 5);
+        stage.press();
+        assert_eq!(client.told().last().expect("a press"), "+");
+        let menu = client.popup("menu", &window);
+        menu.close(&mut client);
+        client.told();
+        stage.run(|app| app.runtime.focus_toplevel_keyboard(app.windows[1]));
+        other.popup("menu", &its);
+        assert_eq!(other.told(), [""; 0], "it has its grab");
+        client.told();
+        stage.to(205, 69);
+        assert_eq!(client.told(), ["205,69"]);
+        stage.release();
+        assert_eq!(client.told(), ["-", "leave"]);
+        assert_eq!(other.told(), ["menu 5,5"]);
+
+        // Nor is it after what did open has gone, with the pointer on it.
+        let mut client = stage.connect();
+        let window = client.window("third");
+        stage.to(405, 5);
+        stage.press();
+        // It closed the other's, and is the window's own now.
+        stage.release();
+        stage.press();
+        let menu = client.popup("menu", &window);
+        stage.to(405, 69);
+        assert_eq!(client.told().last().expect("it came in"), "menu 5,5");
+        menu.close(&mut client);
+        client.told();
+        stage.run(|app| app.runtime.focus_toplevel_keyboard(app.windows[1]));
+        other.told();
+        other.popup("second", &its);
+        stage.to(205, 69);
+        stage.release();
+        let told = other.told();
+        assert!(!told.contains(&"-".into()), "{told:?}");
+    });
+}
+
+/// It may want to keep the pointer where it is, as any that gets it.
+// Mutation check: do not look for that.
+#[test]
+fn a_menu_that_opened_on_a_press_may_confine_the_pointer() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        stage.to(5, 5);
+        stage.press();
+        client.told();
+        let menu = client.popup("menu", &window);
+        let qh = client.queue.handle();
+        let constraints: zwp_pointer_constraints_v1::ZwpPointerConstraintsV1 =
+            client.globals.bind(&qh, 1..=1, ()).expect("constraints");
+        let pointer = client.log.pointer.clone().expect("a pointer");
+        let lifetime = zwp_pointer_constraints_v1::Lifetime::Persistent;
+        constraints.confine_pointer(&menu.surface, &pointer, None, lifetime, &qh, ());
+        assert_eq!(client.told(), [""; 0]);
+        stage.to(5, 69);
+        assert_eq!(client.told(), ["leave", "menu 5,5", "confined"]);
     });
 }
 
@@ -490,7 +810,7 @@ fn a_pressed_popup_may_close() {
         stage.press();
         stage.to(5, 70);
         assert_eq!(client.told(), ["+", "5,-58"]);
-        submenu.close();
+        submenu.close(&mut client);
         client.told();
         stage.release();
         assert_eq!(client.told(), ["menu 5,6"]);
@@ -502,7 +822,7 @@ fn a_pressed_popup_may_close() {
         let submenu = client.popup("submenu", &menu);
         stage.to(5, 133);
         stage.press();
-        submenu.close();
+        submenu.close(&mut client);
         client.told();
         stage.to(5, 70);
         stage.release();
@@ -517,7 +837,7 @@ fn a_pressed_popup_may_close() {
         });
         assert_eq!(closed, 1);
         assert_eq!(client.told(), ["done"]);
-        menu.close();
+        menu.close(&mut client);
         client.told();
         stage.to(5, 5);
         stage.release();
@@ -549,10 +869,35 @@ fn a_drag_ends_what_a_press_began() {
         stage.release();
         assert_eq!(other.told()[0], "drop");
         source.destroy();
-        menu.close();
+        menu.close(&mut client);
         client.told();
         stage.nothing_is_held(&mut client);
         drop(window);
+    });
+}
+
+/// That may have come there since the last motion.
+// Mutation check: send the release of a drag before what is under the pointer is entered.
+#[test]
+fn a_drop_goes_to_what_is_under_the_pointer_then() {
+    with_stage(|stage| {
+        let mut client = stage.connect();
+        let window = client.window("window");
+        let mut other = stage.connect();
+        other.window("other");
+        stage.to(5, 5);
+        stage.press();
+        client.told();
+        client.drag(&window);
+        stage.to(5, 100);
+        client.told();
+        stage.run(|app| {
+            let _ = app.runtime.set_toplevel_position(app.windows[1], 0, 95);
+        });
+        assert_eq!(other.told(), [""; 0]);
+        stage.release();
+        assert_eq!(other.told()[0], "drag 5,5");
+        assert_eq!(client.told(), [""; 0]);
     });
 }
 
@@ -572,7 +917,7 @@ fn a_lock_ends_what_a_press_in_a_popup_began() {
         assert_eq!(client.told(), [""; 0]);
         lock.unlock_and_destroy();
         locker.sync();
-        menu.close();
+        menu.close(&mut client);
         client.told();
         stage.nothing_is_held(&mut client);
     });
@@ -747,6 +1092,21 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for Log {
     }
 }
 
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_confined_pointer_v1::Event::Confined = event {
+            log.lines.push("confined".into());
+        }
+    }
+}
+
 impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for Log {
     fn event(
         log: &mut Self,
@@ -800,6 +1160,7 @@ delegate_noop!(Log: wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(Log: ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(Log: zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 delegate_noop!(Log: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(Log: zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(Log: xdg_positioner::XdgPositioner);
 delegate_noop!(Log: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(Log: ignore wl_data_source::WlDataSource);
