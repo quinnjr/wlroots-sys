@@ -2924,6 +2924,9 @@ pub(crate) struct RuntimeInner {
     /// [`Runtime::set_toplevel_idle_inhibit`]. Each has an entry in `toplevels`.
     no_idle_inhibit: RefCell<HashSet<ToplevelId>>,
 
+    /// See [`Runtime::set_idle_inhibit_by_visibility`].
+    idle_inhibit_by_visibility: std::cell::Cell<bool>,
+
     /// The `ext_session_lock_manager_v1` global, once created — lets a locker
     /// (e.g. a lock screen) lock the session. `Option`, same rationale as the
     /// other manager globals: a consumer that never calls
@@ -4462,6 +4465,7 @@ impl Runtime {
                 idle_inhibit_manager: RefCell::new(None),
                 idle_inhibitors: RefCell::default(),
                 no_idle_inhibit: RefCell::new(HashSet::new()),
+                idle_inhibit_by_visibility: std::cell::Cell::new(false),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
                 security_context_manager_alive: std::cell::Cell::new(false),
@@ -10408,15 +10412,12 @@ impl Runtime {
     /// [`create_idle_notifier`](Runtime::create_idle_notifier) is for from taking
     /// the session for idle. Errors if called twice.
     ///
-    /// By the protocol an inhibitor does nothing while its surface can't be seen. So
-    /// one of a window, a panel or the like counts only while that is mapped, since
-    /// 0.20.44. What else hides a window only you know: say so by
-    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). One whose
-    /// surface was never given a role counts all the time: programs without a window
-    /// make it, which the user starts to keep the screen on. While the session is
-    /// locked only those of the lock screen count, since 0.20.43. The others count
-    /// again after the unlock. As each of these changes whether the session can be
-    /// idle, the time until it is begins anew.
+    /// Each inhibitor counts for as long as it is there, whether its surface can be
+    /// seen or not. By the protocol one does nothing while that can't be seen: call
+    /// [`set_idle_inhibit_by_visibility`](Runtime::set_idle_inhibit_by_visibility) for
+    /// that. But while the session is locked only those of the lock screen count either
+    /// way, since 0.20.43. The others count again after the unlock. As each of these
+    /// changes whether the session can be idle, the time until it is begins anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10437,6 +10438,29 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
+    /// Whether an idle inhibitor counts only while its surface can be seen, as the
+    /// protocol has it. It is `false` unless you say otherwise: each counts for as long
+    /// as it is there then, so a film in a window that the user has minimized keeps the
+    /// screen on.
+    ///
+    /// With `true`, one of a window, a popup, a panel or the like counts only while that
+    /// is mapped, and one of a subsurface while that is. What else hides a window only
+    /// you know: say so by
+    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). A window that
+    /// is merely covered by others counts. One whose surface was never given a role
+    /// counts all the time: programs without a window make it, which the user starts to
+    /// keep the screen on. While the session is locked, those of the lock screen count
+    /// only while they are mapped as well.
+    ///
+    /// Call it at any time, before
+    /// [`create_idle_inhibit_manager`](Runtime::create_idle_inhibit_manager) or after.
+    ///
+    /// Added in 0.20.44.
+    pub fn set_idle_inhibit_by_visibility(&self, by_visibility: bool) {
+        self.inner.idle_inhibit_by_visibility.set(by_visibility);
+        self.refresh_idle_inhibited();
+    }
+
     /// Whether idle inhibitors of this window count, of its popups and subsurfaces as
     /// well. They do unless you say otherwise. Say so when the user minimizes the
     /// window or goes to another workspace, or a film that nobody can see keeps the
@@ -10445,9 +10469,15 @@ impl Runtime {
     /// mapped has none that count either way, nor has any but the lock screen while
     /// the session is locked.
     ///
+    /// This has no effect until
+    /// [`set_idle_inhibit_by_visibility`](Runtime::set_idle_inhibit_by_visibility) is
+    /// `true`. What you say before is kept, and holds from then on.
+    ///
     /// There is no such thing for X11 windows, as Xwayland makes no inhibitors.
     ///
     /// `None` for an unknown or stale id.
+    ///
+    /// Added in 0.20.44.
     pub fn set_toplevel_idle_inhibit(&self, id: ToplevelId, counts: bool) -> Option<()> {
         self.toplevel_entry(id)?;
         let mut ignored = self.inner.no_idle_inhibit.borrow_mut();
@@ -10471,6 +10501,9 @@ impl Runtime {
     unsafe fn may_inhibit_idle(&self, surface: NonNull<sys::wlr_surface>) -> bool {
         // SAFETY: the caller's. All of this only reads.
         unsafe {
+            if !self.inner.idle_inhibit_by_visibility.get() {
+                return !self.is_session_locked() || self.is_of_lock_screen(surface);
+            }
             let is_mapped = (*surface.as_ptr()).mapped;
             if self.is_session_locked() {
                 return is_mapped && self.is_of_lock_screen(surface);
@@ -10532,11 +10565,8 @@ impl Runtime {
             watch: watch(),
         });
         entry.inhibitors += 1;
-        let is_first = entry.inhibitors == 1;
         drop(all);
-        if is_first {
-            self.refresh_idle_inhibited_by(surface);
-        }
+        self.refresh_idle_inhibited_by(surface);
     }
 
     /// The idle inhibitor with this listener goes.
@@ -10557,8 +10587,8 @@ impl Runtime {
         self.tell_idle_inhibited();
     }
 
-    /// Whether the idle inhibitors of this surface count may have changed, by what
-    /// concerns no other surface.
+    /// Whether the idle inhibitors of this surface can be seen may have changed, by
+    /// what concerns no other surface.
     pub(crate) fn refresh_idle_inhibited_by(&self, surface: NonNull<sys::wlr_surface>) {
         if !(self.inner.idle_inhibitors.borrow().surfaces).contains_key(&surface) {
             return;

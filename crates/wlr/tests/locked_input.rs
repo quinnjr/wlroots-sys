@@ -708,7 +708,13 @@ impl Stage {
     }
 }
 
+/// With idle inhibitors that count only while they can be seen.
 fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
+    with_stage_as(Some(true), body);
+}
+
+/// As a compositor that says this of idle inhibitors, or nothing.
+fn with_stage_as(by_visibility: Option<bool>, body: impl FnOnce(&mut Stage) + Send + 'static) {
     let _serial = common::headless_guard();
     common::headless_env();
     let dir = common::isolated_runtime_dir();
@@ -737,6 +743,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
         .create_text_input_manager(&display)
         .expect("text inputs");
     runtime.create_idle_notifier(&display).expect("idle");
+    if let Some(by_visibility) = by_visibility {
+        runtime.set_idle_inhibit_by_visibility(by_visibility);
+    }
     runtime
         .create_idle_inhibit_manager(&display)
         .expect("inhibitors");
@@ -1427,6 +1436,59 @@ fn an_idle_inhibitor_counts_while_its_window_is_there_to_be_seen() {
             inhibitor.destroy();
             film.sync();
             watcher.sees_inhibited(false, "gone");
+        });
+    }
+}
+
+/// A compositor from before 0.20.44 that says nothing has what it had: each counts for
+/// as long as it is there, and while the session is locked those of the lock screen.
+// Mutation checks: go by visibility from the start; have what is said of a window hold
+// all the same, or forget it; do not look again when it is turned on or off.
+#[test]
+fn an_idle_inhibitor_counts_seen_or_not_unless_the_compositor_says_otherwise() {
+    for said in [None, Some(false)] {
+        with_stage_as(said, |stage| {
+            let mut watcher = Watcher::new(stage);
+            let mut film = stage.connect("film");
+            let window = film.surface();
+            film.window_of(&window);
+            film.inhibit(&window);
+            film.sync();
+            watcher.sees_inhibited(true, "not mapped yet");
+            film.show(&window);
+            stage.run(|app| {
+                let window = app.window.expect("a window");
+                let said = app.runtime.set_toplevel_idle_inhibit(window, false);
+                assert_eq!(said, Some(()));
+            });
+            watcher.sees_inhibited(true, "minimized");
+            film.hide(&window);
+            watcher.sees_inhibited(true, "unmapped");
+            film.show(&window);
+
+            let mut locker = stage.connect("lock");
+            let lock = locker.lock();
+            watcher.sees_inhibited(false, "locked");
+            lock.unlock_and_destroy();
+            locker.sync();
+            watcher.sees_inhibited(true, "unlocked");
+            let mut second = stage.connect("lock");
+            second.inhibits = true;
+            let lock = second.lock();
+            let on_it = second.inhibiting.take().expect("one");
+            second.hide(&on_it);
+            watcher.sees_inhibited(true, "of the lock screen");
+            lock.unlock_and_destroy();
+            second.sync();
+            drop(second);
+
+            for by_visibility in [true, false] {
+                stage.run(move |app| {
+                    let runtime = &app.runtime;
+                    runtime.set_idle_inhibit_by_visibility(by_visibility);
+                });
+                watcher.sees_inhibited(!by_visibility, "of the minimized window");
+            }
         });
     }
 }

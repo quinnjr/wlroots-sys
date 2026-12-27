@@ -570,11 +570,8 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 - `ToplevelHandler::decoration_created` and `decoration_destroyed` tell of the xdg-decoration object itself. A client without one draws its own title bar, and one that has it and states no preference leaves that to you. The first comes before `initial_commit`, so in time for the size.
 - `ToplevelHandler::request_minimize` is the request to be minimized, which was read into `ToplevelRequested` only. Offer it by `WmCapabilities::MINIMIZE`, or most clients show no button for it.
 - `XwaylandSurface::decorations` says whether an X11 window wants a title bar and borders from you (`_MOTIF_WM_HINTS`), and `ToplevelHandler::xwayland_decorations_changed` that it may have changed.
-- `Runtime::set_toplevel_idle_inhibit` says whether the idle inhibitors of a window count. Say `false` while it is minimized or on a workspace that is not shown.
-
-### Changed behaviour
-
-- An idle inhibitor of a window, popup, panel or subsurface counts only while that is mapped, as the protocol has it. It used to count for as long as it existed, so a video player that had hidden its window kept the screen on. One whose surface was never given a role counts as before: programs without a window make it, which are started to keep the screen on. While the session is locked it is as in 0.20.43, and only those of the lock screen count.
+- `Runtime::set_idle_inhibit_by_visibility(true)` has an idle inhibitor count only while its window, popup, panel or subsurface is mapped, as the protocol has it. **Call it**, or a video player that has hidden its window keeps the screen on. One whose surface was never given a role counts all the time: programs without a window make it, which are started to keep the screen on. Without the call each counts for as long as it is there, as before.
+- `Runtime::set_toplevel_idle_inhibit` says whether the idle inhibitors of a window count. Say `false` while it is minimized or on a workspace that is not shown. It has no effect without the call above.
 
 ### Fixed
 
