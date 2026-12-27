@@ -570,6 +570,15 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 - `ToplevelHandler::decoration_created` and `decoration_destroyed` tell of the xdg-decoration object itself. A client without one draws its own title bar, and one that has it and states no preference leaves that to you. The first comes before `initial_commit`, so in time for the size.
 - `ToplevelHandler::request_minimize` is the request to be minimized, which was read into `ToplevelRequested` only. Offer it by `WmCapabilities::MINIMIZE`, or most clients show no button for it.
 - `XwaylandSurface::decorations` says whether an X11 window wants a title bar and borders from you (`_MOTIF_WM_HINTS`), and `ToplevelHandler::xwayland_decorations_changed` that it may have changed.
+- `Runtime::set_idle_inhibit_by_visibility(true)` has an idle inhibitor count only while its window, popup, panel or subsurface is mapped, as the protocol has it. **Call it**, or a video player that has hidden its window keeps the screen on. One whose surface was never given a role counts all the time: programs without a window make it, which are started to keep the screen on. Without the call each counts for as long as it is there, as before.
+- `Runtime::set_toplevel_idle_inhibit` says whether the idle inhibitors of a window count. Say `false` while it is minimized or on a workspace that is not shown. It has no effect without the call above.
+
+### Fixed
+
+- A client could crash the compositor with a long chain of popups on one another, or with one that is its own parent, because wlroots closes them by a call to itself for each. A client that has more than 64 levels of them is disconnected with a protocol error now (`xdg_wm_base.invalid_popup_parent`), as is one that puts a popup on a surface whose own popup it has destroyed. The others go on.
+- A client could abort the compositor with `xdg_popup.reposition` before the popup's first commit. The place holds for the first configure now.
+- A client could crash the compositor with `zwlr_layer_surface_v1.get_popup` and a popup that was closed already, as it is when the window it was on is hidden. That does nothing now.
+- While the session is locked, an idle inhibitor whose surface becomes part of the lock screen later counts at once. It used to count when the next inhibitor came or went.
 
 No public signatures changed.
 

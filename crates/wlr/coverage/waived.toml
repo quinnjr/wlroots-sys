@@ -2600,9 +2600,8 @@ note      = "wlroots-managed per-output object; compositors address xdg-output t
 
 [[waived]]
 symbol    = "wlr_xdg_popup_from_resource"
-reason    = "not-yet"
-note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
-milestone = "M13"
+reason    = "internal"
+note      = "called by the crate's own dispatchers, for an `xdg_popup.reposition` that wlroots would abort on and a `zwlr_layer_surface_v1.get_popup` that it would crash on; a compositor names a popup by its `PopupId`."
 
 [[waived]]
 symbol    = "wlr_xdg_popup_grab"
@@ -2612,18 +2611,17 @@ note      = "wlroots constructs and destroys this itself on xdg_popup.grab and i
 [[waived]]
 symbol    = "wlr_xdg_positioner"
 reason    = "internal"
-note      = "wlroots consumes the positioner inside `xdg_popup` creation and hands the compositor only a copied `wlr_xdg_positioner_rules` (wrapped as `PositionerRules`); the live object is unreachable without `wlr_xdg_positioner_from_resource` (deferred to M13)."
+note      = "wlroots consumes the positioner inside `xdg_popup` requests and hands the compositor only a copied `wlr_xdg_positioner_rules` (wrapped as `PositionerRules`); the live object is seen only by the crate's own dispatcher of these, for one request."
 
 [[waived]]
 symbol    = "wlr_xdg_positioner_from_resource"
-reason    = "not-yet"
-note      = "Shell completion: xdg-shell remainder, foreign toplevels, compositor depth."
-milestone = "M13"
+reason    = "internal"
+note      = "called by the crate's own dispatcher of `xdg_popup` requests, for a `reposition` that wlroots would abort on; see `wlr_xdg_positioner`."
 
 [[waived]]
 symbol    = "wlr_xdg_positioner_is_complete"
 reason    = "internal"
-note      = "takes a live positioner, which (per `wlr_xdg_positioner`) this crate never holds; wlroots validates completeness itself at popup creation."
+note      = "takes a live positioner, which only the crate's own dispatcher sees (see `wlr_xdg_positioner`); it asks, and leaves the protocol error to wlroots."
 
 [[waived]]
 symbol    = "wlr_xdg_surface_configure"
