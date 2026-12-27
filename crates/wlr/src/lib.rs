@@ -118,6 +118,7 @@ mod runtime;
 mod scene;
 mod seat;
 mod security_context;
+mod server_decoration;
 mod session_lock;
 mod subsurface;
 mod surface;
@@ -205,6 +206,7 @@ pub use seat::{
     Modifiers, PointerAxis, SwitchType,
 };
 pub use security_context::{SecurityContext, SecurityContextState};
+pub use server_decoration::ServerDecorationMode;
 pub use session_lock::{LockSurface, LockSurfaceState, SessionLockRequest};
 pub use subsurface::SubsurfaceParentState;
 pub use surface::{PendingLock, Surface, SurfaceId, SurfaceRole};
@@ -216,7 +218,9 @@ pub use xdg_dialog::Dialog;
 pub use xdg_foreign::{ForeignExportInfo, ForeignExported};
 pub use xdg_toplevel_icon::ToplevelIcon;
 #[cfg(wlr_has_xwayland)]
-pub use xwayland::{XwaylandRequested, XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType};
+pub use xwayland::{
+    XwaylandDecorations, XwaylandRequested, XwaylandSurface, XwaylandSurfaceId, XwaylandWindowType,
+};
 
 /// The wlroots version this build of `wlr` binds, as `(major, minor)`.
 ///

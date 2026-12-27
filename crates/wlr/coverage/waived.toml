@@ -1894,36 +1894,6 @@ reason    = "internal"
 note      = "Seat-internal serial bookkeeping; reachable only as a wlr_seat_client field."
 
 [[waived]]
-symbol    = "wlr_server_decoration"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_server_decoration_manager"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_server_decoration_manager_create"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_server_decoration_manager_mode"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
-symbol    = "wlr_server_decoration_manager_set_default_mode"
-reason    = "not-yet"
-note      = "Selection, drag-and-drop and the small standalone protocols."
-milestone = "M11"
-
-[[waived]]
 symbol    = "wlr_session"
 reason    = "not-yet"
 note      = "Backend-specific construction and the interfaces milestone."
@@ -2784,12 +2754,6 @@ milestone = "M12"
 
 [[waived]]
 symbol    = "wlr_xwayland_shell_v1_surface_from_serial"
-reason    = "not-yet"
-note      = "Xwayland, feature-gated."
-milestone = "M12"
-
-[[waived]]
-symbol    = "wlr_xwayland_surface_decorations"
 reason    = "not-yet"
 note      = "Xwayland, feature-gated."
 milestone = "M12"

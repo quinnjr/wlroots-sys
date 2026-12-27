@@ -49,6 +49,7 @@ use crate::scene::{
     SceneOutputId, SceneOutputStateOptions, SceneRect, SceneSurface, SceneTree, attach_node_id,
     find_node_id, timespec_of,
 };
+use crate::server_decoration::{ServerDecorationMode, ServerDecorations};
 use crate::{
     AllocatorRef, Backend, Box2D, Buffer, BufferId, CursorShape, Display, Edges, Error, FBox,
     Interest, LayerSurfaceId, Output, OutputId, Popup, PopupId, PopupParent, RectId, Region,
@@ -3189,6 +3190,18 @@ pub(crate) struct RuntimeInner {
     /// any entry here for the toplevel it is forgetting.
     pub(crate) decorations: RefCell<HashMap<ToplevelId, DecorationEntry>>,
 
+    /// The manager of the KDE protocol, once created, as
+    /// `xdg_decoration_manager`.
+    pub(crate) server_decoration_manager:
+        std::cell::Cell<Option<NonNull<sys::wlr_server_decoration_manager>>>,
+
+    /// Every live object of the KDE protocol. Not by toplevel: a surface can
+    /// have one before it is a toplevel, and several.
+    ///
+    /// Purged by `on_server_decoration_destroy`, before wlroots frees the
+    /// object, and with the toplevels when the run returns.
+    pub(crate) server_decorations: RefCell<ServerDecorations>,
+
     /// The layer shell, once created. `Option` for the same reason
     /// `xdg_shell` is: a consumer that never calls
     /// [`Runtime::create_layer_shell`] never advertises
@@ -4442,6 +4455,8 @@ impl Runtime {
                 surfaces: RefCell::new(HashMap::new()),
                 popups: RefCell::new(HashMap::new()),
                 decorations: RefCell::new(HashMap::new()),
+                server_decoration_manager: std::cell::Cell::new(None),
+                server_decorations: RefCell::new(ServerDecorations::default()),
                 layer_shell: RefCell::new(None),
                 layer_surfaces: RefCell::new(HashMap::new()),
                 tree_to_toplevel: RefCell::new(HashMap::new()),
@@ -8655,6 +8670,86 @@ impl Runtime {
         Ok(())
     }
 
+    /// Advertise `org_kde_kwin_server_decoration_manager`, the KDE protocol for
+    /// title bars, which is the only one that GTK 3 and GTK 4 know.
+    ///
+    /// `default` holds for each window whose client makes an object and has not
+    /// asked for anything, and clients are told of it. A compositor that draws
+    /// title bars gives [`ServerDecorationMode::ServerSide`]: GTK does without
+    /// its own then, except for a window whose program puts widgets in it. GTK 3
+    /// asks for the compositor's also where the program wants no title bar at
+    /// all, which cannot be told from a plain window.
+    /// wlroots has `Undecorated` until it is told otherwise.
+    ///
+    /// Who draws the title bar of a window is told by
+    /// [`server_decoration_changed`](crate::ToplevelHandler::server_decoration_changed),
+    /// which also says what to do about a client that speaks both protocols.
+    ///
+    /// Call once, before [`Backend::run_all`](crate::Backend::run_all) and
+    /// before clients connect, as for
+    /// [`create_xdg_decoration_manager`](Runtime::create_xdg_decoration_manager).
+    /// Its *One `Runtime` per `Display`* rule applies here too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Operation`] if a manager already exists on this runtime;
+    /// [`Error::Create`] if wlroots could not create it.
+    ///
+    /// Added in 0.20.44.
+    pub fn create_server_decoration_manager(
+        &self,
+        display: &Display,
+        default: ServerDecorationMode,
+    ) -> Result<()> {
+        if self.inner.server_decoration_manager.get().is_some() {
+            return Err(Error::Operation(
+                "Runtime::create_server_decoration_manager called twice",
+            ));
+        }
+        // SAFETY: `display` is live for the call; the returned manager is
+        // owned by the display and destroyed with it, so this crate never
+        // frees it.
+        let raw = unsafe { sys::wlr_server_decoration_manager_create(display.as_ptr()) };
+        let raw = NonNull::new(raw).ok_or(Error::Create("wlr_server_decoration_manager_create"))?;
+        // SAFETY: the manager was just made. This writes a field; there is no
+        // client yet that has bound it.
+        unsafe {
+            sys::wlr_server_decoration_manager_set_default_mode(raw.as_ptr(), default.to_raw());
+        }
+        self.inner.server_decoration_manager.set(Some(raw));
+        Ok(())
+    }
+
+    /// Who draws the title bar of this toplevel by the KDE protocol, as last
+    /// told by
+    /// [`server_decoration_changed`](crate::ToplevelHandler::server_decoration_changed).
+    /// It says nothing of xdg-decoration.
+    ///
+    /// `None` if its client has no object of that protocol for it, or the id is
+    /// unknown or stale.
+    ///
+    /// Added in 0.20.44.
+    #[must_use]
+    pub fn server_decoration_mode(&self, id: ToplevelId) -> Option<ServerDecorationMode> {
+        let toplevel = self.toplevel_entry(id)?.raw;
+        // SAFETY: a present entry names a live toplevel, whose `base` is set
+        // for as long as it lives (see `configure_toplevel`).
+        let surface = unsafe { (*(*toplevel.as_ptr()).base).surface };
+        let newest = self.newest_server_decoration(surface)?;
+        // SAFETY: an entry is removed before wlroots frees the object.
+        Some(ServerDecorationMode::from_raw(unsafe {
+            (*newest.as_ptr()).mode
+        }))
+    }
+
+    /// The object of the KDE protocol that counts for `surface`.
+    pub(crate) fn newest_server_decoration(
+        &self,
+        surface: *mut sys::wlr_surface,
+    ) -> Option<NonNull<sys::wlr_server_decoration>> {
+        self.inner.server_decorations.borrow().newest(surface)
+    }
+
     pub(crate) fn xdg_decoration_manager_ptr(
         &self,
     ) -> Option<NonNull<sys::wlr_xdg_decoration_manager_v1>> {
@@ -12861,6 +12956,7 @@ impl Runtime {
         // Mirrors `forget_toplevel`'s own decoration purge, at run
         // granularity instead of per-toplevel — see that method's comment.
         self.inner.decorations.borrow_mut().clear();
+        self.inner.server_decorations.borrow_mut().clear();
     }
 
     /// Record a newly-announced surface under `id`.

@@ -3954,3 +3954,33 @@ item   = "Surface::unlock_cached"
 symbol = "wlr_surface_unmap"
 module = "surface"
 item   = "Surface::unmap"
+
+[[wrapped]]
+symbol = "wlr_server_decoration"
+module = "runtime"
+item   = "Runtime::server_decoration_mode"
+
+[[wrapped]]
+symbol = "wlr_server_decoration_manager"
+module = "runtime"
+item   = "Runtime::create_server_decoration_manager"
+
+[[wrapped]]
+symbol = "wlr_server_decoration_manager_create"
+module = "runtime"
+item   = "Runtime::create_server_decoration_manager"
+
+[[wrapped]]
+symbol = "wlr_server_decoration_manager_mode"
+module = "server_decoration"
+item   = "ServerDecorationMode"
+
+[[wrapped]]
+symbol = "wlr_server_decoration_manager_set_default_mode"
+module = "runtime"
+item   = "Runtime::create_server_decoration_manager"
+
+[[wrapped]]
+symbol = "wlr_xwayland_surface_decorations"
+module = "xwayland"
+item   = "XwaylandSurface::decorations"

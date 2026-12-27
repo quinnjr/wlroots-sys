@@ -561,6 +561,18 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## Unreleased
+
+### New
+
+- `Runtime::create_server_decoration_manager` advertises the KDE protocol for title bars, the only one that GTK knows. Without it GTK programs draw a title bar of their own and do not say so. Give it `ServerDecorationMode::ServerSide` if you draw title bars.
+- `ToplevelHandler::server_decoration_changed` says who draws the title bar of a window by that protocol, and `Runtime::server_decoration_mode` says it again. The client decides there, and you cannot answer with another mode. A client may use xdg-decoration as well. Go by that one then, as long as its object is there.
+- `ToplevelHandler::decoration_created` and `decoration_destroyed` tell of the xdg-decoration object itself. A client without one draws its own title bar, and one that has it and states no preference leaves that to you. The first comes before `initial_commit`, so in time for the size.
+- `ToplevelHandler::request_minimize` is the request to be minimized, which was read into `ToplevelRequested` only. Offer it by `WmCapabilities::MINIMIZE`, or most clients show no button for it.
+- `XwaylandSurface::decorations` says whether an X11 window wants a title bar and borders from you (`_MOTIF_WM_HINTS`), and `ToplevelHandler::xwayland_decorations_changed` that it may have changed.
+
+No public signatures changed.
+
 ## 0.20.43 — keys held for a menu, and a lock screen that only the user types at
 
 ### Changed behaviour
