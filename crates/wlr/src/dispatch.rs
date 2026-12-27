@@ -48,9 +48,9 @@ use crate::{
     ActivationToken, AxisRelativeDirection, AxisSource, CommittedFields, ConstraintId, CursorShape,
     CursorShapeDevice, DecorationMode, Edges, ForeignToplevelId, GestureId, InputPopupSurfaceId,
     LayerSurfaceId, NodeId, OutputId, PointerAxis, PopupId, PowerMode, SceneOutputId,
-    SecurityContext, ShortcutsInhibitorId, SurfaceId, SwitchId, TabletPadId, TabletToolId,
-    ToplevelIcon, ToplevelId, TouchId, TransientSeatId, VirtualKeyboardId, VirtualPointerId,
-    WorkspaceRequest,
+    SecurityContext, ServerDecorationMode, ShortcutsInhibitorId, SurfaceId, SwitchId, TabletPadId,
+    TabletToolId, ToplevelIcon, ToplevelId, TouchId, TransientSeatId, VirtualKeyboardId,
+    VirtualPointerId, WorkspaceRequest,
 };
 #[cfg(wlr_has_xwayland)]
 use crate::{Box2D, XwaylandSurfaceId};
@@ -130,6 +130,8 @@ pub(crate) enum Event {
     RequestMaximize(ToplevelId, bool),
     /// As `RequestMaximize`, for `requested.fullscreen`.
     RequestFullscreen(ToplevelId, bool),
+    /// The client asked to be minimized. There is no request for the opposite.
+    RequestMinimize(ToplevelId),
     /// Interactive move. Seat and serial are not carried — see
     /// `ToplevelHandler::request_move`'s own doc for why.
     RequestMove(ToplevelId),
@@ -151,6 +153,13 @@ pub(crate) enum Event {
     /// at delivery, so a deferred event still reports what the client
     /// actually asked for.
     RequestDecorationMode(ToplevelId, Option<DecorationMode>),
+    /// The client made a `zxdg_toplevel_decoration_v1` for a toplevel.
+    DecorationCreated(ToplevelId),
+    /// That object is gone, and the toplevel is not.
+    DecorationDestroyed(ToplevelId),
+    /// The mode by the KDE protocol is this now, as of the emission, or there
+    /// is no object of it any more.
+    ServerDecorationChanged(ToplevelId, Option<ServerDecorationMode>),
 
     /// A tracked `wlr_surface` committed. Carries only its id — the commit
     /// state itself is read back through [`Surface`](crate::Surface) at
@@ -612,6 +621,9 @@ pub(crate) enum Event {
     /// The window's `WM_CLASS` changed.
     #[cfg(wlr_has_xwayland)]
     XwaylandClassChanged(XwaylandSurfaceId),
+    /// The window's `_MOTIF_WM_HINTS` were read.
+    #[cfg(wlr_has_xwayland)]
+    XwaylandDecorationsChanged(XwaylandSurfaceId),
     /// The X11 client asked to move/resize itself. The box is the requested
     /// geometry, read at emission time (an X11 configure request carries its
     /// x/y/w/h inline), so a deferred delivery still reports what was asked.

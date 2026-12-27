@@ -20,6 +20,9 @@ use wlr::{Backend, Display, Runtime, Until, XwaylandSurface};
 /// fullscreen the window asked for then.
 type Told = (&'static str, [bool; 3]);
 
+/// As [`Told`], with whether it wants a title bar and borders in the first two.
+const DECORATIONS: &str = "decorations";
+
 fn requested(surface: &XwaylandSurface<'_>) -> [bool; 3] {
     let state = surface.requested();
     [state.maximized, state.minimized, state.fullscreen]
@@ -60,6 +63,14 @@ impl wlr::ToplevelHandler for App {
 
     fn xwayland_surface_associate(&mut self, surface: &XwaylandSurface<'_>) {
         self.tell("associate", surface);
+    }
+
+    fn xwayland_decorations_changed(&mut self, surface: &XwaylandSurface<'_>) {
+        if !surface.override_redirect() {
+            let wants = surface.decorations();
+            let wants = [wants.title, wants.border, false];
+            let _ = self.told.send((DECORATIONS, wants));
+        }
     }
 
     fn xwayland_surface_mapped(&mut self, surface: &XwaylandSurface<'_>) {
@@ -110,11 +121,16 @@ fn with_client(client: impl FnOnce(Client, Receiver<Told>) + Send + 'static) {
 }
 
 /// Wait until the handler is told, first of the surface and then of its map.
+/// Before that it is told of the decorations, which a window without hints has
+/// too.
 fn expect(hears: &Receiver<Told>, requested: [bool; 3]) {
-    for what in ["associate", "mapped"] {
+    let told = |what, how| {
         let told = hears.recv_timeout(Duration::from_secs(10));
-        assert_eq!(told, Ok((what, requested)));
-    }
+        assert_eq!(told, Ok((what, how)));
+    };
+    told(DECORATIONS, [true, true, false]);
+    told("associate", requested);
+    told("mapped", requested);
 }
 
 const FIRST: [&str; 4] = [
@@ -160,5 +176,37 @@ fn a_state_asked_for_before_the_map_is_told() {
         let map = client.map_with(&FIRST[..1]);
         client.x.write_all(&map).expect("send");
         expect(&hears, [false, false, true]);
+    });
+}
+
+/// What a window says of its decorations is told before it has a surface, and
+/// each time that it says it anew. One that says nothing wants all.
+#[test]
+fn the_decorations_a_window_wants_are_told() {
+    // The second and third of these are flags and decorations: `DECORATIONS`
+    // is 2, and of those all is 1, the border 2 and the title 8.
+    let hints = |flags, decorations| Some([flags, 0, decorations, 0, 0]);
+    with_client(move |mut client, hears| {
+        let next = || hears.recv_timeout(Duration::from_secs(10)).expect("told");
+        let made = [
+            client.create(),
+            client.motif(hints(2, 0)),
+            client.map_with(&[]),
+        ];
+        client.x.write_all(&made.concat()).expect("send");
+        assert_eq!(next(), (DECORATIONS, [false; 3]));
+        assert_eq!(next().0, "associate");
+        assert_eq!(next().0, "mapped");
+        for (hints, title, border) in [
+            (hints(2, 8), true, false),
+            (hints(2, 2), false, true),
+            (hints(2, 1), true, true),
+            (hints(2, 0), false, false),
+            (None, true, true),
+        ] {
+            let set = client.motif(hints);
+            client.x.write_all(&set).expect("send");
+            assert_eq!(next(), (DECORATIONS, [title, border, false]), "{hints:?}");
+        }
     });
 }

@@ -250,6 +250,29 @@ impl<'h> XwaylandSurface<'h> {
         }
     }
 
+    /// Which decorations the window wants from the compositor, by its
+    /// `_MOTIF_WM_HINTS`. One that says nothing of it wants all.
+    ///
+    /// This is what an X11 client with a title bar of its own says. A change is
+    /// told by
+    /// [`xwayland_decorations_changed`](crate::ToplevelHandler::xwayland_decorations_changed).
+    /// What was set before the window is mapped can be read here at the same
+    /// time as [`requested`](Self::requested).
+    ///
+    /// Added in 0.20.44.
+    #[must_use]
+    pub fn decorations(&self) -> XwaylandDecorations {
+        use sys::wlr_xwayland_surface_decorations as Wire;
+        // SAFETY: the handle's lifetime guarantees the surface is live, and
+        // this is a plain integer field.
+        let raw = unsafe { (*self.raw.as_ptr()).decorations };
+        let has = |no: Wire| raw & no.0 == 0;
+        XwaylandDecorations {
+            title: has(Wire::WLR_XWAYLAND_SURFACE_DECORATIONS_NO_TITLE),
+            border: has(Wire::WLR_XWAYLAND_SURFACE_DECORATIONS_NO_BORDER),
+        }
+    }
+
     /// The window's `_NET_WM_WINDOW_TYPE`, resolved to the single most specific
     /// [`XwaylandWindowType`] this crate recognises.
     ///
@@ -363,6 +386,19 @@ pub struct XwaylandRequested {
     pub minimized: bool,
     /// Fullscreen.
     pub fullscreen: bool,
+}
+
+/// Which decorations an X11 window wants from the compositor, from
+/// [`XwaylandSurface::decorations`].
+///
+/// Added in 0.20.44.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct XwaylandDecorations {
+    /// A title bar.
+    pub title: bool,
+    /// Borders.
+    pub border: bool,
 }
 
 /// Copy a wlroots-owned C string field out, or `None` if it is null.

@@ -45,6 +45,7 @@ use crate::runtime::{
 use crate::seat::{
     AxisRelativeDirection, AxisSource, KeyEvent, Modifiers, PointerAxis, SwitchType,
 };
+use crate::server_decoration::ServerDecorationKey;
 use crate::{
     AppliedHead, Band, CommittedFields, ConstraintId, Display, Error, EventLoop, GestureId,
     Handlers, LayerSurface, LayerSurfaceId, LoopHandler, NodeId, Output, OutputHandler, OutputId,
@@ -192,6 +193,11 @@ enum BoundKind {
     /// (when the toplevel died first), so re-deriving the id from the
     /// decoration itself would be unsound exactly when it matters most.
     Toplevel(ToplevelId),
+
+    /// The object of the KDE protocol this listener belongs to. That its owner
+    /// is live is what a callback on one of its own signals can rely on.
+    /// With what it is found by in the runtime's table.
+    ServerDecoration(NonNull<sys::wlr_server_decoration>, ServerDecorationKey),
 
     /// The layer surface this listener belongs to, for the four per-layer-
     /// surface listeners `on_new_layer_surface` links (commit/map/unmap on
@@ -713,6 +719,33 @@ impl Registration {
                 alive,
                 std::ptr::null(),
                 BoundKind::Toplevel(toplevel),
+            )
+        }
+    }
+
+    /// Link a listener on an object of the KDE protocol. `alive` is null, so it
+    /// has to be unlinked while the object is live.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Registration::link`], to which the shared arguments are
+    /// forwarded verbatim.
+    unsafe fn link_server_decoration(
+        signal: *mut sys::wl_signal,
+        notify: sys::wl_notify_func_t,
+        session: *const (),
+        decoration: NonNull<sys::wlr_server_decoration>,
+        key: ServerDecorationKey,
+    ) -> Self {
+        // SAFETY: forwarded verbatim; the caller upholds `link`'s contract.
+        unsafe {
+            Self::link(
+                signal,
+                notify,
+                session,
+                std::ptr::null(),
+                std::ptr::null(),
+                BoundKind::ServerDecoration(decoration, key),
             )
         }
     }
@@ -1284,6 +1317,12 @@ struct Session<'r, S> {
     /// why both exist.
     decorations: RefCell<HashMap<ToplevelId, DecorationListeners>>,
 
+    /// This run's listeners on every live object of the KDE protocol. Removed,
+    /// and so unlinked, from `on_server_decoration_destroy`, before the object
+    /// is freed.
+    server_decorations:
+        RefCell<HashMap<NonNull<sys::wlr_server_decoration>, ServerDecorationListeners>>,
+
     /// This run's listeners on every live layer surface. Removed, and so
     /// unlinked, from `on_layer_surface_destroy` — before the layer surface
     /// is freed, mirroring `toplevels` above.
@@ -1513,11 +1552,10 @@ fn take_pending_damage<S>(session: &Session<'_, S>, id: OutputId) -> Option<Regi
 }
 
 /// One live toplevel's listeners: the surface's commit/map/unmap, the
-/// toplevel's own set_title/destroy, its four client-request signals
-/// (maximize/fullscreen/move/resize), and the `new_popup` that announces a
+/// toplevel's own set_title/destroy, its client-request signals, and the `new_popup` that announces a
 /// popup created on it. Field order is not load-bearing here —
 /// unlike [`OutputEntry`], nothing here owns the `Bound` any of the others
-/// recover their session from — but all ten must drop, and so unlink, as
+/// recover their session from — but all must drop, and so unlink, as
 /// part of removing the entry, which happens while the toplevel is still
 /// alive.
 struct ToplevelListeners {
@@ -1528,6 +1566,7 @@ struct ToplevelListeners {
     _destroy: Registration,
     _request_maximize: Registration,
     _request_fullscreen: Registration,
+    _request_minimize: Registration,
     _request_move: Registration,
     _request_resize: Registration,
     _request_show_window_menu: Registration,
@@ -1553,6 +1592,12 @@ struct SceneBufferListeners {
 /// `destroy`. Field order is not load-bearing, as for `ToplevelListeners`.
 struct DecorationListeners {
     _request_mode: Registration,
+    _destroy: Registration,
+}
+
+/// The listeners on one live object of the KDE protocol.
+struct ServerDecorationListeners {
+    _mode: Registration,
     _destroy: Registration,
 }
 
@@ -1660,6 +1705,7 @@ struct XwaylandSurfaceListeners {
     _destroy: Registration,
     _set_title: Registration,
     _set_class: Registration,
+    _set_decorations: Registration,
     _request_configure: Registration,
     _request_move: Registration,
     _request_resize: Registration,
@@ -2209,6 +2255,7 @@ impl<'d> Backend<'d> {
             outputs: RefCell::new(HashMap::new()),
             toplevels: RefCell::new(HashMap::new()),
             decorations: RefCell::new(HashMap::new()),
+            server_decorations: RefCell::new(HashMap::new()),
             layers: RefCell::new(HashMap::new()),
             popups: RefCell::new(HashMap::new()),
             surfaces: RefCell::new(HashMap::new()),
@@ -2558,6 +2605,18 @@ impl<'d> Backend<'d> {
                 Registration::link_bare(
                     &raw mut (*manager.as_ptr()).events.new_toplevel_decoration,
                     on_new_toplevel_decoration::<S>,
+                    (session as *const Session<'_, S>).cast::<()>(),
+                    std::ptr::null(),
+                )
+            });
+        }
+
+        if let Some(manager) = runtime.inner.server_decoration_manager.get() {
+            // SAFETY: as for the manager of xdg-decoration just above.
+            regs.push(unsafe {
+                Registration::link_bare(
+                    &raw mut (*manager.as_ptr()).events.new_decoration,
+                    on_new_server_decoration::<S>,
                     (session as *const Session<'_, S>).cast::<()>(),
                     std::ptr::null(),
                 )
@@ -3450,6 +3509,7 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
             // As above.
             session.runtime.configure_toplevel(id);
         }
+        Event::RequestMinimize(id) => state.request_minimize(id),
         Event::RequestMove(id) => state.request_move(id),
         Event::RequestResize(id, edges) => state.request_resize(id, edges),
         Event::RequestShowWindowMenu(id, x, y) => state.request_show_window_menu(id, x, y),
@@ -3482,6 +3542,9 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
                     .set_decoration_mode(id, crate::DecorationMode::ServerSide);
             }
         }
+        Event::DecorationCreated(id) => state.decoration_created(id),
+        Event::DecorationDestroyed(id) => state.decoration_destroyed(id),
+        Event::ServerDecorationChanged(id, mode) => state.server_decoration_changed(id, mode),
         Event::NewLayerSurface(id) => {
             with_layer_surface(session, id, |s| state.new_layer_surface(s))
         }
@@ -3720,6 +3783,10 @@ fn deliver_all<S: Handlers>(session: &Session<'_, S>, state: &mut S, ev: Event) 
             with_xwayland_surface(session, id, |s| state.xwayland_class_changed(s))
         }
         #[cfg(wlr_has_xwayland)]
+        Event::XwaylandDecorationsChanged(id) => {
+            with_xwayland_surface(session, id, |s| state.xwayland_decorations_changed(s))
+        }
+        #[cfg(wlr_has_xwayland)]
         Event::XwaylandRequestConfigure(id, geometry) => {
             state.xwayland_request_configure(id, geometry)
         }
@@ -3933,6 +4000,12 @@ unsafe extern "C" fn on_new_xwayland_surface<S: Handlers>(
             (*bound).session,
             id,
         );
+        let set_decorations = Registration::link_xwayland(
+            &raw mut (*xsurface).events.set_decorations,
+            on_xwayland_surface_set_decorations::<S>,
+            (*bound).session,
+            id,
+        );
         let request_configure = Registration::link_xwayland(
             &raw mut (*xsurface).events.request_configure,
             on_xwayland_surface_request_configure::<S>,
@@ -3996,6 +4069,7 @@ unsafe extern "C" fn on_new_xwayland_surface<S: Handlers>(
                 _destroy: destroy,
                 _set_title: set_title,
                 _set_class: set_class,
+                _set_decorations: set_decorations,
                 _request_configure: request_configure,
                 _request_move: request_move,
                 _request_resize: request_resize,
@@ -4316,6 +4390,27 @@ unsafe extern "C" fn on_xwayland_surface_set_class<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::XwaylandClassChanged(id), deliver);
+    }
+}
+
+/// The window's `_MOTIF_WM_HINTS` were read.
+#[cfg(wlr_has_xwayland)]
+unsafe extern "C" fn on_xwayland_surface_set_decorations<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_new_xwayland_surface` into `events.set_decorations`;
+    // identity from `BoundKind::Xwayland`.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let BoundKind::Xwayland(id) = (*bound).kind else {
+            return;
+        };
+        let deliver = (*session).deliver;
+        (*session)
+            .dispatcher
+            .emit(&*session, Event::XwaylandDecorationsChanged(id), deliver);
     }
 }
 
@@ -9368,6 +9463,13 @@ unsafe extern "C" fn on_new_toplevel<S: Handlers>(
             std::ptr::null(),
             id,
         );
+        let request_minimize = Registration::link_toplevel(
+            &raw mut (*toplevel).events.request_minimize,
+            on_toplevel_request_minimize::<S>,
+            (*bound).session,
+            std::ptr::null(),
+            id,
+        );
         let request_move = Registration::link_toplevel(
             &raw mut (*toplevel).events.request_move,
             on_toplevel_request_move::<S>,
@@ -9382,7 +9484,7 @@ unsafe extern "C" fn on_new_toplevel<S: Handlers>(
             std::ptr::null(),
             id,
         );
-        // The tenth listener. The same shape as `request_resize`, on the
+        // The same shape as `request_resize`, on the
         // toplevel's own `events.request_show_window_menu`.
         let request_show_window_menu = Registration::link_toplevel(
             &raw mut (*toplevel).events.request_show_window_menu,
@@ -9391,7 +9493,7 @@ unsafe extern "C" fn on_new_toplevel<S: Handlers>(
             std::ptr::null(),
             id,
         );
-        // The eleventh listener: popups created on this toplevel. Linked on the
+        // Popups created on this toplevel. Linked on the
         // toplevel's `base` rather than on `wlr_xdg_shell` so the parent is
         // knowable — see `on_new_popup`'s own doc.
         let new_popup = Registration::link_toplevel(
@@ -9418,6 +9520,7 @@ unsafe extern "C" fn on_new_toplevel<S: Handlers>(
                 _destroy: destroy,
                 _request_maximize: request_maximize,
                 _request_fullscreen: request_fullscreen,
+                _request_minimize: request_minimize,
                 _request_move: request_move,
                 _request_resize: request_resize,
                 _request_show_window_menu: request_show_window_menu,
@@ -9437,6 +9540,14 @@ unsafe extern "C" fn on_new_toplevel<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::NewToplevel(id), deliver);
+        // An object of the KDE protocol that was made before the toplevel.
+        if let Some(mode) = (*session).runtime.server_decoration_mode(id) {
+            (*session).dispatcher.emit(
+                &*session,
+                Event::ServerDecorationChanged(id, Some(mode)),
+                deliver,
+            );
+        }
     }
 }
 
@@ -10081,6 +10192,15 @@ unsafe extern "C" fn on_new_toplevel_decoration<S: Handlers>(
 
         (*session).runtime.record_decoration(id, raw);
 
+        let deliver = (*session).deliver;
+        // Nothing is told of a toplevel of an earlier run.
+        let is_known = (*session).runtime.toplevel_entry(id).is_some();
+        if is_known {
+            (*session)
+                .dispatcher
+                .emit(&*session, Event::DecorationCreated(id), deliver);
+        }
+
         // A decoration created *after* its toplevel's initial commit has
         // already missed `on_surface_commit`'s "the client never asked"
         // path, which runs once and has run. That ordering is legal: the
@@ -10121,7 +10241,6 @@ unsafe extern "C" fn on_new_toplevel_decoration<S: Handlers>(
         if initialized && !(*session).runtime.decoration_answered(id) {
             let requested = (*raw.as_ptr()).requested_mode;
             let preference = crate::decoration::requested_preference(requested);
-            let deliver = (*session).deliver;
             (*session).dispatcher.emit(
                 &*session,
                 Event::RequestDecorationMode(id, preference),
@@ -10175,10 +10294,9 @@ unsafe extern "C" fn on_decoration_request_mode<S: Handlers>(
 
 /// The decoration object is about to be freed. Forget it *now*, whatever the
 /// handler does — the same "purge before emitting, not after" rule
-/// `on_toplevel_destroy` and `on_output_destroy` already follow, applied
-/// here even though no event is emitted for this signal at all: there is
-/// nothing for [`crate::ToplevelHandler`] to be told (the toplevel itself
-/// may still be alive and unaffected), only bookkeeping to do.
+/// `on_toplevel_destroy` and `on_output_destroy` already follow. If the
+/// toplevel dies first, `on_toplevel_destroy` has unlinked this, so the handler
+/// is not told of the decoration then.
 ///
 /// Unlinking both of this decoration's listeners is not optional cleanup:
 /// wlroots' own `toplevel_decoration_handle_resource_destroy` emits
@@ -10212,6 +10330,139 @@ unsafe extern "C" fn on_toplevel_decoration_destroy<S: Handlers>(
         (*session).runtime.forget_decoration(id);
         let listeners = (*session).decorations.borrow_mut().remove(&id);
         drop(listeners);
+
+        // Nothing is told of a toplevel of an earlier run.
+        if (*session).runtime.toplevel_entry(id).is_some() {
+            let deliver = (*session).deliver;
+            (*session)
+                .dispatcher
+                .emit(&*session, Event::DecorationDestroyed(id), deliver);
+        }
+    }
+}
+
+/// Tell the handler what holds by the KDE protocol for `surface` now, if it is
+/// a toplevel.
+///
+/// # Safety
+///
+/// `session` must be this run's, and `surface` a live `wlr_surface`.
+unsafe fn tell_server_decoration<S: Handlers>(
+    session: *const Session<'_, S>,
+    surface: *mut sys::wlr_surface,
+) {
+    // SAFETY: the caller guarantees both.
+    unsafe {
+        let Some(id) = toplevel_id_of_surface(surface) else {
+            return;
+        };
+        // A toplevel that is gone, or of an earlier run, leaves its id on the
+        // surface.
+        if (*session).runtime.toplevel_entry(id).is_none() {
+            return;
+        }
+        let mode = (*session).runtime.server_decoration_mode(id);
+        let deliver = (*session).deliver;
+        (*session)
+            .dispatcher
+            .emit(&*session, Event::ServerDecorationChanged(id, mode), deliver);
+    }
+}
+
+/// A client made an object of the KDE protocol for a surface of any kind.
+unsafe extern "C" fn on_new_server_decoration<S: Handlers>(
+    l: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `register_toplevel_and_input` into
+    // `wlr_server_decoration_manager.events.new_decoration`, which carries the
+    // new `wlr_server_decoration`, complete, with its live surface.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let Some(raw) = NonNull::new(data.cast::<sys::wlr_server_decoration>()) else {
+            return;
+        };
+        let surface = (*raw.as_ptr()).surface;
+        let runtime = (*session).runtime;
+        let mut table = runtime.inner.server_decorations.borrow_mut();
+        let key = table.insert(surface, raw);
+        drop(table);
+        let mode = Registration::link_server_decoration(
+            &raw mut (*raw.as_ptr()).events.mode,
+            on_server_decoration_mode::<S>,
+            (*bound).session,
+            raw,
+            key,
+        );
+        let destroy = Registration::link_server_decoration(
+            &raw mut (*raw.as_ptr()).events.destroy,
+            on_server_decoration_destroy::<S>,
+            (*bound).session,
+            raw,
+            key,
+        );
+        let listeners = ServerDecorationListeners {
+            _mode: mode,
+            _destroy: destroy,
+        };
+        let displaced = (*session)
+            .server_decorations
+            .borrow_mut()
+            .insert(raw, listeners);
+        drop(displaced);
+        tell_server_decoration(session, surface);
+    }
+}
+
+/// The client asked for another mode, and wlroots has set it. It tells the
+/// client after this.
+unsafe extern "C" fn on_server_decoration_mode<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_new_server_decoration` into this object's
+    // `events.mode`, so it is live, and its surface with it.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let BoundKind::ServerDecoration(raw, _) = (*bound).kind else {
+            return;
+        };
+        let surface = (*raw.as_ptr()).surface;
+        // Another one may have been made for the surface since.
+        if (*session).runtime.newest_server_decoration(surface) == Some(raw) {
+            tell_server_decoration(session, surface);
+        }
+    }
+}
+
+/// The object is about to be freed, by itself or with its surface. wlroots
+/// aborts if one of its signals still has a listener after this.
+unsafe extern "C" fn on_server_decoration_destroy<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_new_server_decoration` into this object's
+    // `events.destroy`. The object is live during the emission, and so is its
+    // surface: wlroots does this from the surface's own destroy signal at the
+    // latest, before it finishes its addons.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let BoundKind::ServerDecoration(raw, key) = (*bound).kind else {
+            return;
+        };
+        let surface = (*raw.as_ptr()).surface;
+        let runtime = (*session).runtime;
+        let was_newest = runtime.newest_server_decoration(surface) == Some(raw);
+        runtime.inner.server_decorations.borrow_mut().remove(key);
+        // `bound` is freed with this, and not touched again.
+        let listeners = (*session).server_decorations.borrow_mut().remove(&raw);
+        drop(listeners);
+        if was_newest {
+            tell_server_decoration(session, surface);
+        }
     }
 }
 
@@ -10878,6 +11129,28 @@ unsafe extern "C" fn on_toplevel_request_fullscreen<S: Handlers>(
         (*session)
             .dispatcher
             .emit(&*session, Event::RequestFullscreen(id, fullscreen), deliver);
+    }
+}
+
+/// The client asked to be minimized.
+unsafe extern "C" fn on_toplevel_request_minimize<S: Handlers>(
+    l: *mut sys::wl_listener,
+    _data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked by `on_new_toplevel` into `wlr_xdg_toplevel.events.
+    // request_minimize`, which has no data. Only the id, from
+    // `BoundKind::Toplevel`, is needed: `requested.minimized` can only have
+    // become true.
+    unsafe {
+        let bound = bound_of(l);
+        let session = (*bound).session.cast::<Session<'_, S>>();
+        let BoundKind::Toplevel(id) = (*bound).kind else {
+            return;
+        };
+        let deliver = (*session).deliver;
+        (*session)
+            .dispatcher
+            .emit(&*session, Event::RequestMinimize(id), deliver);
     }
 }
 
@@ -13958,10 +14231,14 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         | Event::ToplevelDescriptionChanged(..)
         | Event::RequestMaximize(..)
         | Event::RequestFullscreen(..)
+        | Event::RequestMinimize(..)
         | Event::RequestMove(..)
         | Event::RequestResize(..)
         | Event::RequestShowWindowMenu(..)
         | Event::RequestDecorationMode(..)
+        | Event::DecorationCreated(..)
+        | Event::DecorationDestroyed(..)
+        | Event::ServerDecorationChanged(..)
         | Event::NewLayerSurface(..)
         | Event::LayerSurfaceCommit(..)
         | Event::LayerSurfaceMapped(..)
@@ -14074,6 +14351,7 @@ fn deliver<S: OutputHandler>(session: &Session<'_, S>, state: &mut S, ev: Event)
         | Event::XwaylandSurfaceDestroyed(..)
         | Event::XwaylandTitleChanged(..)
         | Event::XwaylandClassChanged(..)
+        | Event::XwaylandDecorationsChanged(..)
         | Event::XwaylandRequestConfigure(..)
         | Event::XwaylandRequestMove(..)
         | Event::XwaylandRequestResize(..)
@@ -14111,6 +14389,7 @@ fn session_with_dispatcher<'r, S>(
         outputs: RefCell::new(HashMap::new()),
         toplevels: RefCell::new(HashMap::new()),
         decorations: RefCell::new(HashMap::new()),
+        server_decorations: RefCell::new(HashMap::new()),
         layers: RefCell::new(HashMap::new()),
         popups: RefCell::new(HashMap::new()),
         surfaces: RefCell::new(HashMap::new()),
@@ -17011,6 +17290,7 @@ mod tests {
                 outputs: RefCell::new(HashMap::new()),
                 toplevels: RefCell::new(HashMap::new()),
                 decorations: RefCell::new(HashMap::new()),
+                server_decorations: RefCell::new(HashMap::new()),
                 layers: RefCell::new(HashMap::new()),
                 popups: RefCell::new(HashMap::new()),
                 surfaces: RefCell::new(HashMap::new()),
@@ -17193,6 +17473,7 @@ mod tests {
             outputs: RefCell::new(HashMap::new()),
             toplevels: RefCell::new(HashMap::new()),
             decorations: RefCell::new(HashMap::new()),
+            server_decorations: RefCell::new(HashMap::new()),
             layers: RefCell::new(HashMap::new()),
             popups: RefCell::new(HashMap::new()),
             surfaces: RefCell::new(HashMap::new()),
@@ -17251,6 +17532,7 @@ mod tests {
             outputs: RefCell::new(HashMap::new()),
             toplevels: RefCell::new(HashMap::new()),
             decorations: RefCell::new(HashMap::new()),
+            server_decorations: RefCell::new(HashMap::new()),
             layers: RefCell::new(HashMap::new()),
             popups: RefCell::new(HashMap::new()),
             surfaces: RefCell::new(HashMap::new()),
@@ -17324,6 +17606,7 @@ mod tests {
                 outputs: RefCell::new(HashMap::new()),
                 toplevels: RefCell::new(HashMap::new()),
                 decorations: RefCell::new(HashMap::new()),
+                server_decorations: RefCell::new(HashMap::new()),
                 layers: RefCell::new(HashMap::new()),
                 popups: RefCell::new(HashMap::new()),
                 surfaces: RefCell::new(HashMap::new()),
