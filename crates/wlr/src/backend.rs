@@ -12917,21 +12917,55 @@ fn button_action(pressed: bool, held_before: usize) -> ButtonAction {
 /// Pure, and the other half of the grab's state machine. Three ways it stops
 /// applying, and the first is the subtle one:
 ///
-/// * `explicit` — an **explicit** seat grab (an xdg-popup grab, a
-///   drag-and-drop grab) started while the button was down. wlroots owns
-///   routing from then on, and the implicit grab must be *dropped*, not
-///   merely bypassed: a drag that ends mid-chord frees its surface, and a
-///   later allocation can hand the same address back. Keeping the record
-///   around would leave that recycled address able to compare equal to a
-///   surface the user never pressed.
+/// * `dragging` — a drag-and-drop took the pointer while the button was
+///   down. wlroots owns routing from then on, and the implicit grab must be
+///   *dropped*, not merely bypassed: a drag that ends mid-chord frees its
+///   surface, and a later allocation can hand the same address back. Keeping
+///   the record around would leave that recycled address able to compare equal
+///   to a surface the user never pressed. A popup grab is another matter: it
+///   says which client gets the pointer, and the pressed surface keeps it.
 /// * `held == 0` — no button is down, so there is nothing to grab for.
 ///   Cannot normally arise (the release clears the grab), but a release
 ///   wlroots never saw would otherwise wedge one.
 /// * `!focus_matches` — the seat's focus is null (wlroots nulls it when the
 ///   focused surface is destroyed) or has moved elsewhere. Either way the
 ///   record no longer describes reality.
-fn grab_still_applies(explicit: bool, held: usize, focus_matches: bool) -> bool {
-    !explicit && held > 0 && focus_matches
+fn grab_still_applies(dragging: bool, held: usize, focus_matches: bool) -> bool {
+    !dragging && held > 0 && focus_matches
+}
+
+/// Whether a drag has the pointer: some grab does, and it is not the popups'.
+///
+/// # Safety
+///
+/// `seat` must be `runtime`'s live `wlr_seat`.
+unsafe fn is_dragging(runtime: &Runtime, seat: *mut sys::wlr_seat) -> bool {
+    // SAFETY: `seat` is live per this function's contract.
+    unsafe { sys::wlr_seat_pointer_has_grab(seat) && !runtime.popups_have_pointer() }
+}
+
+/// The implicit grab, if it still governs pointer delivery. One that does not
+/// is dropped, never merely skipped: see [`grab_still_applies`].
+///
+/// # Safety
+///
+/// `seat` must be `runtime`'s live `wlr_seat`.
+unsafe fn grab_in_force(runtime: &Runtime, seat: *mut sys::wlr_seat) -> Option<PointerGrab> {
+    let grab = runtime.pointer_grab()?;
+    // SAFETY: `seat` is live per this function's contract.
+    let (dragging, held, focused) = unsafe {
+        (
+            is_dragging(runtime, seat),
+            pointer_button_count(seat),
+            pointer_focused_surface(seat),
+        )
+    };
+    let focus_matches = !focused.is_null() && focused == grab.surface;
+    if grab_still_applies(dragging, held, focus_matches) {
+        return Some(grab);
+    }
+    runtime.set_pointer_grab(None);
+    None
 }
 
 /// Record the implicit grab for the press that just landed, reading the
@@ -12974,11 +13008,11 @@ unsafe fn record_pointer_grab(runtime: &Runtime, seat: *mut sys::wlr_seat, x: f6
 /// This is the one place the implicit grab diverges from the pre-0.20.27
 /// behaviour, and the divergence is narrow by design:
 ///
-/// * An **explicit** seat grab (an xdg-popup grab, a drag-and-drop grab)
-///   keeps the old path verbatim. `wlr_seat_pointer_notify_enter` already
-///   routes to such a grab, and a drag in particular *needs* the enter —
+/// * A drag-and-drop keeps the old path verbatim. It *needs* the enter —
 ///   that is how the drag focus moves to the surface being dragged over.
-/// * With no explicit grab and a button held, the pressed surface keeps
+/// * An xdg-popup grab keeps it while no button is held, and routes the enter
+///   itself: only surfaces of the popup's client get one.
+/// * With a button held and no drag, the pressed surface keeps
 ///   pointer focus and receives motion at coordinates derived from the
 ///   cursor delta. No `enter`, no `leave`, and so no re-evaluation of
 ///   pointer-constraint activation either — which is correct, because
@@ -13004,21 +13038,11 @@ unsafe fn pointer_motion_to_focus<S: Handlers>(
     let Some(seat) = frame.seat() else {
         return;
     };
-    let seat = seat.as_ptr();
     // SAFETY: `seat` is the frame's captured live seat.
-    let explicit = unsafe { sys::wlr_seat_pointer_has_grab(seat) };
-    if let Some(grab) = runtime.pointer_grab() {
-        // SAFETY: as above.
-        let (held, focused) =
-            unsafe { (pointer_button_count(seat), pointer_focused_surface(seat)) };
-        let focus_matches = !focused.is_null() && focused == grab.surface;
-        if grab_still_applies(explicit, held, focus_matches) {
-            let (sx, sy) = grab.surface_coords(x, y);
-            frame.send_motion(time_msec, sx, sy);
-            return;
-        }
-        // Dropped, never merely skipped — see `grab_still_applies`.
-        runtime.set_pointer_grab(None);
+    if let Some(grab) = unsafe { grab_in_force(runtime, seat.as_ptr()) } {
+        let (sx, sy) = grab.surface_coords(x, y);
+        frame.send_motion(time_msec, sx, sy);
+        return;
     }
     // SAFETY: as above.
     unsafe { enter_surface_under_cursor(session, frame, x, y, time_msec) };
@@ -13369,20 +13393,22 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
                 // it off its own `wl_pointer.button`.
                 frame.send_button(time_msec, (*ev).button, (*ev).state);
             };
-            // An explicit seat grab (an xdg-popup grab, a drag) owns the
-            // routing of both the enter and the button; leave that path
-            // exactly as it was, including its ordering, and only make sure
-            // no implicit grab outlives the chord.
-            if sys::wlr_seat_pointer_has_grab(seat) {
-                // Unconditionally, not just on the last release: an explicit
-                // grab that starts mid-chord invalidates the record, and a
-                // stale one must not outlive the surface it names. Same
-                // reasoning as `grab_still_applies`'s `explicit` arm.
-                runtime.set_pointer_grab(None);
+            let action = button_action(pressed, pointer_button_count(seat));
+            // Also drops one that a drag, or the end of its surface, has
+            // invalidated: a stale one must not outlive the surface it names.
+            let is_held = grab_in_force(runtime, seat).is_some();
+            let popups = runtime.popups_have_pointer();
+            // A drag owns the routing of both the enter and the button. So does
+            // a popup grab when the surface that was pressed is gone: it closes
+            // the popups for a button that no surface gets, so there has to be
+            // one before the button.
+            let routes_itself =
+                is_dragging(runtime, seat) || (popups && !is_held && action != ButtonAction::Begin);
+            if routes_itself {
                 enter_surface_under_cursor(session, &frame, x, y, time_msec);
                 notify();
             } else {
-                match button_action(pressed, pointer_button_count(seat)) {
+                match action {
                     // The press that starts the chord. Enter/focus the
                     // surface under the cursor first, exactly as a motion
                     // would, so a click on a window that never got a prior
@@ -13391,8 +13417,10 @@ unsafe extern "C" fn on_pointer_button<S: Handlers>(
                     // the grab from whatever that left focused.
                     ButtonAction::Begin => {
                         enter_surface_under_cursor(session, &frame, x, y, time_msec);
-                        let pressed = (*seat).pointer_state.focused_surface;
-                        runtime.focus_pressed_lock_surface(pressed);
+                        if !popups {
+                            let pressed = (*seat).pointer_state.focused_surface;
+                            runtime.focus_pressed_lock_surface(pressed);
+                        }
                         notify();
                         record_pointer_grab(runtime, seat, x, y);
                     }
@@ -18259,13 +18287,13 @@ mod implicit_grab_tests {
         assert!(grab_still_applies(false, 3, true));
     }
 
-    /// The ABA guard: an explicit seat grab (an xdg-popup grab, a drag)
-    /// starting mid-chord drops the implicit grab outright. Merely
+    /// The ABA guard: a drag starting mid-chord drops the implicit grab
+    /// outright. Merely
     /// bypassing it would leave a recorded surface address that a later
     /// allocation could hand back, letting a surface the user never
     /// pressed compare equal to the grab.
     #[test]
-    fn an_explicit_grab_drops_the_implicit_one() {
+    fn a_drag_drops_the_implicit_grab() {
         assert!(!grab_still_applies(true, 1, true));
         // ...even with everything else still nominally in order.
         assert!(!grab_still_applies(true, 3, true));

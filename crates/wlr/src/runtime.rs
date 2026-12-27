@@ -11776,6 +11776,18 @@ impl Runtime {
         None
     }
 
+    /// Whether it is the popup grab that has the pointer, and not a drag, or
+    /// none.
+    pub(crate) fn popups_have_pointer(&self) -> bool {
+        let Some(seat) = self.seat_ptr() else {
+            return false;
+        };
+        self.popup_grab(seat).is_some_and(|grab| {
+            // SAFETY: both are live, and only an address of the grab is taken.
+            unsafe { (*seat.as_ptr()).pointer_state.grab == &raw mut (*grab.as_ptr()).pointer_grab }
+        })
+    }
+
     /// The popups that are on `grab`, the last that asked for it first. Also
     /// one that is not announced, as it has no parent yet: a layer surface's
     /// gets that later.

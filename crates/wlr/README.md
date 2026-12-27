@@ -578,6 +578,7 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 - A client could crash the compositor with a long chain of popups on one another, or with one that is its own parent, because wlroots closes them by a call to itself for each. A client that has more than 64 levels of them is disconnected with a protocol error now (`xdg_wm_base.invalid_popup_parent`), as is one that puts a popup on a surface whose own popup it has destroyed. The others go on.
 - A client could abort the compositor with `xdg_popup.reposition` before the popup's first commit. The place holds for the first configure now.
 - A client could crash the compositor with `zwlr_layer_surface_v1.get_popup` and a popup that was closed already, as it is when the window it was on is hidden. That does nothing now.
+- A client never heard of a release if it had a popup with a grab and the pointer had left the surface that was pressed. A slider in a popup stayed pressed when it was dragged past the edge of the popup, as did a selection of text. The surface that was pressed keeps the pointer until the last button is released now, as it does without a popup, and no other surface of the client is entered before that. A press outside closes the popups as before, and a drag-and-drop goes to what it is over.
 - While the session is locked, an idle inhibitor whose surface becomes part of the lock screen later counts at once. It used to count when the next inhibitor came or went.
 
 No public signatures changed.
@@ -1399,10 +1400,9 @@ So this crate observes rather than drives, and your compositor should too:
   routes *through* the active keyboard grab, so `Runtime::focus_toplevel_keyboard`
   already does the right thing by construction.
 
-An explicit popup grab supersedes the implicit pointer grab 0.20.27 added. That
-is not new code: the implicit grab drops itself the moment
-`wlr_seat_pointer_has_grab` becomes true, which is precisely what a popup grab
-makes true.
+A popup grab says which client gets the pointer, and the implicit pointer grab
+0.20.27 added which of its surfaces does while a button is held: the one that was
+pressed. Until 0.20.44 the first ended the second.
 
 Non-grabbing popups — tooltips, non-modal popovers — get no grab and no focus
 restore. Their focus is your compositor's decision, explicitly.
@@ -1520,7 +1520,7 @@ so every consumer gets it.
 - **The release.** Delivered to the grabbed surface first; focus is
   re-evaluated only afterwards, which is what gives the surface the cursor
   now sits over its `enter`.
-- **Explicit grabs are untouched.** While `wlr_seat_pointer_has_grab` is
+- **Explicit grabs are untouched** (popup grabs until 0.20.44 only). While `wlr_seat_pointer_has_grab` is
   true the pre-0.20.27 path runs verbatim, ordering included. A drag needs
   the enter — that is how drag focus moves — and a popup grab needs its own
   filtering.

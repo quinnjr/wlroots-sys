@@ -1473,14 +1473,14 @@ pub trait SeatHandler {
     /// until the last button comes back up. That is what lets a client
     /// finish a drag it started (a scrollbar, a slider, a text selection),
     /// and it is the compositor's job: `wlr_seat_pointer_notify_*` defers
-    /// only to *explicit* seat grabs.
+    /// only to *explicit* seat grabs. It holds while popups have a grab as
+    /// well, so a slider in one can be dragged past its edge.
     ///
     /// This method is called for every motion regardless, with the cursor's
     /// real scene position — the grab changes what clients see, not what an
     /// implementor is told.
     ///
-    /// An explicit grab (an xdg-popup grab, a drag-and-drop grab) takes
-    /// precedence and is left entirely to wlroots, as before. A surface
+    /// A drag-and-drop takes precedence and is left entirely to wlroots. A surface
     /// that moves during the press is not tracked: coordinates stay
     /// relative to where it was when the button went down.
     fn pointer_motion(&mut self, x: f64, y: f64, time_msec: u32) {
