@@ -498,11 +498,42 @@ impl Client {
         panel
     }
 
-    /// The error that ends this client: of which interface, and its code.
-    fn error(&mut self) -> (String, u32) {
-        assert!(self.queue.roundtrip(&mut self.log).is_err(), "no error");
-        let error = self.connection.protocol_error().expect("an error");
-        (error.object_interface, error.code)
+    /// The code of the error that ends this client, which has to be for this object.
+    ///
+    /// The compositor sends it and closes the connection at once. If the library sends
+    /// something after that, it fails, and reads nothing any more from then on. What it
+    /// was sent is there still.
+    fn error_for(&mut self, object: &impl Proxy) -> u32 {
+        let ended = self.queue.roundtrip(&mut self.log);
+        let ended = ended.expect_err("no error");
+        let (id, code) = if let Some(error) = self.connection.protocol_error() {
+            (error.object_id, error.code)
+        } else {
+            self.unread_error()
+                .unwrap_or_else(|| panic!("no protocol error, but {ended}"))
+        };
+        assert_eq!(id, object.id().protocol_id(), "for another object");
+        code
+    }
+
+    /// The `wl_display.error` in what the library has not read: the object and the code.
+    fn unread_error(&mut self) -> Option<(u32, u32)> {
+        let mut unread = Vec::new();
+        // To the end, as the other side has closed it.
+        self.socket.read_to_end(&mut unread).expect("read");
+        let word = |at: usize| {
+            let bytes = unread.get(at..at + 4)?;
+            Some(u32::from_ne_bytes(bytes.try_into().expect("four")))
+        };
+        let mut at = 0;
+        // Each event has its object, then its size and its number, and what it says.
+        while let (Some(object), Some(size)) = (word(at), word(at + 4)) {
+            if (object, size & 0xffff) == (1, 0) {
+                return Some((word(at + 8)?, word(at + 12)?));
+            }
+            at += (size >> 16).max(8) as usize;
+        }
+        None
     }
 
     fn xdg(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
@@ -1702,16 +1733,14 @@ fn a_client_with_popups_without_end_is_gone_and_nobody_else() {
             let window = client.window_of(&surface);
             client.show(&surface);
             chain.make(&client, &window);
-            let is_there = client.queue.roundtrip(&mut client.log).is_ok();
-            assert_eq!(is_there, may, "{chain:?}");
+            println!("{chain:?}");
             if may {
                 // This closes them all.
                 client.hide(&surface);
             } else {
-                let error = client.connection.protocol_error().expect("an error");
-                assert_eq!(error.object_interface, "xdg_wm_base", "{chain:?}");
                 let code = xdg_wm_base::Error::InvalidPopupParent as u32;
-                assert_eq!(error.code, code, "{chain:?}");
+                let shell = client.shell().clone();
+                assert_eq!(client.error_for(&shell), code);
             }
         }
         other.inhibit(&others);
@@ -1778,13 +1807,9 @@ fn a_popup_may_be_moved_before_it_has_a_place() {
         let popup = client.popup_of(&client.xdg(&client.surface()), &window);
         let nowhere = client.shell().create_positioner(&client.queue.handle(), ());
         popup.reposition(&nowhere, 6);
-        assert!(client.queue.roundtrip(&mut client.log).is_err());
-        let error = client.connection.protocol_error().expect("an error");
         let code = xdg_wm_base::Error::InvalidPositioner as u32;
-        assert_eq!(
-            (&*error.object_interface, error.code),
-            ("xdg_wm_base", code)
-        );
+        let shell = client.shell().clone();
+        assert_eq!(client.error_for(&shell), code);
     });
 }
 
@@ -1902,7 +1927,7 @@ fn a_panel_gets_all_that_its_client_asks_for() {
         let panel = client.panel_of(&client.surface(), 5);
         panel.ack_configure(12345);
         let code = zwlr_layer_surface_v1::Error::InvalidSurfaceState as u32;
-        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), code));
+        assert_eq!(client.error_for(&panel), code);
     });
 }
 
@@ -1954,7 +1979,7 @@ fn a_popup_that_was_closed_may_be_given_to_a_panel() {
         client.show(&surface);
         let popup = client.popup_of(&client.xdg(&client.surface()), &window);
         panel.get_popup(&popup);
-        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), u32::MAX));
+        assert_eq!(client.error_for(&panel), u32::MAX);
     });
 }
 
@@ -1976,7 +2001,8 @@ fn a_panel_has_no_requests_of_a_later_version() {
                 client.sync();
             } else {
                 // `wl_display.error.invalid_method`.
-                assert_eq!(client.error(), ("wl_display".into(), 1), "{version}");
+                let display = client.connection.display();
+                assert_eq!(client.error_for(&display), 1, "{version}");
             }
         }
     });

@@ -561,6 +561,14 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## 0.20.45 — sliders and menus with the button held
+
+### Fixed
+
+- A client never heard of a release if it had a popup with a grab and the pointer had left the surface that was pressed. A slider in a popup stayed pressed when it was dragged past the edge of the popup, as did a selection of text. The surface that was pressed keeps the pointer until the last button is released now, as it does without a popup. If the press itself opened a popup with a grab, as in a menu bar, the pointer still goes from surface to surface of that client with the button held, and now the one that it was last on gets the release: the user can let go over an item. A press outside closes the popups as before, and a drag-and-drop goes to what it is over.
+
+No public signatures changed.
+
 ## 0.20.44 — who draws the title bar, inhibitors that can be seen, and bad popup requests
 
 ### New
@@ -1399,10 +1407,11 @@ So this crate observes rather than drives, and your compositor should too:
   routes *through* the active keyboard grab, so `Runtime::focus_toplevel_keyboard`
   already does the right thing by construction.
 
-An explicit popup grab supersedes the implicit pointer grab 0.20.27 added. That
-is not new code: the implicit grab drops itself the moment
-`wlr_seat_pointer_has_grab` becomes true, which is precisely what a popup grab
-makes true.
+A popup grab says which client gets the pointer, and the implicit pointer grab
+0.20.27 added which of its surfaces does while a button is held. That is the one
+that was pressed. If a popup got its grab since the press, as a menu does that the
+press opened, it is the one under the pointer instead, and the last of them while
+there is none. Up to 0.20.44 a popup grab ended the implicit one.
 
 Non-grabbing popups — tooltips, non-modal popovers — get no grab and no focus
 restore. Their focus is your compositor's decision, explicitly.
@@ -1520,7 +1529,7 @@ so every consumer gets it.
 - **The release.** Delivered to the grabbed surface first; focus is
   re-evaluated only afterwards, which is what gives the surface the cursor
   now sits over its `enter`.
-- **Explicit grabs are untouched.** While `wlr_seat_pointer_has_grab` is
+- **Explicit grabs are untouched** (after 0.20.44 those of drags only). While `wlr_seat_pointer_has_grab` is
   true the pre-0.20.27 path runs verbatim, ordering included. A drag needs
   the enter — that is how drag focus moves — and a popup grab needs its own
   filtering.
