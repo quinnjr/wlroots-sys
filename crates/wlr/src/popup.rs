@@ -902,16 +902,22 @@ unsafe fn post_error(resource: *mut sys::wl_resource, code: u32, message: &std::
     }
 }
 
-/// A client made a popup. End the client if the popup's parents lead back to it.
+/// A client made a popup. End the client if that is on one that is gone, or on more
+/// than [`Runtime::MAX_POPUP_DEPTH`](crate::Runtime) levels, itself included.
 ///
-/// wlroots lets that pass, as an `xdg_surface` is a popup from before its parent is
-/// looked at, and stays one when its popup is gone. But it closes the popups on a
-/// popup before that one, by a call to itself that has no end if they are in a
-/// circle, and other functions of its follow the parents for ever.
+/// wlroots closes the popups on a popup before that one, by a call to itself. So a
+/// client could fill the stack with a long chain, or by a popup that is its own parent,
+/// which goes on for ever here. wlroots lets both pass, as an `xdg_surface` is a popup
+/// from before its parent is looked at, and stays one when its popup is gone.
+///
+/// If its parent could be made a popup later, the levels below that would never have
+/// been counted. So it has to be one already, or have been closed by the compositor,
+/// which the client need not know yet: it takes that away before it can make another,
+/// and what is on it goes with it.
 ///
 /// The client is gone before its next request, so before anything can be mapped or
-/// unmapped. That takes its objects one by one, and the first popup of the circle to
-/// go is taken out of it before those on it are closed.
+/// unmapped. That takes its objects one by one, and a popup that is its own parent is
+/// taken off that before those on it are closed.
 pub(crate) unsafe extern "C" fn on_popup_made(
     _: *mut sys::wl_listener,
     data: *mut std::ffi::c_void,
@@ -920,27 +926,37 @@ pub(crate) unsafe extern "C" fn on_popup_made(
     const INVALID_POPUP_PARENT: u32 = 3;
     // SAFETY: linked to the shell's `new_popup`, which carries a live popup that has
     // its parent by now, or none. Each parent is live, as wlroots closes the popups on
-    // a surface before that goes. The walk ends: only a new popup can close a circle,
-    // as nothing but a layer surface becomes the parent of one later, and a client
-    // that did so before makes no other one.
+    // a surface before that goes.
     unsafe {
         let popup = data.cast::<sys::wlr_xdg_popup>();
-        let base = (*popup).base;
+        let refuse = |why| {
+            let shell = (*(*(*popup).base).client).resource;
+            post_error(shell, INVALID_POPUP_PARENT, why);
+        };
         let mut parent = (*popup).parent;
+        if parent.is_null() {
+            return;
+        }
+        let on = sys::wlr_xdg_surface_try_from_wlr_surface(parent);
+        if !on.is_null()
+            && (*on).role == sys::wlr_xdg_surface_role::WLR_XDG_SURFACE_ROLE_POPUP
+            && (*on).role_resource.is_null()
+        {
+            refuse(c"the parent is no popup any more");
+            return;
+        }
+        let mut levels = 1;
         while !parent.is_null() {
-            if std::ptr::eq(parent, (*base).surface) {
-                post_error(
-                    (*(*base).client).resource,
-                    INVALID_POPUP_PARENT,
-                    c"a popup can't be its own parent",
-                );
+            let on = sys::wlr_xdg_popup_try_from_wlr_surface(parent);
+            if on.is_null() {
                 return;
             }
-            let next = sys::wlr_xdg_popup_try_from_wlr_surface(parent);
-            if next.is_null() {
+            levels += 1;
+            if levels > crate::Runtime::MAX_POPUP_DEPTH {
+                refuse(c"too many popups on one another");
                 return;
             }
-            parent = (*next).parent;
+            parent = (*on).parent;
         }
     }
 }

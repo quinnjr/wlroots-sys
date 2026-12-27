@@ -575,7 +575,8 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 
 ### Fixed
 
-- A client could crash the compositor with a popup that is its own parent, directly or by way of others, which wlroots lets it make. Such a client is disconnected with a protocol error now (`xdg_wm_base.invalid_popup_parent`), and the others go on.
+- A client could crash the compositor with a long chain of popups on one another, or with one that is its own parent, because wlroots closes them by a call to itself for each. A client that has more than 64 levels of them is disconnected with a protocol error now (`xdg_wm_base.invalid_popup_parent`), as is one that puts a popup on a surface whose own popup it has destroyed. The others go on.
+- While the session is locked, an idle inhibitor whose surface becomes part of the lock screen later counts at once. It used to count when the next inhibitor came or went.
 
 No public signatures changed.
 

@@ -54,8 +54,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use wlr::{
-    AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, Output, PointerAxis, Readiness,
-    Runtime, SourceId, Toplevel, ToplevelId, Until, VirtualDevice, VirtualInput, VirtualKeyboardId,
+    AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, Output, PointerAxis,
+    PopupParent, Readiness, Runtime, SourceId, Toplevel, ToplevelId, Until, VirtualDevice,
+    VirtualInput, VirtualKeyboardId,
 };
 use wlr_sys as sys;
 
@@ -1559,50 +1560,127 @@ fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
     });
 }
 
-/// wlroots lets a client close a circle of popups, as an `xdg_surface` is a popup from
-/// before its parent is looked at, and stays one when its popup is gone. It would then
-/// call itself until the stack is full when one of them is closed.
-// Mutation checks: do not look; look at the direct parent only; do not unlink from the
-// shell when that goes.
-#[test]
-fn a_client_with_a_circle_of_popups_is_gone_and_nobody_else() {
-    for length in 1..=3 {
-        with_stage(move |stage| {
-            let mut watcher = Watcher::new(stage);
-            let mut other = stage.connect("other");
-            let window = other.open_window();
-            let mut rogue = stage.connect("rogue");
-            let parent = rogue.surface();
-            let parent = rogue.window_of(&parent);
-            let surface = rogue.surface();
-            let first = rogue.xdg(&surface);
-            rogue.popup_of(&first, &parent).destroy();
-            let mut last = first.clone();
-            for _ in 1..length {
-                let next = rogue.xdg(&rogue.surface());
-                rogue.popup_of(&next, &last);
-                // One that is on the circle and not in it.
-                rogue.popup_of(&rogue.xdg(&rogue.surface()), &next);
-                last = next;
-            }
-            rogue.inhibit(&surface);
-            rogue.sync();
-            let popup = rogue.popup_of(&first, &last);
-            // Then it is mapped, and unmapped.
-            surface.commit();
-            popup.reposition(&rogue.place(), 1);
-            assert!(rogue.queue.roundtrip(&mut rogue.log).is_err());
-            let error = rogue.connection.protocol_error().expect("an error");
-            assert_eq!(error.object_interface, "xdg_wm_base");
-            assert_eq!(error.code, xdg_wm_base::Error::InvalidPopupParent as u32);
+/// Popups on one another, on a window that is there. wlroots closes them by a call to
+/// itself for each, so there may not be any number.
+#[derive(Clone, Copy, Debug)]
+enum Chain {
+    /// The one that is on the window first.
+    FromTheWindow(usize),
+    /// The one that is on the window last. Each surface was a popup before, or it could
+    /// not be a parent.
+    ToTheWindow(usize),
+    /// One that is its own parent, which wlroots allows. It has no end.
+    OnItself,
+    /// On a surface that was a popup, whose own parent the next one was to be.
+    Circle,
+}
 
-            other.inhibit(&window);
-            other.sync();
-            watcher.sees_inhibited(true, "the others go on");
-            other.hide(&window);
-            watcher.sees_inhibited(false, "and are heard");
-        });
+impl Chain {
+    fn make(self, client: &Client, window: &xdg_surface::XdgSurface) {
+        let used = || {
+            let surface = client.xdg(&client.surface());
+            client.popup_of(&surface, window).destroy();
+            surface
+        };
+        match self {
+            Chain::FromTheWindow(length) => {
+                let mut last = window.clone();
+                for _ in 0..length {
+                    let next = client.xdg(&client.surface());
+                    client.popup_of(&next, &last);
+                    last = next;
+                }
+            }
+            Chain::ToTheWindow(length) => {
+                let all: Vec<_> = (0..length).map(|_| used()).collect();
+                for pair in all.windows(2).rev() {
+                    client.popup_of(&pair[1], &pair[0]);
+                }
+                client.popup_of(&all[0], window);
+            }
+            Chain::OnItself => {
+                let surface = client.xdg(&client.surface());
+                client.popup_of(&surface, &surface);
+            }
+            Chain::Circle => {
+                let (first, second) = (used(), used());
+                client.popup_of(&second, &first);
+                client.popup_of(&first, &second);
+            }
+        }
     }
+}
+
+// Mutation checks: do not look at new popups; allow one level more, or one less; allow
+// a parent that is no popup any more.
+#[test]
+fn a_client_with_popups_without_end_is_gone_and_nobody_else() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut other = stage.connect("other");
+        let others = other.open_window();
+        for (chain, may) in [
+            (Chain::FromTheWindow(60), true),
+            (Chain::FromTheWindow(64), true),
+            (Chain::FromTheWindow(65), false),
+            (Chain::FromTheWindow(70), false),
+            (Chain::ToTheWindow(2), false),
+            (Chain::ToTheWindow(70), false),
+            (Chain::OnItself, false),
+            (Chain::Circle, false),
+        ] {
+            let mut client = stage.connect("rogue");
+            let surface = client.surface();
+            let window = client.window_of(&surface);
+            client.show(&surface);
+            chain.make(&client, &window);
+            let is_there = client.queue.roundtrip(&mut client.log).is_ok();
+            assert_eq!(is_there, may, "{chain:?}");
+            if may {
+                // This closes them all.
+                client.hide(&surface);
+            } else {
+                let error = client.connection.protocol_error().expect("an error");
+                assert_eq!(error.object_interface, "xdg_wm_base", "{chain:?}");
+                let code = xdg_wm_base::Error::InvalidPopupParent as u32;
+                assert_eq!(error.code, code, "{chain:?}");
+            }
+        }
+        other.inhibit(&others);
+        other.sync();
+        watcher.sees_inhibited(true, "the others go on");
+        other.hide(&others);
+        watcher.sees_inhibited(false, "and are heard");
+    });
+}
+
+/// The client can't know yet that the menu, whose submenu it opens, was closed.
+// Mutation check: go by whether the parent is still a popup alone.
+#[test]
+fn a_popup_may_be_on_one_that_was_just_closed() {
+    with_stage(|stage| {
+        let mut client = stage.connect("menu");
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let on_it = client.surface();
+        let menu = client.xdg(&on_it);
+        let popup = client.popup_of(&menu, &window);
+        client.show(&on_it);
+        let closed = stage.run(|app| {
+            let window = app.window.expect("a window");
+            app.runtime.dismiss_popups_of(PopupParent::Toplevel(window))
+        });
+        assert_eq!(closed, 1);
+        let submenu = client.popup_of(&client.xdg(&client.surface()), &menu);
+        client.sync();
+        submenu.destroy();
+        popup.destroy();
+        // It can have another one after that.
+        client.popup_of(&menu, &window);
+        on_it.attach(None, 0, 0);
+        client.show(&on_it);
+    });
 }
 
 #[test]
