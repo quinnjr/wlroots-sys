@@ -213,9 +213,10 @@ fn popup_parent_is_usable_as_a_map_key() {
     assert!(!w.is_popup() && !l.is_popup());
 }
 
-/// The shell goes with the display, and wlroots aborts if anybody listens to it then. A
-/// runtime that is still there has to have let go of it.
-// Mutation check: leave the listener on new popups where it is.
+/// The shells go with the display, and wlroots aborts if anybody listens to them then. A
+/// runtime that is still there has to have let go of them.
+// Mutation checks: leave the listener on new popups, or on new layer surfaces, where it
+// is.
 #[test]
 fn the_display_may_go_before_the_runtime_that_looks_at_new_popups() {
     let _serial = common::headless_guard();
@@ -225,6 +226,9 @@ fn the_display_may_go_before_the_runtime_that_looks_at_new_popups() {
     let runtime = wlr::Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 3).expect("xdg-shell");
+    runtime
+        .create_layer_shell(&display, 5)
+        .expect("layer shell");
     drop(backend);
     drop(display);
     drop(runtime);

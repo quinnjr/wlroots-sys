@@ -29,6 +29,7 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use crate::requests::{self, Client, Request, Resource};
 use crate::{Box2D, LayerSurfaceId, ToplevelId, sys};
 
 /// Identifies one live `wlr_xdg_popup` for as long as the consumer chooses to
@@ -902,80 +903,13 @@ unsafe fn post_error(resource: *mut sys::wl_resource, code: u32, message: &std::
     }
 }
 
-/// The start of a `wl_resource`, as `wayland-server.h` has it. libwayland can't change
-/// that, as programs were built with it.
-#[repr(C)]
-struct ResourceStart {
-    interface: *const std::ffi::c_void,
-    implementation: *const std::ffi::c_void,
-    id: u32,
-    destroy: Option<sys::wayland_sys::server::wl_resource_destroy_func_t>,
-}
-
-type ServerClient = sys::wayland_sys::server::wl_client;
-type ServerResource = sys::wayland_sys::server::wl_resource;
-
 /// What wlroots has libwayland call for the requests of an `xdg_popup`, in the order of
 /// the protocol.
 #[repr(C)]
 struct PopupRequests {
-    destroy: unsafe extern "C" fn(*mut ServerClient, *mut ServerResource),
-    grab: unsafe extern "C" fn(*mut ServerClient, *mut ServerResource, *mut ServerResource, u32),
-    reposition:
-        unsafe extern "C" fn(*mut ServerClient, *mut ServerResource, *mut ServerResource, u32),
-}
-
-/// Have the requests of this `xdg_popup` go by [`on_popup_request`].
-///
-/// # Safety
-/// `resource` must be of a popup that wlroots has just made.
-unsafe fn take_requests(resource: *mut sys::wl_resource) {
-    use sys::wayland_sys::common::wl_interface;
-    use sys::wayland_sys::ffi_dispatch;
-    // As in `send_popup_done`.
-    #[allow(unused_imports)]
-    use sys::wayland_sys::server::*;
-    // libwayland goes by the name.
-    let interface = wl_interface {
-        name: c"xdg_popup".as_ptr(),
-        version: 0,
-        request_count: 0,
-        requests: std::ptr::null(),
-        event_count: 0,
-        events: std::ptr::null(),
-    };
-    let resource = resource.cast::<ServerResource>();
-    // SAFETY: the resource is live, and begins as said. libwayland is asked whether what
-    // was read is what it has, and nothing is changed if not. What it has is kept: the
-    // implementation, by which wlroots knows its own, the data and the destructor.
-    unsafe {
-        let start = &*resource.cast::<ResourceStart>();
-        let (implementation, destroy) = (start.implementation, start.destroy);
-        if ffi_dispatch!(
-            sys::wayland_sys::server::wayland_server_handle(),
-            wl_resource_instance_of,
-            resource,
-            &raw const interface,
-            implementation
-        ) == 0
-        {
-            return;
-        }
-        let data = ffi_dispatch!(
-            sys::wayland_sys::server::wayland_server_handle(),
-            wl_resource_get_user_data,
-            resource
-        );
-        ffi_dispatch!(
-            sys::wayland_sys::server::wayland_server_handle(),
-            wl_resource_set_dispatcher,
-            resource,
-            on_popup_request,
-            implementation,
-            data,
-            destroy
-        );
-    }
+    destroy: unsafe extern "C" fn(*mut Client, *mut Resource),
+    grab: unsafe extern "C" fn(*mut Client, *mut Resource, *mut Resource, u32),
+    reposition: unsafe extern "C" fn(*mut Client, *mut Resource, *mut Resource, u32),
 }
 
 /// A request of an `xdg_popup`. It is wlroots', but for a `reposition` of one that has
@@ -988,28 +922,18 @@ unsafe extern "C" fn on_popup_request(
     _: *const sys::wayland_sys::common::wl_message,
     args: *const sys::wayland_sys::common::wl_argument,
 ) -> std::ffi::c_int {
-    use sys::wayland_sys::ffi_dispatch;
-    // As in `send_popup_done`.
-    #[allow(unused_imports)]
-    use sys::wayland_sys::server::*;
-    // SAFETY: `take_requests` set this for a resource of wlroots' with its own
+    // SAFETY: `requests::take` set this for a resource of wlroots' with its own
     // implementation, which are what libwayland hands back. It has checked the opcode
-    // and the arguments against the protocol, and gives an object as its resource.
+    // and the arguments against the protocol.
     unsafe {
-        let requests = &*implementation.cast::<PopupRequests>();
-        let resource = target.cast::<ServerResource>();
-        let client = ffi_dispatch!(
-            sys::wayland_sys::server::wayland_server_handle(),
-            wl_resource_get_client,
-            resource
-        );
-        let object = || (*args).o.cast_mut().cast::<ServerResource>();
-        let number = || (*args.add(1)).u;
+        let theirs = &*implementation.cast::<PopupRequests>();
+        let it = Request::new(target, args);
+        let (client, popup) = (it.client, it.resource);
         match opcode {
-            0 => (requests.destroy)(client, resource),
-            1 => (requests.grab)(client, resource, object(), number()),
-            2 if keep_reposition(resource, object(), number()) => {}
-            2 => (requests.reposition)(client, resource, object(), number()),
+            0 => (theirs.destroy)(client, popup),
+            1 => (theirs.grab)(client, popup, it.object(0), it.uint(1)),
+            2 if keep_reposition(popup, it.object(0), it.uint(1)) => {}
+            2 => (theirs.reposition)(client, popup, it.object(0), it.uint(1)),
             _ => {}
         }
     }
@@ -1021,11 +945,7 @@ unsafe extern "C" fn on_popup_request(
 ///
 /// # Safety
 /// The resources must be of wlroots' `xdg_popup` and `xdg_positioner`.
-unsafe fn keep_reposition(
-    popup: *mut ServerResource,
-    positioner: *mut ServerResource,
-    token: u32,
-) -> bool {
+unsafe fn keep_reposition(popup: *mut Resource, positioner: *mut Resource, token: u32) -> bool {
     // SAFETY: the caller's. The popup is null once it was closed.
     unsafe {
         let popup = sys::wlr_xdg_popup_from_resource(popup.cast());
@@ -1075,7 +995,7 @@ pub(crate) unsafe extern "C" fn on_popup_made(
     // a surface before that goes.
     unsafe {
         let popup = data.cast::<sys::wlr_xdg_popup>();
-        take_requests((*popup).resource);
+        requests::take((*popup).resource, c"xdg_popup", on_popup_request);
         let refuse = |why| {
             let shell = (*(*(*popup).base).client).resource;
             post_error(shell, INVALID_POPUP_PARENT, why);

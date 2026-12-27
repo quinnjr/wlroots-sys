@@ -2585,6 +2585,13 @@ pub(crate) struct RuntimeInner {
     /// [`on_popup_made`](crate::popup::on_popup_made).
     popup_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
 
+    /// The same for the layer shell.
+    layer_shell_alive: std::cell::Cell<bool>,
+
+    /// Looks at each new layer surface. See
+    /// [`on_layer_surface_made`](crate::layer::on_layer_surface_made).
+    layer_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
+
     /// The xdg-decoration manager, once created. `Option` for the same
     /// reason `xdg_shell` is: a consumer that never negotiates decorations
     /// never calls [`Runtime::create_xdg_decoration_manager`], and a second
@@ -4419,6 +4426,8 @@ impl Runtime {
                 xdg_shell_version: std::cell::Cell::new(None),
                 xdg_shell_alive: std::cell::Cell::new(false),
                 popup_watch: RefCell::new(None),
+                layer_shell_alive: std::cell::Cell::new(false),
+                layer_watch: RefCell::new(None),
                 xdg_decoration_manager: RefCell::new(None),
                 primary_selection_manager: RefCell::new(None),
                 data_control_manager: RefCell::new(None),
@@ -14497,6 +14506,19 @@ impl Runtime {
         let raw = unsafe { sys::wlr_layer_shell_v1_create(display.as_ptr(), version) };
         let raw = NonNull::new(raw).ok_or(Error::Create("wlr_layer_shell_v1_create"))?;
         *self.inner.layer_shell.borrow_mut() = Some(raw);
+        self.inner.layer_shell_alive.set(true);
+        // SAFETY: as in `create_xdg_shell`.
+        let watch = unsafe {
+            let events = &raw mut (*raw.as_ptr()).events;
+            crate::backend::Registration::link_to_owner(
+                &raw mut (*events).destroy,
+                &raw mut (*events).new_surface,
+                crate::layer::on_layer_surface_made,
+                std::ptr::null(),
+                &raw const self.inner.layer_shell_alive,
+            )
+        };
+        *self.inner.layer_watch.borrow_mut() = Some(watch);
         Ok(())
     }
 

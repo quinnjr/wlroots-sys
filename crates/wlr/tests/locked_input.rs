@@ -23,7 +23,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1, ext_idle_notifier_v1,
 };
@@ -54,9 +54,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use wlr::{
-    AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, Output, PointerAxis,
-    PopupParent, Readiness, Runtime, SourceId, Toplevel, ToplevelId, Until, VirtualDevice,
-    VirtualInput, VirtualKeyboardId,
+    Anchor, AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, LayerSurfaceId, Output,
+    PointerAxis, PopupParent, Readiness, Runtime, SourceId, Toplevel, ToplevelId, Until,
+    VirtualDevice, VirtualInput, VirtualKeyboardId,
 };
 use wlr_sys as sys;
 
@@ -94,6 +94,9 @@ struct App {
     placed: Vec<[bool; 2]>,
     /// What the handler was called for.
     heard: Vec<String>,
+    /// The last panel, and what each of its commits says of it.
+    panel: Option<LayerSurfaceId>,
+    panels: Vec<String>,
     done: bool,
 }
 
@@ -179,6 +182,39 @@ impl wlr::ToplevelHandler for App {
     }
     fn layer_surface_commit(&mut self, surface: &LayerSurface<'_>) {
         self.runtime.configure_layer_surface(surface.id(), 64, 64);
+        self.panel = Some(surface.id());
+        let (width, height) = surface.desired_size();
+        let Anchor {
+            top,
+            bottom,
+            left,
+            right,
+        } = surface.anchor();
+        let anchor = [(top, 't'), (bottom, 'b'), (left, 'l'), (right, 'r')];
+        let anchor: String = anchor
+            .iter()
+            .filter(|side| side.0)
+            .map(|side| side.1)
+            .collect();
+        let margin = surface.margin();
+        let (zone, keyboard) = (surface.exclusive_zone(), surface.keyboard_interactive());
+        self.panels.push(format!(
+            "{width}x{height} at {anchor} zone {zone} margin {} {} {} {} keyboard {keyboard} \
+             {:?} edge {:?}",
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            surface.layer(),
+            surface
+                .exclusive_edge()
+                .map(|edge| (edge.top, edge.bottom, edge.left, edge.right)),
+        ));
+    }
+    fn layer_surface_destroyed(&mut self, id: LayerSurfaceId) {
+        if self.panel == Some(id) {
+            self.panels.push("gone".into());
+        }
     }
 }
 impl wlr::SeatHandler for App {
@@ -300,6 +336,8 @@ impl Log {
 
 struct Client {
     connection: Connection,
+    /// The same, for what the library does not send.
+    socket: UnixStream,
     queue: EventQueue<Log>,
     globals: GlobalList,
     seat: wl_seat::WlSeat,
@@ -320,11 +358,13 @@ struct Client {
 impl Client {
     fn connect(path: &Path, name: &'static str) -> Self {
         let stream = common::connect_socket(path);
+        let socket = stream.try_clone().expect("clone");
         let connection = Connection::from_socket(stream).expect("connection");
         let (globals, queue) = registry_queue_init::<Log>(&connection).expect("globals");
         let qh = queue.handle();
         let mut client = Self {
             connection,
+            socket,
             seat: globals.bind(&qh, 1..=5, ()).expect("wl_seat"),
             queue,
             globals,
@@ -439,6 +479,30 @@ impl Client {
             let shell = self.globals.bind(&self.queue.handle(), 3..=3, ());
             shell.expect("xdg")
         })
+    }
+
+    /// By this version of the protocol. It has a size, and is not mapped yet.
+    fn panel_of(
+        &self,
+        surface: &wl_surface::WlSurface,
+        version: u32,
+    ) -> zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
+        let qh = self.queue.handle();
+        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = self
+            .globals
+            .bind(&qh, version..=version, ())
+            .expect("layer shell");
+        let layer = zwlr_layer_shell_v1::Layer::Top;
+        let panel = shell.get_layer_surface(surface, None, layer, "panel".into(), &qh, ());
+        panel.set_size(64, 64);
+        panel
+    }
+
+    /// The error that ends this client: of which interface, and its code.
+    fn error(&mut self) -> (String, u32) {
+        assert!(self.queue.roundtrip(&mut self.log).is_err(), "no error");
+        let error = self.connection.protocol_error().expect("an error");
+        (error.object_interface, error.code)
     }
 
     fn xdg(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
@@ -727,7 +791,7 @@ fn with_stage_as(by_visibility: Option<bool>, body: impl FnOnce(&mut Stage) + Se
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 3).expect("xdg-shell");
     runtime
-        .create_layer_shell(&display, 4)
+        .create_layer_shell(&display, 5)
         .expect("layer-shell");
     runtime.create_seat(&display, "seat0").expect("seat");
     runtime
@@ -782,6 +846,8 @@ fn with_stage_as(by_visibility: Option<bool>, body: impl FnOnce(&mut Stage) + Se
         may_unlock: true,
         placed: Vec::new(),
         heard: Vec::new(),
+        panel: None,
+        panels: Vec::new(),
         done: false,
     };
     backend
@@ -1751,6 +1817,171 @@ fn a_popup_may_be_on_one_that_was_just_closed() {
     });
 }
 
+/// Each request of a panel is looked at before wlroots has it, and has to come there with
+/// what the client gave.
+// Mutation checks: give a request to another function, or one argument for another; do
+// nothing for one.
+#[test]
+fn a_panel_gets_all_that_its_client_asks_for() {
+    use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity as Keyboard};
+    with_stage(|stage| {
+        let mut client = stage.connect("panel");
+        let surface = client.surface();
+        let panel = client.panel_of(&surface, 5);
+        // It would be an error to paint one that did not `ack_configure`.
+        client.show(&surface);
+        let mut says = |ask: &dyn Fn()| {
+            stage.run(|app| app.panels.clear());
+            ask();
+            surface.commit();
+            client.sync();
+            stage.run(|app| app.panels.join(", "))
+        };
+        let at_first = "64x64 at  zone 0 margin 0 0 0 0 keyboard false Top edge None";
+        assert_eq!(says(&|| ()), at_first);
+        assert_eq!(
+            says(&|| panel.set_size(48, 32)),
+            "48x32 at  zone 0 margin 0 0 0 0 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_anchor(Anchor::Bottom | Anchor::Left)),
+            "48x32 at bl zone 0 margin 0 0 0 0 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_margin(1, -2, 3, -4)),
+            "48x32 at bl zone 0 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_zone(-1)),
+            "48x32 at bl zone -1 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_zone(7)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_edge(Anchor::Left)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Top \
+             edge Some((false, false, true, false))"
+        );
+        assert_eq!(
+            says(&|| panel.set_layer(zwlr_layer_shell_v1::Layer::Bottom)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Bottom \
+             edge Some((false, false, true, false))"
+        );
+        assert_eq!(
+            says(&|| panel.set_keyboard_interactivity(Keyboard::OnDemand)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard true Bottom \
+             edge Some((false, false, true, false))"
+        );
+
+        let menu = client.surface();
+        let popup = client.xdg(&menu);
+        let popup = popup.get_popup(None, &client.place(), &client.queue.handle(), ());
+        panel.get_popup(&popup);
+        client.show(&menu);
+        assert_eq!(client.log.popup, ["64x64"]);
+        let on_it = |app: &mut App| {
+            let panel = app.panel.expect("a panel");
+            app.runtime.popups_of(PopupParent::Layer(panel)).len()
+        };
+        assert_eq!(stage.run(on_it), 1);
+
+        popup.destroy();
+        stage.run(|app| app.panels.clear());
+        panel.destroy();
+        client.sync();
+        assert_eq!(stage.run(|app| app.panels.join(", ")), "gone");
+        // It is another one now, by a new object.
+        surface.attach(None, 0, 0);
+        client.panel_of(&surface, 5);
+        client.show(&surface);
+
+        // One that was never sent.
+        let mut client = stage.connect("another panel");
+        let panel = client.panel_of(&client.surface(), 5);
+        panel.ack_configure(12345);
+        let code = zwlr_layer_surface_v1::Error::InvalidSurfaceState as u32;
+        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), code));
+    });
+}
+
+/// wlroots 0.20.3 reads the popup, and that is null then. The client can't know yet
+/// that it was closed, but can see to it as well.
+// Mutation checks: hand the `get_popup` on as it is; look at another object.
+#[test]
+fn a_popup_that_was_closed_may_be_given_to_a_panel() {
+    with_stage(|stage| {
+        let mut client = stage.connect("panel");
+        let below = client.surface();
+        let panel = client.panel_of(&below, 5);
+        client.show(&below);
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let menu = client.surface();
+        let popup = client.popup_of(&client.xdg(&menu), &window);
+        client.show(&menu);
+        client.hide(&surface);
+        assert_eq!(client.log.popup, ["64x64", "done"]);
+        panel.get_popup(&popup);
+        client.sync();
+
+        // As when the compositor closes one of the panel's own.
+        let menu = client.surface();
+        let own = client.xdg(&menu);
+        let own = own.get_popup(None, &client.place(), &client.queue.handle(), ());
+        panel.get_popup(&own);
+        client.show(&menu);
+        client.hide(&below);
+        panel.get_popup(&own);
+        client.sync();
+        // And for a panel that is closed itself.
+        stage.run(|app| {
+            let panel = app.panel.expect("a panel");
+            app.runtime.destroy_layer_surface(panel).expect("live");
+        });
+        client.sync();
+        stage.run(|app| assert_eq!(app.panels.last().expect("one"), "gone"));
+        panel.get_popup(&own);
+        client.sync();
+        own.destroy();
+        popup.destroy();
+        client.sync();
+
+        // A popup that is there but has a parent is an error, as before.
+        let panel = client.panel_of(&client.surface(), 5);
+        client.show(&surface);
+        let popup = client.popup_of(&client.xdg(&client.surface()), &window);
+        panel.get_popup(&popup);
+        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), u32::MAX));
+    });
+}
+
+/// libwayland refuses them before anybody is asked, whoever sees to the requests.
+#[test]
+fn a_panel_has_no_requests_of_a_later_version() {
+    with_stage(|stage| {
+        // `set_layer` came with 2, `set_exclusive_edge` with 5.
+        for (version, opcode, known) in [(1, 8, false), (2, 8, true), (4, 9, false), (5, 9, true)] {
+            let mut client = stage.connect("panel");
+            let surface = client.surface();
+            let panel = client.panel_of(&surface, version);
+            client.show(&surface);
+            // The library sends none that it knows to be refused.
+            let words = [panel.id().protocol_id(), 12 << 16 | opcode, 1];
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            client.socket.write_all(&bytes).expect("a request");
+            if known {
+                client.sync();
+            } else {
+                // `wl_display.error.invalid_method`.
+                assert_eq!(client.error(), ("wl_display".into(), 1), "{version}");
+            }
+        }
+    });
+}
+
 #[test]
 fn an_idle_inhibitor_of_a_panel_counts_while_that_is_mapped() {
     with_stage(|stage| {
@@ -1760,12 +1991,7 @@ fn an_idle_inhibitor_of_a_panel_counts_while_that_is_mapped() {
         panel.inhibit(&surface);
         panel.sync();
         watcher.sees_inhibited(true, "it has no role yet");
-        let qh = panel.queue.handle();
-        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
-            panel.globals.bind(&qh, 1..=4, ()).expect("layer shell");
-        let layer = zwlr_layer_shell_v1::Layer::Top;
-        let on_it = shell.get_layer_surface(&surface, None, layer, "panel".into(), &qh, ());
-        on_it.set_size(64, 64);
+        panel.panel_of(&surface, 5);
         panel.sync();
         watcher.sees_inhibited(false, "not mapped yet");
         panel.show(&surface);

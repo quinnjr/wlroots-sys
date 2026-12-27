@@ -103,6 +103,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use crate::id::find_id;
+use crate::requests::{self, Client, Request, Resource};
 use crate::{OutputId, sys};
 
 /// Identifies a layer surface for as long as the consumer chooses to
@@ -672,6 +673,73 @@ impl<'h> LayerSurface<'h> {
         let edges = crate::Edges::from_xdg(raw.0);
         if edges.is_empty() { None } else { Some(edges) }
     }
+}
+
+/// What wlroots has libwayland call for the requests of a `zwlr_layer_surface_v1`, in the
+/// order of the protocol.
+#[repr(C)]
+struct LayerRequests {
+    set_size: unsafe extern "C" fn(*mut Client, *mut Resource, u32, u32),
+    set_anchor: unsafe extern "C" fn(*mut Client, *mut Resource, u32),
+    set_exclusive_zone: unsafe extern "C" fn(*mut Client, *mut Resource, i32),
+    set_margin: unsafe extern "C" fn(*mut Client, *mut Resource, i32, i32, i32, i32),
+    set_keyboard_interactivity: unsafe extern "C" fn(*mut Client, *mut Resource, u32),
+    get_popup: unsafe extern "C" fn(*mut Client, *mut Resource, *mut Resource),
+    ack_configure: unsafe extern "C" fn(*mut Client, *mut Resource, u32),
+    destroy: unsafe extern "C" fn(*mut Client, *mut Resource),
+    set_layer: unsafe extern "C" fn(*mut Client, *mut Resource, u32),
+    set_exclusive_edge: unsafe extern "C" fn(*mut Client, *mut Resource, u32),
+}
+
+/// A client made a layer surface. Look at its requests.
+pub(crate) unsafe extern "C" fn on_layer_surface_made(
+    _: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: linked to the shell's `new_surface`, which carries a live layer surface
+    // whose resource was made just before.
+    unsafe {
+        let resource = (*data.cast::<sys::wlr_layer_surface_v1>()).resource;
+        requests::take(resource, c"zwlr_layer_surface_v1", on_layer_request);
+    }
+}
+
+/// A request of a `zwlr_layer_surface_v1`. It is wlroots', but for a `get_popup` with a
+/// popup that was closed. The client need not know of that yet, and wlroots would read
+/// what is gone. There is nothing to do for it, as wlroots has it after 0.20.3.
+unsafe extern "C" fn on_layer_request(
+    implementation: *const std::ffi::c_void,
+    target: *mut std::ffi::c_void,
+    opcode: u32,
+    _: *const sys::wayland_sys::common::wl_message,
+    args: *const sys::wayland_sys::common::wl_argument,
+) -> std::ffi::c_int {
+    // SAFETY: `requests::take` set this for a resource of wlroots' with its own
+    // implementation, which are what libwayland hands back. It has checked the opcode
+    // and the arguments against the protocol and the version that the client has.
+    unsafe {
+        let theirs = &*implementation.cast::<LayerRequests>();
+        let it = Request::new(target, args);
+        let (client, layer) = (it.client, it.resource);
+        match opcode {
+            0 => (theirs.set_size)(client, layer, it.uint(0), it.uint(1)),
+            1 => (theirs.set_anchor)(client, layer, it.uint(0)),
+            2 => (theirs.set_exclusive_zone)(client, layer, it.int(0)),
+            3 => {
+                let (top, right, bottom, left) = (it.int(0), it.int(1), it.int(2), it.int(3));
+                (theirs.set_margin)(client, layer, top, right, bottom, left);
+            }
+            4 => (theirs.set_keyboard_interactivity)(client, layer, it.uint(0)),
+            5 if sys::wlr_xdg_popup_from_resource(it.object(0).cast()).is_null() => {}
+            5 => (theirs.get_popup)(client, layer, it.object(0)),
+            6 => (theirs.ack_configure)(client, layer, it.uint(0)),
+            7 => (theirs.destroy)(client, layer),
+            8 => (theirs.set_layer)(client, layer, it.uint(0)),
+            9 => (theirs.set_exclusive_edge)(client, layer, it.uint(0)),
+            _ => {}
+        }
+    }
+    0
 }
 
 #[cfg(test)]

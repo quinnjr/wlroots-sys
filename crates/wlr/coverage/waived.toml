@@ -2601,7 +2601,7 @@ note      = "wlroots-managed per-output object; compositors address xdg-output t
 [[waived]]
 symbol    = "wlr_xdg_popup_from_resource"
 reason    = "internal"
-note      = "called by the crate's own dispatcher of `xdg_popup` requests, for a `reposition` that wlroots would abort on; a compositor names a popup by its `PopupId`."
+note      = "called by the crate's own dispatchers, for an `xdg_popup.reposition` that wlroots would abort on and a `zwlr_layer_surface_v1.get_popup` that it would crash on; a compositor names a popup by its `PopupId`."
 
 [[waived]]
 symbol    = "wlr_xdg_popup_grab"
