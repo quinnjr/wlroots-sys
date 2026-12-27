@@ -6096,6 +6096,12 @@ unsafe extern "C" fn on_new_idle_inhibitor<S: Handlers>(
             _watch: [
                 link(&raw mut (*events).map, on_idle_inhibitor_shown_or_not),
                 link(&raw mut (*events).unmap, on_idle_inhibitor_shown_or_not),
+                // It may have a role by now that `install_surface_listeners` is not
+                // told of, such as one on a surface that nobody knows.
+                link(
+                    &raw mut (*events).client_commit,
+                    on_idle_inhibitor_shown_or_not,
+                ),
             ],
         };
         runtime.inner.idle_inhibitors.borrow_mut().push(entry);
@@ -6104,7 +6110,7 @@ unsafe extern "C" fn on_new_idle_inhibitor<S: Handlers>(
 }
 
 /// The surface of an idle inhibitor is mapped or unmapped, which wlroots has noted by
-/// now.
+/// now, or may have a role that it had not.
 unsafe extern "C" fn on_idle_inhibitor_shown_or_not(
     l: *mut sys::wl_listener,
     _data: *mut std::ffi::c_void,
@@ -9952,6 +9958,8 @@ unsafe fn install_surface_listeners<S: Handlers>(
         drop(displaced);
 
         (*session).runtime.record_surface(id, raw);
+        // An idle inhibitor of it may be older than its role.
+        (*session).runtime.refresh_idle_inhibited();
         Some((id, true))
     }
 }

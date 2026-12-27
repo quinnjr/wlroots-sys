@@ -302,6 +302,9 @@ struct Client {
     log: Log,
     /// Its lock screen keeps the session from being idle.
     inhibits: bool,
+    /// What does so on it, and what that is on.
+    inhibiting: Option<wl_surface::WlSurface>,
+    below: Option<wl_surface::WlSurface>,
     /// It has one.
     shows: bool,
     /// The last of its lock screen's.
@@ -324,6 +327,8 @@ impl Client {
                 ..Log::default()
             },
             inhibits: false,
+            inhibiting: None,
+            below: None,
             shows: true,
             lock_surface: None,
         };
@@ -445,13 +450,17 @@ impl Client {
 
     /// A surface on this one, to be seen once this one is committed.
     fn on(&mut self, surface: &wl_surface::WlSurface) -> wl_surface::WlSurface {
+        let on_it = self.surface();
+        self.put_on(&on_it, surface);
+        self.paint(&on_it, 16, 16);
+        on_it
+    }
+
+    fn put_on(&self, on_it: &wl_surface::WlSurface, surface: &wl_surface::WlSurface) {
         let qh = self.queue.handle();
         let compositor: wl_subcompositor::WlSubcompositor =
             self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
-        let on_it = self.surface();
-        compositor.get_subsurface(&on_it, surface, &qh, ());
-        self.paint(&on_it, 16, 16);
-        on_it
+        compositor.get_subsurface(on_it, surface, &qh, ());
     }
 
     /// Lock the session, and wait until it is.
@@ -467,6 +476,8 @@ impl Client {
                 // On what is on it, which is the same.
                 let on_it = self.on(&surface);
                 self.inhibit(&on_it);
+                self.inhibiting = Some(on_it);
+                self.below = Some(surface.clone());
             }
             self.lock_surface = Some(lock.get_lock_surface(&surface, &output, &qh, ()));
             self.sync();
@@ -1291,6 +1302,14 @@ fn only_the_lock_screen_keeps_a_locked_screen_on() {
         assert_eq!(watcher.told(), ["back"]);
         std::thread::sleep(2 * IDLE);
         assert_eq!(watcher.told(), [""; 0]);
+        // Nor does what is not mapped count there.
+        let on_it = second.inhibiting.take().expect("one");
+        on_it.attach(None, 0, 0);
+        on_it.commit();
+        let (_, width, height) = second.log.configured.expect("a size");
+        let below = second.below.take().expect("one");
+        second.paint(&below, width, height);
+        watcher.until("idle");
     });
 }
 
@@ -1340,6 +1359,8 @@ fn an_idle_inhibitor_counts_while_its_window_is_there_to_be_seen() {
                 window.clone()
             };
             let inhibitor = film.inhibit(&surface);
+            film.sync();
+            watcher.sees_inhibited(!within, "only a subsurface has a role by now");
             film.window_of(&window);
             film.sync();
             watcher.sees_inhibited(false, "not mapped yet");
@@ -1384,6 +1405,44 @@ fn an_idle_inhibitor_counts_while_its_window_is_there_to_be_seen() {
     }
 }
 
+/// A program that has no window has its inhibitor on a surface that is nothing, and is
+/// started to keep the screen on.
+// Mutation checks: go by whether it is mapped; count it at the lock screen; do not look
+// again when it commits.
+#[test]
+fn an_idle_inhibitor_of_no_window_counts_until_it_has_a_role() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut helper = stage.connect("helper");
+        let surface = helper.surface();
+        let inhibitor = helper.inhibit(&surface);
+        helper.sync();
+        watcher.sees_inhibited(true, "made");
+        surface.commit();
+        helper.sync();
+        watcher.sees_inhibited(true, "committed");
+
+        let mut locker = stage.connect("lock");
+        let lock = locker.lock();
+        watcher.sees_inhibited(false, "locked");
+        lock.unlock_and_destroy();
+        locker.sync();
+        watcher.sees_inhibited(true, "unlocked");
+        inhibitor.destroy();
+        helper.sync();
+        watcher.sees_inhibited(false, "gone");
+
+        helper.inhibit(&surface);
+        helper.sync();
+        watcher.sees_inhibited(true, "another one");
+        // On one that is nothing itself, so it is never mapped.
+        let nothing = helper.surface();
+        helper.put_on(&surface, &nothing);
+        helper.paint(&surface, 16, 16);
+        watcher.sees_inhibited(false, "a subsurface");
+    });
+}
+
 // Mutation check: go by the popup itself.
 #[test]
 fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
@@ -1425,13 +1484,15 @@ fn an_idle_inhibitor_of_a_panel_counts_while_that_is_mapped() {
         let surface = panel.surface();
         panel.inhibit(&surface);
         panel.sync();
-        watcher.sees_inhibited(false, "it is nothing yet");
+        watcher.sees_inhibited(true, "it has no role yet");
         let qh = panel.queue.handle();
         let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
             panel.globals.bind(&qh, 1..=4, ()).expect("layer shell");
         let layer = zwlr_layer_shell_v1::Layer::Top;
         let on_it = shell.get_layer_surface(&surface, None, layer, "panel".into(), &qh, ());
         on_it.set_size(64, 64);
+        panel.sync();
+        watcher.sees_inhibited(false, "not mapped yet");
         panel.show(&surface);
         watcher.sees_inhibited(true, "mapped");
         panel.hide(&surface);

@@ -3536,8 +3536,8 @@ pub(crate) struct IdleInhibitorEntry {
     pub(crate) surface: NonNull<sys::wlr_surface>,
     /// Takes it out.
     pub(crate) destroy: crate::backend::Registration,
-    /// The surface's `map` and `unmap`.
-    pub(crate) _watch: [crate::backend::Registration; 2],
+    /// The surface's `map`, `unmap` and `client_commit`.
+    pub(crate) _watch: [crate::backend::Registration; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -10359,13 +10359,14 @@ impl Runtime {
     /// the session for idle. Errors if called twice.
     ///
     /// By the protocol an inhibitor does nothing while its surface can't be seen. So
-    /// it counts while the surface is mapped, since 0.20.44, and one whose surface is
-    /// no window, panel or the like never does. What else hides a window only you
-    /// know: say so by
-    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). While the
-    /// session is locked only those of the lock screen count, since 0.20.43. The
-    /// others count again after the unlock. As each of these changes whether the
-    /// session can be idle, the time until it is begins anew.
+    /// one of a window, a panel or the like counts only while that is mapped, since
+    /// 0.20.44. What else hides a window only you know: say so by
+    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). One whose
+    /// surface was never given a role counts all the time: programs without a window
+    /// make it, which the user starts to keep the screen on. While the session is
+    /// locked only those of the lock screen count, since 0.20.43. The others count
+    /// again after the unlock. As each of these changes whether the session can be
+    /// idle, the time until it is begins anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10421,11 +10422,15 @@ impl Runtime {
         // SAFETY: the caller's. A popup's parent is live for as long as the popup is a
         // popup, and all of this only reads.
         unsafe {
-            if !(*surface.as_ptr()).mapped {
-                return false;
-            }
+            let is_mapped = (*surface.as_ptr()).mapped;
             if self.is_session_locked() {
-                return self.is_of_lock_screen(surface);
+                return is_mapped && self.is_of_lock_screen(surface);
+            }
+            if (*surface.as_ptr()).role.is_null() {
+                return true;
+            }
+            if !is_mapped {
+                return false;
             }
             let mut root = sys::wlr_surface_get_root_surface(surface.as_ptr());
             loop {

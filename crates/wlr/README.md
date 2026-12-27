@@ -574,7 +574,7 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 
 ### Changed behaviour
 
-- An idle inhibitor counts only while its surface is mapped, as the protocol has it. It used to count for as long as it existed, so a video player that had hidden its window kept the screen on. One whose surface is never mapped, as some tools without a window make it, does nothing now.
+- An idle inhibitor of a window, popup, panel or subsurface counts only while that is mapped, as the protocol has it. It used to count for as long as it existed, so a video player that had hidden its window kept the screen on. One whose surface was never given a role counts as before: programs without a window make it, which are started to keep the screen on. While the session is locked it is as in 0.20.43, and only those of the lock screen count.
 
 No public signatures changed.
 
