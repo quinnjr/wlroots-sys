@@ -1409,8 +1409,8 @@ So this crate observes rather than drives, and your compositor should too:
 
 A popup grab says which client gets the pointer, and the implicit pointer grab
 0.20.27 added which of its surfaces does while a button is held. That is the one
-that was pressed. Only if a popup got its grab since the press, and so is a menu
-that this opened, it is the one under the pointer, and the last of them while
+that was pressed. If a popup got its grab since the press, as a menu does that the
+press opened, it is the one under the pointer instead, and the last of them while
 there is none. Up to 0.20.44 a popup grab ended the implicit one.
 
 Non-grabbing popups — tooltips, non-modal popovers — get no grab and no focus
