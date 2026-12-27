@@ -29,6 +29,7 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+use crate::requests::{self, Client, Request, Resource};
 use crate::{Box2D, LayerSurfaceId, ToplevelId, sys};
 
 /// Identifies one live `wlr_xdg_popup` for as long as the consumer chooses to
@@ -868,24 +869,162 @@ pub(crate) unsafe fn send_popup_done(popup: NonNull<sys::wlr_xdg_popup>) {
 /// # Safety
 /// `popup` must be live, with its resource.
 pub(crate) unsafe fn post_invalid_grab(popup: NonNull<sys::wlr_xdg_popup>) {
+    /// `xdg_popup.error.invalid_grab`.
+    const INVALID_GRAB: u32 = 0;
+    // SAFETY: the caller guarantees the resource.
+    unsafe {
+        let resource = (*popup.as_ptr()).resource;
+        post_error(
+            resource,
+            INVALID_GRAB,
+            c"the popup has asked for a grab already",
+        );
+    }
+}
+
+/// Disconnect the client of `resource`, once its request is done with.
+///
+/// # Safety
+/// `resource` must be live, and `message` have nothing to be formatted.
+unsafe fn post_error(resource: *mut sys::wl_resource, code: u32, message: &std::ffi::CStr) {
     use sys::wayland_sys::ffi_dispatch;
     // As in `send_popup_done`.
     #[allow(unused_imports)]
     use sys::wayland_sys::server::*;
-    /// `xdg_popup.error.invalid_grab`.
-    const INVALID_GRAB: u32 = 0;
-    // SAFETY: the caller guarantees the resource, and the message has nothing
-    // to be formatted. The client is only destroyed after its request.
+    // SAFETY: the caller's.
     unsafe {
         ffi_dispatch!(
             sys::wayland_sys::server::wayland_server_handle(),
             wl_resource_post_error,
-            (*popup.as_ptr())
-                .resource
-                .cast::<sys::wayland_sys::server::wl_resource>(),
-            INVALID_GRAB,
-            c"the popup has asked for a grab already".as_ptr()
+            resource.cast::<sys::wayland_sys::server::wl_resource>(),
+            code,
+            message.as_ptr()
         );
+    }
+}
+
+/// What wlroots has libwayland call for the requests of an `xdg_popup`, in the order of
+/// the protocol.
+#[repr(C)]
+struct PopupRequests {
+    destroy: unsafe extern "C" fn(*mut Client, *mut Resource),
+    grab: unsafe extern "C" fn(*mut Client, *mut Resource, *mut Resource, u32),
+    reposition: unsafe extern "C" fn(*mut Client, *mut Resource, *mut Resource, u32),
+}
+
+/// A request of an `xdg_popup`. It is wlroots', but for a `reposition` of one that has
+/// not made its first commit, or none since it was unmapped: wlroots would schedule a
+/// configure for that and abort, as there can't be one yet.
+unsafe extern "C" fn on_popup_request(
+    implementation: *const std::ffi::c_void,
+    target: *mut std::ffi::c_void,
+    opcode: u32,
+    _: *const sys::wayland_sys::common::wl_message,
+    args: *const sys::wayland_sys::common::wl_argument,
+) -> std::ffi::c_int {
+    // SAFETY: `requests::take` set this for a resource of wlroots' with its own
+    // implementation, which are what libwayland hands back. It has checked the opcode
+    // and the arguments against the protocol.
+    unsafe {
+        let theirs = &*implementation.cast::<PopupRequests>();
+        let it = Request::new(target, args);
+        let (client, popup) = (it.client, it.resource);
+        match opcode {
+            0 => (theirs.destroy)(client, popup),
+            1 => (theirs.grab)(client, popup, it.object(0), it.uint(1)),
+            2 if keep_reposition(popup, it.object(0), it.uint(1)) => {}
+            2 => (theirs.reposition)(client, popup, it.object(0), it.uint(1)),
+            _ => {}
+        }
+    }
+    0
+}
+
+/// Keep where the popup is to be for its first configure, if it can't have one yet. As
+/// wlroots does after 0.20.3. Returns whether that was so.
+///
+/// # Safety
+/// The resources must be of wlroots' `xdg_popup` and `xdg_positioner`.
+unsafe fn keep_reposition(popup: *mut Resource, positioner: *mut Resource, token: u32) -> bool {
+    // SAFETY: the caller's. The popup is null once it was closed.
+    unsafe {
+        let popup = sys::wlr_xdg_popup_from_resource(popup.cast());
+        if popup.is_null() || (*(*popup).base).initialized {
+            return false;
+        }
+        let positioner = sys::wlr_xdg_positioner_from_resource(positioner.cast());
+        if !sys::wlr_xdg_positioner_is_complete(positioner) {
+            // wlroots ends the client for it, before anything else.
+            return false;
+        }
+        let scheduled = &raw mut (*popup).scheduled;
+        let rules = &raw const (*positioner).rules;
+        sys::wlr_xdg_positioner_rules_get_geometry(rules, &raw mut (*scheduled).geometry);
+        (*scheduled).rules = *rules;
+        (*scheduled).fields |=
+            sys::wlr_xdg_popup_configure_field::WLR_XDG_POPUP_CONFIGURE_REPOSITION_TOKEN.0;
+        (*scheduled).reposition_token = token;
+        true
+    }
+}
+
+/// A client made a popup. End the client if that is on one that is gone, or on more
+/// than [`Runtime::MAX_POPUP_DEPTH`](crate::Runtime) levels, itself included.
+///
+/// wlroots closes the popups on a popup before that one, by a call to itself. So a
+/// client could fill the stack with a long chain, or by a popup that is its own parent,
+/// which goes on for ever here. wlroots lets both pass, as an `xdg_surface` is a popup
+/// from before its parent is looked at, and stays one when its popup is gone.
+///
+/// If its parent could be made a popup later, the levels below that would never have
+/// been counted. So it has to be one already, or have been closed by the compositor,
+/// which the client need not know yet: it takes that away before it can make another,
+/// and what is on it goes with it.
+///
+/// The client is gone before its next request, so before anything can be mapped or
+/// unmapped. That takes its objects one by one, and a popup that is its own parent is
+/// taken off that before those on it are closed.
+pub(crate) unsafe extern "C" fn on_popup_made(
+    _: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    /// `xdg_wm_base.error.invalid_popup_parent`.
+    const INVALID_POPUP_PARENT: u32 = 3;
+    // SAFETY: linked to the shell's `new_popup`, which carries a live popup that has
+    // its parent by now, or none. Each parent is live, as wlroots closes the popups on
+    // a surface before that goes.
+    unsafe {
+        let popup = data.cast::<sys::wlr_xdg_popup>();
+        requests::take((*popup).resource, c"xdg_popup", on_popup_request);
+        let refuse = |why| {
+            let shell = (*(*(*popup).base).client).resource;
+            post_error(shell, INVALID_POPUP_PARENT, why);
+        };
+        let mut parent = (*popup).parent;
+        if parent.is_null() {
+            return;
+        }
+        let on = sys::wlr_xdg_surface_try_from_wlr_surface(parent);
+        if !on.is_null()
+            && (*on).role == sys::wlr_xdg_surface_role::WLR_XDG_SURFACE_ROLE_POPUP
+            && (*on).role_resource.is_null()
+        {
+            refuse(c"the parent is no popup any more");
+            return;
+        }
+        let mut levels = 1;
+        while !parent.is_null() {
+            let on = sys::wlr_xdg_popup_try_from_wlr_surface(parent);
+            if on.is_null() {
+                return;
+            }
+            levels += 1;
+            if levels > crate::Runtime::MAX_POPUP_DEPTH {
+                refuse(c"too many popups on one another");
+                return;
+            }
+            parent = (*on).parent;
+        }
     }
 }
 

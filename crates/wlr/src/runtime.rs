@@ -49,6 +49,7 @@ use crate::scene::{
     SceneOutputId, SceneOutputStateOptions, SceneRect, SceneSurface, SceneTree, attach_node_id,
     find_node_id, timespec_of,
 };
+use crate::server_decoration::{ServerDecorationMode, ServerDecorations};
 use crate::{
     AllocatorRef, Backend, Box2D, Buffer, BufferId, CursorShape, Display, Edges, Error, FBox,
     Interest, LayerSurfaceId, Output, OutputId, Popup, PopupId, PopupParent, RectId, Region,
@@ -2577,6 +2578,20 @@ pub(crate) struct RuntimeInner {
     /// own bound version does not enter into it.
     pub(crate) xdg_shell_version: std::cell::Cell<Option<u32>>,
 
+    /// Whether the xdg shell is there still, which goes with the display.
+    xdg_shell_alive: std::cell::Cell<bool>,
+
+    /// Looks at each new popup, in a run or not. See
+    /// [`on_popup_made`](crate::popup::on_popup_made).
+    popup_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
+
+    /// The same for the layer shell.
+    layer_shell_alive: std::cell::Cell<bool>,
+
+    /// Looks at each new layer surface. See
+    /// [`on_layer_surface_made`](crate::layer::on_layer_surface_made).
+    layer_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
+
     /// The xdg-decoration manager, once created. `Option` for the same
     /// reason `xdg_shell` is: a consumer that never negotiates decorations
     /// never calls [`Runtime::create_xdg_decoration_manager`], and a second
@@ -2910,10 +2925,14 @@ pub(crate) struct RuntimeInner {
     /// `extern "C"` frames that must not be able to fail on a borrow.
     pub(crate) pointer_grab: std::cell::Cell<Option<PointerGrab>>,
 
-    /// The surface of each idle inhibitor there is, with the listener that takes it
-    /// out. The surface is live, as the inhibitor goes with it.
-    pub(crate) idle_inhibitors:
-        RefCell<Vec<(NonNull<sys::wlr_surface>, crate::backend::Registration)>>,
+    idle_inhibitors: RefCell<IdleInhibitors>,
+
+    /// The toplevels whose idle inhibitors do not count, by
+    /// [`Runtime::set_toplevel_idle_inhibit`]. Each has an entry in `toplevels`.
+    no_idle_inhibit: RefCell<HashSet<ToplevelId>>,
+
+    /// See [`Runtime::set_idle_inhibit_by_visibility`].
+    idle_inhibit_by_visibility: std::cell::Cell<bool>,
 
     /// The `ext_session_lock_manager_v1` global, once created — lets a locker
     /// (e.g. a lock screen) lock the session. `Option`, same rationale as the
@@ -3188,6 +3207,18 @@ pub(crate) struct RuntimeInner {
     /// `destroy` fires, and [`Runtime::forget_toplevel`], which also drops
     /// any entry here for the toplevel it is forgetting.
     pub(crate) decorations: RefCell<HashMap<ToplevelId, DecorationEntry>>,
+
+    /// The manager of the KDE protocol, once created, as
+    /// `xdg_decoration_manager`.
+    pub(crate) server_decoration_manager:
+        std::cell::Cell<Option<NonNull<sys::wlr_server_decoration_manager>>>,
+
+    /// Every live object of the KDE protocol. Not by toplevel: a surface can
+    /// have one before it is a toplevel, and several.
+    ///
+    /// Purged by `on_server_decoration_destroy`, before wlroots frees the
+    /// object, and with the toplevels when the run returns.
+    pub(crate) server_decorations: RefCell<ServerDecorations>,
 
     /// The layer shell, once created. `Option` for the same reason
     /// `xdg_shell` is: a consumer that never calls
@@ -3514,6 +3545,43 @@ pub(crate) struct RuntimeInner {
     /// equal and pass falsely (ABA) — tolerable for a debug-only detector that
     /// makes no safety guarantee a release build relies on.
     pub(crate) pinned_display: std::cell::Cell<usize>,
+}
+
+/// The idle inhibitors there are. A client may make as many as it likes, so whatever
+/// it does costs the same however many there are.
+#[derive(Default)]
+struct IdleInhibitors {
+    /// The surface of each, by the listener that takes it out. The surface is live, as
+    /// the inhibitor goes with it.
+    each: HashMap<usize, (NonNull<sys::wlr_surface>, crate::backend::Registration)>,
+    surfaces: HashMap<NonNull<sys::wlr_surface>, InhibitingSurface>,
+    /// How many of the surfaces count.
+    counting: usize,
+}
+
+/// A surface with idle inhibitors.
+struct InhibitingSurface {
+    inhibitors: usize,
+    counts: bool,
+    watch: IdleSurfaceWatch,
+}
+
+/// What tells when a surface with idle inhibitors may begin to count, or cease to.
+pub(crate) struct IdleSurfaceWatch {
+    /// Its `map` and `unmap`.
+    pub(crate) _shown: [crate::backend::Registration; 2],
+    /// Its `client_commit`, until it has a role.
+    pub(crate) role: Option<crate::backend::Registration>,
+}
+
+impl IdleInhibitors {
+    fn set_counts(&mut self, surface: NonNull<sys::wlr_surface>, counts: bool) {
+        if let Some(entry) = self.surfaces.get_mut(&surface) {
+            self.counting -= usize::from(entry.counts);
+            self.counting += usize::from(counts);
+            entry.counts = counts;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4356,6 +4424,10 @@ impl Runtime {
                 pending_layer_destroys: RefCell::new(Vec::new()),
                 xdg_shell: RefCell::new(None),
                 xdg_shell_version: std::cell::Cell::new(None),
+                xdg_shell_alive: std::cell::Cell::new(false),
+                popup_watch: RefCell::new(None),
+                layer_shell_alive: std::cell::Cell::new(false),
+                layer_watch: RefCell::new(None),
                 xdg_decoration_manager: RefCell::new(None),
                 primary_selection_manager: RefCell::new(None),
                 data_control_manager: RefCell::new(None),
@@ -4400,7 +4472,9 @@ impl Runtime {
                 pointer_grab: std::cell::Cell::new(None),
                 idle_notifier: RefCell::new(None),
                 idle_inhibit_manager: RefCell::new(None),
-                idle_inhibitors: RefCell::new(Vec::new()),
+                idle_inhibitors: RefCell::default(),
+                no_idle_inhibit: RefCell::new(HashSet::new()),
+                idle_inhibit_by_visibility: std::cell::Cell::new(false),
                 session_lock_manager: RefCell::new(None),
                 security_context_manager: RefCell::new(None),
                 security_context_manager_alive: std::cell::Cell::new(false),
@@ -4442,6 +4516,8 @@ impl Runtime {
                 surfaces: RefCell::new(HashMap::new()),
                 popups: RefCell::new(HashMap::new()),
                 decorations: RefCell::new(HashMap::new()),
+                server_decoration_manager: std::cell::Cell::new(None),
+                server_decorations: RefCell::new(ServerDecorations::default()),
                 layer_shell: RefCell::new(None),
                 layer_surfaces: RefCell::new(HashMap::new()),
                 tree_to_toplevel: RefCell::new(HashMap::new()),
@@ -8537,6 +8613,20 @@ impl Runtime {
         // outright rather than refreshing.
         *self.inner.xdg_shell.borrow_mut() = Some(raw);
         self.inner.xdg_shell_version.set(Some(version));
+        self.inner.xdg_shell_alive.set(true);
+        // SAFETY: the shell is live, and tells of its end by `destroy`, for which the
+        // flag is. That is in the runtime, as what is returned is.
+        let watch = unsafe {
+            let events = &raw mut (*raw.as_ptr()).events;
+            crate::backend::Registration::link_to_owner(
+                &raw mut (*events).destroy,
+                &raw mut (*events).new_popup,
+                crate::popup::on_popup_made,
+                std::ptr::null(),
+                &raw const self.inner.xdg_shell_alive,
+            )
+        };
+        *self.inner.popup_watch.borrow_mut() = Some(watch);
         Ok(())
     }
 
@@ -8653,6 +8743,86 @@ impl Runtime {
         let raw = NonNull::new(raw).ok_or(Error::Create("wlr_xdg_decoration_manager_v1_create"))?;
         *self.inner.xdg_decoration_manager.borrow_mut() = Some(raw);
         Ok(())
+    }
+
+    /// Advertise `org_kde_kwin_server_decoration_manager`, the KDE protocol for
+    /// title bars, which is the only one that GTK 3 and GTK 4 know.
+    ///
+    /// `default` holds for each window whose client makes an object and has not
+    /// asked for anything, and clients are told of it. A compositor that draws
+    /// title bars gives [`ServerDecorationMode::ServerSide`]: GTK does without
+    /// its own then, except for a window whose program puts widgets in it. GTK 3
+    /// asks for the compositor's also where the program wants no title bar at
+    /// all, which cannot be told from a plain window.
+    /// wlroots has `Undecorated` until it is told otherwise.
+    ///
+    /// Who draws the title bar of a window is told by
+    /// [`server_decoration_changed`](crate::ToplevelHandler::server_decoration_changed),
+    /// which also says what to do about a client that speaks both protocols.
+    ///
+    /// Call once, before [`Backend::run_all`](crate::Backend::run_all) and
+    /// before clients connect, as for
+    /// [`create_xdg_decoration_manager`](Runtime::create_xdg_decoration_manager).
+    /// Its *One `Runtime` per `Display`* rule applies here too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Operation`] if a manager already exists on this runtime;
+    /// [`Error::Create`] if wlroots could not create it.
+    ///
+    /// Added in 0.20.44.
+    pub fn create_server_decoration_manager(
+        &self,
+        display: &Display,
+        default: ServerDecorationMode,
+    ) -> Result<()> {
+        if self.inner.server_decoration_manager.get().is_some() {
+            return Err(Error::Operation(
+                "Runtime::create_server_decoration_manager called twice",
+            ));
+        }
+        // SAFETY: `display` is live for the call; the returned manager is
+        // owned by the display and destroyed with it, so this crate never
+        // frees it.
+        let raw = unsafe { sys::wlr_server_decoration_manager_create(display.as_ptr()) };
+        let raw = NonNull::new(raw).ok_or(Error::Create("wlr_server_decoration_manager_create"))?;
+        // SAFETY: the manager was just made. This writes a field; there is no
+        // client yet that has bound it.
+        unsafe {
+            sys::wlr_server_decoration_manager_set_default_mode(raw.as_ptr(), default.to_raw());
+        }
+        self.inner.server_decoration_manager.set(Some(raw));
+        Ok(())
+    }
+
+    /// Who draws the title bar of this toplevel by the KDE protocol, as last
+    /// told by
+    /// [`server_decoration_changed`](crate::ToplevelHandler::server_decoration_changed).
+    /// It says nothing of xdg-decoration.
+    ///
+    /// `None` if its client has no object of that protocol for it, or the id is
+    /// unknown or stale.
+    ///
+    /// Added in 0.20.44.
+    #[must_use]
+    pub fn server_decoration_mode(&self, id: ToplevelId) -> Option<ServerDecorationMode> {
+        let toplevel = self.toplevel_entry(id)?.raw;
+        // SAFETY: a present entry names a live toplevel, whose `base` is set
+        // for as long as it lives (see `configure_toplevel`).
+        let surface = unsafe { (*(*toplevel.as_ptr()).base).surface };
+        let newest = self.newest_server_decoration(surface)?;
+        // SAFETY: an entry is removed before wlroots frees the object.
+        Some(ServerDecorationMode::from_raw(unsafe {
+            (*newest.as_ptr()).mode
+        }))
+    }
+
+    /// The object of the KDE protocol that counts for `surface`.
+    pub(crate) fn newest_server_decoration(
+        &self,
+        surface: *mut sys::wlr_surface,
+    ) -> Option<NonNull<sys::wlr_server_decoration>> {
+        self.inner.server_decorations.borrow().newest(surface)
     }
 
     pub(crate) fn xdg_decoration_manager_ptr(
@@ -10252,11 +10422,11 @@ impl Runtime {
     /// the session for idle. Errors if called twice.
     ///
     /// Each inhibitor counts for as long as it is there, whether its surface can be
-    /// seen or not. But while the session is locked only those of the lock screen
-    /// count, since 0.20.43: nothing else can be seen then, for which the protocol
-    /// has an inhibitor do nothing. The others count again after the unlock. As
-    /// either changes whether the session can be idle, the time until it is begins
-    /// anew.
+    /// seen or not. By the protocol one does nothing while that can't be seen: call
+    /// [`set_idle_inhibit_by_visibility`](Runtime::set_idle_inhibit_by_visibility) for
+    /// that. But while the session is locked only those of the lock screen count either
+    /// way, since 0.20.43. The others count again after the unlock. As each of these
+    /// changes whether the session can be idle, the time until it is begins anew.
     pub fn create_idle_inhibit_manager(&self, display: &Display) -> Result<()> {
         if self.inner.idle_inhibit_manager.borrow().is_some() {
             return Err(Error::Operation(
@@ -10277,6 +10447,101 @@ impl Runtime {
         *self.inner.idle_inhibit_manager.borrow()
     }
 
+    /// Whether an idle inhibitor counts only while its surface can be seen, as the
+    /// protocol has it. It is `false` unless you say otherwise: each counts for as long
+    /// as it is there then, so a film in a window that the user has minimized keeps the
+    /// screen on.
+    ///
+    /// With `true`, one of a window, a popup, a panel or the like counts only while that
+    /// is mapped, and one of a subsurface while that is. What else hides a window only
+    /// you know: say so by
+    /// [`set_toplevel_idle_inhibit`](Runtime::set_toplevel_idle_inhibit). A window that
+    /// is merely covered by others counts. One whose surface was never given a role
+    /// counts all the time: programs without a window make it, which the user starts to
+    /// keep the screen on. While the session is locked, those of the lock screen count
+    /// only while they are mapped as well.
+    ///
+    /// Call it at any time, before
+    /// [`create_idle_inhibit_manager`](Runtime::create_idle_inhibit_manager) or after.
+    ///
+    /// Added in 0.20.44.
+    pub fn set_idle_inhibit_by_visibility(&self, by_visibility: bool) {
+        self.inner.idle_inhibit_by_visibility.set(by_visibility);
+        self.refresh_idle_inhibited();
+    }
+
+    /// Whether idle inhibitors of this window count, of its popups and subsurfaces as
+    /// well. They do unless you say otherwise. Say so when the user minimizes the
+    /// window or goes to another workspace, or a film that nobody can see keeps the
+    /// screen on, and take it back when it is shown again. It stays as you set it
+    /// while the client unmaps the window and maps it again. A window that is not
+    /// mapped has none that count either way, nor has any but the lock screen while
+    /// the session is locked.
+    ///
+    /// This has no effect until
+    /// [`set_idle_inhibit_by_visibility`](Runtime::set_idle_inhibit_by_visibility) is
+    /// `true`. What you say before is kept, and holds from then on.
+    ///
+    /// There is no such thing for X11 windows, as Xwayland makes no inhibitors.
+    ///
+    /// `None` for an unknown or stale id.
+    ///
+    /// Added in 0.20.44.
+    pub fn set_toplevel_idle_inhibit(&self, id: ToplevelId, counts: bool) -> Option<()> {
+        self.toplevel_entry(id)?;
+        let mut ignored = self.inner.no_idle_inhibit.borrow_mut();
+        let changed = if counts {
+            ignored.remove(&id)
+        } else {
+            ignored.insert(id)
+        };
+        drop(ignored);
+        if changed {
+            self.refresh_idle_inhibited();
+        }
+        Some(())
+    }
+
+    /// Whether an idle inhibitor of `surface` counts now.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live.
+    unsafe fn may_inhibit_idle(&self, surface: NonNull<sys::wlr_surface>) -> bool {
+        // SAFETY: the caller's. All of this only reads.
+        unsafe {
+            if !self.inner.idle_inhibit_by_visibility.get() {
+                return !self.is_session_locked() || self.is_of_lock_screen(surface);
+            }
+            let is_mapped = (*surface.as_ptr()).mapped;
+            if self.is_session_locked() {
+                return is_mapped && self.is_of_lock_screen(surface);
+            }
+            if (*surface.as_ptr()).role.is_null() {
+                return true;
+            }
+            if !is_mapped {
+                return false;
+            }
+            let root = sys::wlr_surface_get_root_surface(surface.as_ptr());
+            let id = find_id(&raw const (*root).addons);
+            let window = if sys::wlr_xdg_popup_try_from_wlr_surface(root).is_null() {
+                id.map(ToplevelId)
+            } else {
+                // Not by wlroots' own parents: a client can make a popup its own.
+                let parent = id.and_then(|id| self.popup_parent(PopupId(id)));
+                match parent.and_then(|parent| parent.root(self)) {
+                    Some(PopupParent::Toplevel(id)) => Some(id),
+                    Some(PopupParent::Layer(_)) => None,
+                    // Nobody placed it, so it is not to be seen.
+                    Some(PopupParent::Popup(_)) | None => return false,
+                }
+            };
+            let ignored = self.inner.no_idle_inhibit.borrow();
+            window.is_none_or(|id| !ignored.contains(&id))
+        }
+    }
+
     /// Whether `surface` is one of the active lock's, or on one.
     ///
     /// # Safety
@@ -10289,17 +10554,97 @@ impl Runtime {
         surfaces.iter().any(|entry| entry.surface.as_ptr() == root)
     }
 
-    /// Tell the idle notifier whether an idle inhibitor counts. Called when there is
-    /// another one or one less, and when others count. wlroots begins the time until
-    /// someone is idle anew if that changes something, and only then.
+    /// There is another idle inhibitor of this surface. `destroy` takes it out.
+    ///
+    /// # Safety
+    ///
+    /// `surface` must be live until all of its inhibitors were forgotten.
+    pub(crate) unsafe fn record_idle_inhibitor(
+        &self,
+        surface: NonNull<sys::wlr_surface>,
+        destroy: crate::backend::Registration,
+        watch: impl FnOnce() -> IdleSurfaceWatch,
+    ) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        all.each.insert(destroy.listener_addr(), (surface, destroy));
+        let entry = all.surfaces.entry(surface);
+        let entry = entry.or_insert_with(|| InhibitingSurface {
+            inhibitors: 0,
+            counts: false,
+            watch: watch(),
+        });
+        entry.inhibitors += 1;
+        drop(all);
+        self.refresh_idle_inhibited_by(surface);
+    }
+
+    /// The idle inhibitor with this listener goes.
+    pub(crate) fn forget_idle_inhibitor(&self, listener: usize) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let Some((surface, _)) = all.each.remove(&listener) else {
+            return;
+        };
+        let Some(entry) = all.surfaces.get_mut(&surface) else {
+            return;
+        };
+        entry.inhibitors -= 1;
+        if entry.inhibitors == 0 {
+            all.set_counts(surface, false);
+            all.surfaces.remove(&surface);
+        }
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// Whether the idle inhibitors of this surface can be seen may have changed, by
+    /// what concerns no other surface.
+    pub(crate) fn refresh_idle_inhibited_by(&self, surface: NonNull<sys::wlr_surface>) {
+        if !(self.inner.idle_inhibitors.borrow().surfaces).contains_key(&surface) {
+            return;
+        }
+        // SAFETY: it is live, as it has one.
+        let counts = unsafe { self.may_inhibit_idle(surface) };
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        all.set_counts(surface, counts);
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// The client of a surface with idle inhibitors, which had no role, commits it. It
+    /// keeps the one that it is given, so it is not looked at again.
+    pub(crate) fn refresh_idle_inhibited_by_role(&self, surface: NonNull<sys::wlr_surface>) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let Some(entry) = all.surfaces.get_mut(&surface) else {
+            return;
+        };
+        // SAFETY: as above.
+        if unsafe { (*surface.as_ptr()).role.is_null() } {
+            return;
+        }
+        entry.watch.role = None;
+        drop(all);
+        self.refresh_idle_inhibited_by(surface);
+    }
+
+    /// Any of the idle inhibitors may count now that did not, or the other way round.
     pub(crate) fn refresh_idle_inhibited(&self) {
+        let mut all = self.inner.idle_inhibitors.borrow_mut();
+        let mut counting = 0;
+        for (surface, entry) in &mut all.surfaces {
+            // SAFETY: the surface of each is live.
+            entry.counts = unsafe { self.may_inhibit_idle(*surface) };
+            counting += usize::from(entry.counts);
+        }
+        all.counting = counting;
+        drop(all);
+        self.tell_idle_inhibited();
+    }
+
+    /// Tell the idle notifier whether an idle inhibitor counts. wlroots begins the time
+    /// until someone is idle anew if that changes something, and only then.
+    fn tell_idle_inhibited(&self) {
         if let Some(notifier) = self.idle_notifier() {
-            let inhibitors = self.inner.idle_inhibitors.borrow();
-            let inhibited = inhibitors.iter().any(|(surface, _)| {
-                // SAFETY: the surface is live. This only reads it and its role.
-                !self.is_session_locked() || unsafe { self.is_of_lock_screen(*surface) }
-            });
-            drop(inhibitors);
+            let inhibited = self.inner.idle_inhibitors.borrow().counting > 0;
             // SAFETY: `notifier` is display-owned and lives as long as this
             // runtime.
             unsafe { sys::wlr_idle_notifier_v1_set_inhibited(notifier.as_ptr(), inhibited) };
@@ -12780,6 +13125,7 @@ impl Runtime {
             .borrow_mut()
             .retain(|_, entry| entry.parent != Some(id));
 
+        self.inner.no_idle_inhibit.borrow_mut().remove(&id);
         let entry = self.inner.toplevels.borrow_mut().remove(&id);
         if let Some(entry) = entry {
             self.inner
@@ -12857,10 +13203,12 @@ impl Runtime {
             .borrow_mut()
             .retain(|_, entry| entry.parent.is_none());
         self.inner.toplevels.borrow_mut().clear();
+        self.inner.no_idle_inhibit.borrow_mut().clear();
         self.inner.tree_to_toplevel.borrow_mut().clear();
         // Mirrors `forget_toplevel`'s own decoration purge, at run
         // granularity instead of per-toplevel — see that method's comment.
         self.inner.decorations.borrow_mut().clear();
+        self.inner.server_decorations.borrow_mut().clear();
     }
 
     /// Record a newly-announced surface under `id`.
@@ -12998,14 +13346,15 @@ impl Runtime {
 
     /// The maximum popup nesting this crate will walk.
     ///
-    /// wlroots cannot produce a cycle — a popup's parent is fixed when the role
-    /// object is created and a client cannot re-parent one — and no real menu
-    /// is anywhere near this deep. The cap is not about correctness of the
-    /// happy path; it is about the failure mode. Every walk here runs on the
-    /// compositor's input path, and an unbounded walk over a corrupted table
-    /// would hang the session, which a user cannot distinguish from a freeze. A
-    /// bounded walk returns a wrong-but-finite answer instead, and the tests
-    /// that forge a cycle pin that it does.
+    /// The table cannot have a cycle — a popup is recorded once, under a parent
+    /// that was recorded before it — and no real menu is anywhere near this
+    /// deep. wlroots' own `wlr_xdg_popup.parent` can have one, so never walk
+    /// that. The cap is not about correctness of the happy path; it is about the
+    /// failure mode. Every walk here runs on the compositor's input path, and an
+    /// unbounded walk over a corrupted table would hang the session, which a
+    /// user cannot distinguish from a freeze. A bounded walk returns a
+    /// wrong-but-finite answer instead, and the tests that forge a cycle pin
+    /// that it does.
     pub(crate) const MAX_POPUP_DEPTH: usize = 64;
 
     /// Record a newly-announced popup under `id`.
@@ -14157,6 +14506,19 @@ impl Runtime {
         let raw = unsafe { sys::wlr_layer_shell_v1_create(display.as_ptr(), version) };
         let raw = NonNull::new(raw).ok_or(Error::Create("wlr_layer_shell_v1_create"))?;
         *self.inner.layer_shell.borrow_mut() = Some(raw);
+        self.inner.layer_shell_alive.set(true);
+        // SAFETY: as in `create_xdg_shell`.
+        let watch = unsafe {
+            let events = &raw mut (*raw.as_ptr()).events;
+            crate::backend::Registration::link_to_owner(
+                &raw mut (*events).destroy,
+                &raw mut (*events).new_surface,
+                crate::layer::on_layer_surface_made,
+                std::ptr::null(),
+                &raw const self.inner.layer_shell_alive,
+            )
+        };
+        *self.inner.layer_watch.borrow_mut() = Some(watch);
         Ok(())
     }
 

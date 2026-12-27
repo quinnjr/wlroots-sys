@@ -1,6 +1,6 @@
 //! What keyboards and pointers that clients bring along can do while the session is
 //! locked, whether an input method writes or reads anything there, whether it can be
-//! idle then, and what a locker that may not unlock can.
+//! idle then or at other times, and what a locker that may not unlock can.
 //!
 //! The clients are real ones, on a thread of their own, and log what they are told.
 //! What nobody brought along is a `wlr_keyboard` that the test makes itself and has
@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::cell::OnceCell;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -22,7 +23,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1, ext_idle_notifier_v1,
 };
@@ -38,7 +39,9 @@ use wayland_protocols::wp::security_context::v1::client::{
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
     zwp_input_popup_surface_v2,
@@ -46,12 +49,14 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use wlr::{
-    AxisSource, Backend, Display, Interest, KeyEvent, Output, PointerAxis, Readiness, Runtime,
-    SourceId, Toplevel, ToplevelId, Until, VirtualDevice, VirtualInput, VirtualKeyboardId,
+    Anchor, AxisSource, Backend, Display, Interest, KeyEvent, LayerSurface, LayerSurfaceId, Output,
+    PointerAxis, PopupParent, Readiness, Runtime, SourceId, Toplevel, ToplevelId, Until,
+    VirtualDevice, VirtualInput, VirtualKeyboardId,
 };
 use wlr_sys as sys;
 
@@ -89,6 +94,9 @@ struct App {
     placed: Vec<[bool; 2]>,
     /// What the handler was called for.
     heard: Vec<String>,
+    /// The last panel, and what each of its commits says of it.
+    panel: Option<LayerSurfaceId>,
+    panels: Vec<String>,
     done: bool,
 }
 
@@ -172,6 +180,42 @@ impl wlr::ToplevelHandler for App {
     fn mapped(&mut self, toplevel: &Toplevel<'_>) {
         self.window = Some(toplevel.id());
     }
+    fn layer_surface_commit(&mut self, surface: &LayerSurface<'_>) {
+        self.runtime.configure_layer_surface(surface.id(), 64, 64);
+        self.panel = Some(surface.id());
+        let (width, height) = surface.desired_size();
+        let Anchor {
+            top,
+            bottom,
+            left,
+            right,
+        } = surface.anchor();
+        let anchor = [(top, 't'), (bottom, 'b'), (left, 'l'), (right, 'r')];
+        let anchor: String = anchor
+            .iter()
+            .filter(|side| side.0)
+            .map(|side| side.1)
+            .collect();
+        let margin = surface.margin();
+        let (zone, keyboard) = (surface.exclusive_zone(), surface.keyboard_interactive());
+        self.panels.push(format!(
+            "{width}x{height} at {anchor} zone {zone} margin {} {} {} {} keyboard {keyboard} \
+             {:?} edge {:?}",
+            margin.top,
+            margin.right,
+            margin.bottom,
+            margin.left,
+            surface.layer(),
+            surface
+                .exclusive_edge()
+                .map(|edge| (edge.top, edge.bottom, edge.left, edge.right)),
+        ));
+    }
+    fn layer_surface_destroyed(&mut self, id: LayerSurfaceId) {
+        if self.panel == Some(id) {
+            self.panels.push("gone".into());
+        }
+    }
 }
 impl wlr::SeatHandler for App {
     fn key(&mut self, event: &KeyEvent<'_>) -> bool {
@@ -249,6 +293,8 @@ struct Log {
     /// How often an input method was told all of something.
     done: u32,
     locked: bool,
+    /// What a popup of it is told.
+    popup: Vec<String>,
 }
 
 impl Log {
@@ -290,12 +336,19 @@ impl Log {
 
 struct Client {
     connection: Connection,
+    /// The same, for what the library does not send.
+    socket: UnixStream,
     queue: EventQueue<Log>,
     globals: GlobalList,
     seat: wl_seat::WlSeat,
+    /// One for all, as popups of another one's surfaces are not allowed.
+    shell: OnceCell<xdg_wm_base::XdgWmBase>,
     log: Log,
     /// Its lock screen keeps the session from being idle.
     inhibits: bool,
+    /// What does so on it, and what that is on.
+    inhibiting: Option<wl_surface::WlSurface>,
+    below: Option<wl_surface::WlSurface>,
     /// It has one.
     shows: bool,
     /// The last of its lock screen's.
@@ -305,19 +358,24 @@ struct Client {
 impl Client {
     fn connect(path: &Path, name: &'static str) -> Self {
         let stream = common::connect_socket(path);
+        let socket = stream.try_clone().expect("clone");
         let connection = Connection::from_socket(stream).expect("connection");
         let (globals, queue) = registry_queue_init::<Log>(&connection).expect("globals");
         let qh = queue.handle();
         let mut client = Self {
             connection,
+            socket,
             seat: globals.bind(&qh, 1..=5, ()).expect("wl_seat"),
             queue,
             globals,
+            shell: OnceCell::new(),
             log: Log {
                 name,
                 ..Log::default()
             },
             inhibits: false,
+            inhibiting: None,
+            below: None,
             shows: true,
             lock_surface: None,
         };
@@ -402,17 +460,100 @@ impl Client {
         self.log.lines.clear();
     }
 
-    fn open_window(&mut self) {
-        let qh = self.queue.handle();
-        let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&qh, 1..=1, ()).expect("xdg");
+    fn open_window(&mut self) -> wl_surface::WlSurface {
         let surface = self.surface();
-        shell
-            .get_xdg_surface(&surface, &qh, ())
-            .get_toplevel(&qh, ());
+        self.window_of(&surface);
+        self.show(&surface);
+        surface
+    }
+
+    /// It is not mapped yet.
+    fn window_of(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
+        let window = self.xdg(surface);
+        window.get_toplevel(&self.queue.handle(), ());
+        window
+    }
+
+    fn shell(&self) -> &xdg_wm_base::XdgWmBase {
+        self.shell.get_or_init(|| {
+            let shell = self.globals.bind(&self.queue.handle(), 3..=3, ());
+            shell.expect("xdg")
+        })
+    }
+
+    /// By this version of the protocol. It has a size, and is not mapped yet.
+    fn panel_of(
+        &self,
+        surface: &wl_surface::WlSurface,
+        version: u32,
+    ) -> zwlr_layer_surface_v1::ZwlrLayerSurfaceV1 {
+        let qh = self.queue.handle();
+        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = self
+            .globals
+            .bind(&qh, version..=version, ())
+            .expect("layer shell");
+        let layer = zwlr_layer_shell_v1::Layer::Top;
+        let panel = shell.get_layer_surface(surface, None, layer, "panel".into(), &qh, ());
+        panel.set_size(64, 64);
+        panel
+    }
+
+    /// The error that ends this client: of which interface, and its code.
+    fn error(&mut self) -> (String, u32) {
+        assert!(self.queue.roundtrip(&mut self.log).is_err(), "no error");
+        let error = self.connection.protocol_error().expect("an error");
+        (error.object_interface, error.code)
+    }
+
+    fn xdg(&self, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
+        self.shell()
+            .get_xdg_surface(surface, &self.queue.handle(), ())
+    }
+
+    /// Where a popup is to be.
+    fn place(&self) -> xdg_positioner::XdgPositioner {
+        let place = self.shell().create_positioner(&self.queue.handle(), ());
+        place.set_size(64, 64);
+        place.set_anchor_rect(0, 0, 1, 1);
+        place
+    }
+
+    /// It is not mapped yet.
+    fn popup_of(
+        &self,
+        surface: &xdg_surface::XdgSurface,
+        parent: &xdg_surface::XdgSurface,
+    ) -> xdg_popup::XdgPopup {
+        surface.get_popup(Some(parent), &self.place(), &self.queue.handle(), ())
+    }
+
+    /// Map a surface that has a role, for the first time or again.
+    fn show(&mut self, surface: &wl_surface::WlSurface) {
         surface.commit();
         self.sync();
         self.sync();
-        self.paint(&surface, 64, 64);
+        self.paint(surface, 64, 64);
+    }
+
+    fn hide(&mut self, surface: &wl_surface::WlSurface) {
+        surface.attach(None, 0, 0);
+        surface.commit();
+        self.sync();
+    }
+
+    /// A surface on this one, to be seen once this one is committed.
+    fn on(&mut self, surface: &wl_surface::WlSurface) -> wl_surface::WlSurface {
+        let on_it = self.surface();
+        self.put_on(&on_it, surface);
+        self.paint(&on_it, 16, 16);
+        on_it
+    }
+
+    fn put_on(&self, on_it: &wl_surface::WlSurface, surface: &wl_surface::WlSurface) {
+        let qh = self.queue.handle();
+        let compositor: wl_subcompositor::WlSubcompositor =
+            self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
+        compositor.get_subsurface(on_it, surface, &qh, ());
     }
 
     /// Lock the session, and wait until it is.
@@ -426,11 +567,10 @@ impl Client {
             let surface = self.surface();
             if self.inhibits {
                 // On what is on it, which is the same.
-                let compositor: wl_subcompositor::WlSubcompositor =
-                    self.globals.bind(&qh, 1..=1, ()).expect("subsurfaces");
-                let on_it = self.surface();
-                compositor.get_subsurface(&on_it, &surface, &qh, ());
+                let on_it = self.on(&surface);
                 self.inhibit(&on_it);
+                self.inhibiting = Some(on_it);
+                self.below = Some(surface.clone());
             }
             self.lock_surface = Some(lock.get_lock_surface(&surface, &output, &qh, ()));
             self.sync();
@@ -635,7 +775,13 @@ impl Stage {
     }
 }
 
+/// With idle inhibitors that count only while they can be seen.
 fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
+    with_stage_as(Some(true), body);
+}
+
+/// As a compositor that says this of idle inhibitors, or nothing.
+fn with_stage_as(by_visibility: Option<bool>, body: impl FnOnce(&mut Stage) + Send + 'static) {
     let _serial = common::headless_guard();
     common::headless_env();
     let dir = common::isolated_runtime_dir();
@@ -644,6 +790,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
     let runtime = Runtime::new().expect("runtime");
     runtime.init_graphics(&display, &backend).expect("graphics");
     runtime.create_xdg_shell(&display, 3).expect("xdg-shell");
+    runtime
+        .create_layer_shell(&display, 5)
+        .expect("layer-shell");
     runtime.create_seat(&display, "seat0").expect("seat");
     runtime
         .create_virtual_keyboard_manager(&display)
@@ -661,6 +810,9 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
         .create_text_input_manager(&display)
         .expect("text inputs");
     runtime.create_idle_notifier(&display).expect("idle");
+    if let Some(by_visibility) = by_visibility {
+        runtime.set_idle_inhibit_by_visibility(by_visibility);
+    }
     runtime
         .create_idle_inhibit_manager(&display)
         .expect("inhibitors");
@@ -694,6 +846,8 @@ fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
         may_unlock: true,
         placed: Vec::new(),
         heard: Vec::new(),
+        panel: None,
+        panels: Vec::new(),
         done: false,
     };
     backend
@@ -1211,7 +1365,7 @@ fn a_lock_screen_that_is_none_any_more_does_not_keep_the_screen_on() {
 fn only_the_lock_screen_keeps_a_locked_screen_on() {
     with_stage(|stage| {
         let mut film = stage.connect("film");
-        let surface = film.surface();
+        let surface = film.open_window();
         let inhibitor = film.inhibit(&surface);
         film.sync();
         let mut watcher = stage.connect("watcher");
@@ -1252,6 +1406,600 @@ fn only_the_lock_screen_keeps_a_locked_screen_on() {
         assert_eq!(watcher.told(), ["back"]);
         std::thread::sleep(2 * IDLE);
         assert_eq!(watcher.told(), [""; 0]);
+        // Nor does what is not mapped count there.
+        let on_it = second.inhibiting.take().expect("one");
+        on_it.attach(None, 0, 0);
+        on_it.commit();
+        let (_, width, height) = second.log.configured.expect("a size");
+        let below = second.below.take().expect("one");
+        second.paint(&below, width, height);
+        watcher.until("idle");
+    });
+}
+
+/// A client that is told when nobody is there.
+struct Watcher {
+    client: Client,
+    is_idle: bool,
+}
+
+impl Watcher {
+    fn new(stage: &Stage) -> Self {
+        let mut client = stage.connect("watcher");
+        client.watch_idle();
+        let is_idle = false;
+        Self { client, is_idle }
+    }
+
+    /// Whether something keeps the session from being idle from now on, and nothing
+    /// changes that by itself.
+    fn sees_inhibited(&mut self, inhibited: bool, when: &str) {
+        match (self.is_idle, inhibited) {
+            (true, true) => assert_eq!(self.client.told(), ["back"], "{when}"),
+            (false, false) => self.client.until("idle"),
+            _ => {}
+        }
+        self.is_idle = !inhibited;
+        std::thread::sleep(2 * IDLE);
+        assert_eq!(self.client.told(), [""; 0], "{when}");
+    }
+}
+
+/// Also one that is made before the surface is a window, on the window itself or on
+/// something in it.
+// Mutation checks: count one that is not mapped; do not hear of the map, or of the
+// unmap; let a surface on the window go by itself; count what is said not to; forget
+// that when the window is unmapped.
+#[test]
+fn an_idle_inhibitor_counts_while_its_window_is_there_to_be_seen() {
+    for within in [false, true] {
+        with_stage(move |stage| {
+            let mut watcher = Watcher::new(stage);
+            let mut film = stage.connect("film");
+            let window = film.surface();
+            let surface = if within {
+                film.on(&window)
+            } else {
+                window.clone()
+            };
+            let inhibitor = film.inhibit(&surface);
+            film.sync();
+            watcher.sees_inhibited(!within, "only a subsurface has a role by now");
+            film.window_of(&window);
+            film.sync();
+            watcher.sees_inhibited(false, "not mapped yet");
+            film.show(&window);
+            watcher.sees_inhibited(true, "mapped");
+            film.hide(&window);
+            watcher.sees_inhibited(false, "unmapped");
+            film.show(&window);
+            watcher.sees_inhibited(true, "mapped again");
+
+            let say = |stage: &mut Stage, counts| {
+                let said = stage.run(move |app| {
+                    let window = app.window.expect("a window");
+                    app.runtime.set_toplevel_idle_inhibit(window, counts)
+                });
+                assert_eq!(said, Some(()));
+            };
+            say(stage, false);
+            watcher.sees_inhibited(false, "minimized");
+            say(stage, false);
+            film.hide(&window);
+            film.show(&window);
+            watcher.sees_inhibited(false, "minimized still");
+            // Another window is not concerned.
+            let mut other = stage.connect("other");
+            let others = other.open_window();
+            let its = other.inhibit(&others);
+            other.sync();
+            watcher.sees_inhibited(true, "another one");
+            its.destroy();
+            other.sync();
+            watcher.sees_inhibited(false, "the other one gone");
+            stage.run(|app| app.window = None);
+            film.hide(&window);
+            film.show(&window);
+            say(stage, true);
+            watcher.sees_inhibited(true, "shown again");
+            inhibitor.destroy();
+            film.sync();
+            watcher.sees_inhibited(false, "gone");
+        });
+    }
+}
+
+/// A compositor from before 0.20.44 that says nothing has what it had: each counts for
+/// as long as it is there, and while the session is locked those of the lock screen.
+// Mutation checks: go by visibility from the start; have what is said of a window hold
+// all the same, or forget it; do not look again when it is turned on or off.
+#[test]
+fn an_idle_inhibitor_counts_seen_or_not_unless_the_compositor_says_otherwise() {
+    for said in [None, Some(false)] {
+        with_stage_as(said, |stage| {
+            let mut watcher = Watcher::new(stage);
+            let mut film = stage.connect("film");
+            let window = film.surface();
+            film.window_of(&window);
+            film.inhibit(&window);
+            film.sync();
+            watcher.sees_inhibited(true, "not mapped yet");
+            film.show(&window);
+            stage.run(|app| {
+                let window = app.window.expect("a window");
+                let said = app.runtime.set_toplevel_idle_inhibit(window, false);
+                assert_eq!(said, Some(()));
+            });
+            watcher.sees_inhibited(true, "minimized");
+            film.hide(&window);
+            watcher.sees_inhibited(true, "unmapped");
+            film.show(&window);
+
+            let mut locker = stage.connect("lock");
+            let lock = locker.lock();
+            watcher.sees_inhibited(false, "locked");
+            lock.unlock_and_destroy();
+            locker.sync();
+            watcher.sees_inhibited(true, "unlocked");
+            let mut second = stage.connect("lock");
+            second.inhibits = true;
+            let lock = second.lock();
+            let on_it = second.inhibiting.take().expect("one");
+            second.hide(&on_it);
+            watcher.sees_inhibited(true, "of the lock screen");
+            lock.unlock_and_destroy();
+            second.sync();
+            drop(second);
+
+            for by_visibility in [true, false] {
+                stage.run(move |app| {
+                    let runtime = &app.runtime;
+                    runtime.set_idle_inhibit_by_visibility(by_visibility);
+                });
+                watcher.sees_inhibited(!by_visibility, "of the minimized window");
+            }
+        });
+    }
+}
+
+/// A program that has no window has its inhibitor on a surface that is nothing, and is
+/// started to keep the screen on.
+// Mutation checks: go by whether it is mapped; count it at the lock screen; do not look
+// again when it commits.
+#[test]
+fn an_idle_inhibitor_of_no_window_counts_until_it_has_a_role() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut helper = stage.connect("helper");
+        let surface = helper.surface();
+        let inhibitor = helper.inhibit(&surface);
+        helper.sync();
+        watcher.sees_inhibited(true, "made");
+        surface.commit();
+        helper.sync();
+        watcher.sees_inhibited(true, "committed");
+
+        let mut locker = stage.connect("lock");
+        let lock = locker.lock();
+        watcher.sees_inhibited(false, "locked");
+        lock.unlock_and_destroy();
+        locker.sync();
+        watcher.sees_inhibited(true, "unlocked");
+        inhibitor.destroy();
+        helper.sync();
+        watcher.sees_inhibited(false, "gone");
+
+        helper.inhibit(&surface);
+        helper.sync();
+        watcher.sees_inhibited(true, "another one");
+        // On one that is nothing itself, so it is never mapped.
+        let nothing = helper.surface();
+        helper.put_on(&surface, &nothing);
+        helper.paint(&surface, 16, 16);
+        watcher.sees_inhibited(false, "a subsurface");
+    });
+}
+
+// Mutation check: go by the popup itself.
+#[test]
+fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut film = stage.connect("film");
+        let window = film.surface();
+        let parent = film.window_of(&window);
+        film.show(&window);
+        let surface = film.surface();
+        film.popup_of(&film.xdg(&surface), &parent);
+        let on_it = film.on(&surface);
+        film.show(&surface);
+        film.inhibit(&on_it);
+        film.sync();
+        watcher.sees_inhibited(true, "open");
+        for counts in [false, true] {
+            stage.run(move |app| {
+                let window = app.window.expect("a window");
+                app.runtime.set_toplevel_idle_inhibit(window, counts);
+            });
+            watcher.sees_inhibited(counts, "by the window");
+        }
+        film.hide(&window);
+        watcher.sees_inhibited(false, "closed with the window");
+    });
+}
+
+/// Popups on one another, on a window that is there. wlroots closes them by a call to
+/// itself for each, so there may not be any number.
+#[derive(Clone, Copy, Debug)]
+enum Chain {
+    /// The one that is on the window first.
+    FromTheWindow(usize),
+    /// The one that is on the window last. Each surface was a popup before, or it could
+    /// not be a parent.
+    ToTheWindow(usize),
+    /// One that is its own parent, which wlroots allows. It has no end.
+    OnItself,
+    /// On a surface that was a popup, whose own parent the next one was to be.
+    Circle,
+}
+
+impl Chain {
+    fn make(self, client: &Client, window: &xdg_surface::XdgSurface) {
+        let used = || {
+            let surface = client.xdg(&client.surface());
+            client.popup_of(&surface, window).destroy();
+            surface
+        };
+        match self {
+            Chain::FromTheWindow(length) => {
+                let mut last = window.clone();
+                for _ in 0..length {
+                    let next = client.xdg(&client.surface());
+                    client.popup_of(&next, &last);
+                    last = next;
+                }
+            }
+            Chain::ToTheWindow(length) => {
+                let all: Vec<_> = (0..length).map(|_| used()).collect();
+                for pair in all.windows(2).rev() {
+                    client.popup_of(&pair[1], &pair[0]);
+                }
+                client.popup_of(&all[0], window);
+            }
+            Chain::OnItself => {
+                let surface = client.xdg(&client.surface());
+                client.popup_of(&surface, &surface);
+            }
+            Chain::Circle => {
+                let (first, second) = (used(), used());
+                client.popup_of(&second, &first);
+                client.popup_of(&first, &second);
+            }
+        }
+    }
+}
+
+// Mutation checks: do not look at new popups; allow one level more, or one less; allow
+// a parent that is no popup any more.
+#[test]
+fn a_client_with_popups_without_end_is_gone_and_nobody_else() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut other = stage.connect("other");
+        let others = other.open_window();
+        for (chain, may) in [
+            (Chain::FromTheWindow(60), true),
+            (Chain::FromTheWindow(64), true),
+            (Chain::FromTheWindow(65), false),
+            (Chain::FromTheWindow(70), false),
+            (Chain::ToTheWindow(2), false),
+            (Chain::ToTheWindow(70), false),
+            (Chain::OnItself, false),
+            (Chain::Circle, false),
+        ] {
+            let mut client = stage.connect("rogue");
+            let surface = client.surface();
+            let window = client.window_of(&surface);
+            client.show(&surface);
+            chain.make(&client, &window);
+            let is_there = client.queue.roundtrip(&mut client.log).is_ok();
+            assert_eq!(is_there, may, "{chain:?}");
+            if may {
+                // This closes them all.
+                client.hide(&surface);
+            } else {
+                let error = client.connection.protocol_error().expect("an error");
+                assert_eq!(error.object_interface, "xdg_wm_base", "{chain:?}");
+                let code = xdg_wm_base::Error::InvalidPopupParent as u32;
+                assert_eq!(error.code, code, "{chain:?}");
+            }
+        }
+        other.inhibit(&others);
+        other.sync();
+        watcher.sees_inhibited(true, "the others go on");
+        other.hide(&others);
+        watcher.sees_inhibited(false, "and are heard");
+    });
+}
+
+/// wlroots would abort, as it has to send a configure for it, which can't be before the
+/// first commit. That is after a popup was made, and again after it was unmapped.
+// Mutation checks: leave it to wlroots; forget the place, the token or the rules; do not
+// hand the other requests on.
+#[test]
+fn a_popup_may_be_moved_before_it_has_a_place() {
+    with_stage(|stage| {
+        let mut client = stage.connect("menu");
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let on_it = client.surface();
+        let popup = client.popup_of(&client.xdg(&on_it), &window);
+        for token in [1, 3] {
+            let place = client.place();
+            place.set_size(32, 16);
+            popup.reposition(&place, token);
+            client.sync();
+            assert_eq!(client.log.popup, [""; 0], "it has to commit first");
+            // By which the compositor places it.
+            let width = stage.run(|app| {
+                let window = PopupParent::Toplevel(app.window.expect("a window"));
+                let id = app.runtime.popups_of(window)[0];
+                let popup = app.runtime.popup(id).expect("a popup");
+                popup.positioner_rules().geometry().width
+            });
+            assert_eq!(width, 32);
+            on_it.commit();
+            client.sync();
+            let at_first = [format!("by {token}"), "32x16".into()];
+            assert_eq!(std::mem::take(&mut client.log.popup), at_first);
+
+            client.paint(&on_it, 32, 16);
+            popup.reposition(&client.place(), token + 1);
+            client.sync();
+            let later = [format!("by {}", token + 1), "64x64".into()];
+            assert_eq!(std::mem::take(&mut client.log.popup), later);
+            client.hide(&on_it);
+        }
+        // The compositor closed it, and then it is gone.
+        client.show(&on_it);
+        client.log.popup.clear();
+        stage.run(|app| {
+            let window = app.window.expect("a window");
+            app.runtime.dismiss_popups_of(PopupParent::Toplevel(window));
+        });
+        popup.reposition(&client.place(), 5);
+        client.sync();
+        assert_eq!(client.log.popup, ["done"]);
+        popup.destroy();
+        client.sync();
+
+        // A place that is none is an error, as at any time.
+        let popup = client.popup_of(&client.xdg(&client.surface()), &window);
+        let nowhere = client.shell().create_positioner(&client.queue.handle(), ());
+        popup.reposition(&nowhere, 6);
+        assert!(client.queue.roundtrip(&mut client.log).is_err());
+        let error = client.connection.protocol_error().expect("an error");
+        let code = xdg_wm_base::Error::InvalidPositioner as u32;
+        assert_eq!(
+            (&*error.object_interface, error.code),
+            ("xdg_wm_base", code)
+        );
+    });
+}
+
+/// The client can't know yet that the menu, whose submenu it opens, was closed.
+// Mutation check: go by whether the parent is still a popup alone.
+#[test]
+fn a_popup_may_be_on_one_that_was_just_closed() {
+    with_stage(|stage| {
+        let mut client = stage.connect("menu");
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let on_it = client.surface();
+        let menu = client.xdg(&on_it);
+        let popup = client.popup_of(&menu, &window);
+        client.show(&on_it);
+        let closed = stage.run(|app| {
+            let window = app.window.expect("a window");
+            app.runtime.dismiss_popups_of(PopupParent::Toplevel(window))
+        });
+        assert_eq!(closed, 1);
+        let submenu = client.popup_of(&client.xdg(&client.surface()), &menu);
+        client.sync();
+        submenu.destroy();
+        popup.destroy();
+        // It can have another one after that.
+        client.popup_of(&menu, &window);
+        on_it.attach(None, 0, 0);
+        client.show(&on_it);
+    });
+}
+
+/// Each request of a panel is looked at before wlroots has it, and has to come there with
+/// what the client gave.
+// Mutation checks: give a request to another function, or one argument for another; do
+// nothing for one.
+#[test]
+fn a_panel_gets_all_that_its_client_asks_for() {
+    use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity as Keyboard};
+    with_stage(|stage| {
+        let mut client = stage.connect("panel");
+        let surface = client.surface();
+        let panel = client.panel_of(&surface, 5);
+        // It would be an error to paint one that did not `ack_configure`.
+        client.show(&surface);
+        let mut says = |ask: &dyn Fn()| {
+            stage.run(|app| app.panels.clear());
+            ask();
+            surface.commit();
+            client.sync();
+            stage.run(|app| app.panels.join(", "))
+        };
+        let at_first = "64x64 at  zone 0 margin 0 0 0 0 keyboard false Top edge None";
+        assert_eq!(says(&|| ()), at_first);
+        assert_eq!(
+            says(&|| panel.set_size(48, 32)),
+            "48x32 at  zone 0 margin 0 0 0 0 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_anchor(Anchor::Bottom | Anchor::Left)),
+            "48x32 at bl zone 0 margin 0 0 0 0 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_margin(1, -2, 3, -4)),
+            "48x32 at bl zone 0 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_zone(-1)),
+            "48x32 at bl zone -1 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_zone(7)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Top edge None"
+        );
+        assert_eq!(
+            says(&|| panel.set_exclusive_edge(Anchor::Left)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Top \
+             edge Some((false, false, true, false))"
+        );
+        assert_eq!(
+            says(&|| panel.set_layer(zwlr_layer_shell_v1::Layer::Bottom)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard false Bottom \
+             edge Some((false, false, true, false))"
+        );
+        assert_eq!(
+            says(&|| panel.set_keyboard_interactivity(Keyboard::OnDemand)),
+            "48x32 at bl zone 7 margin 1 -2 3 -4 keyboard true Bottom \
+             edge Some((false, false, true, false))"
+        );
+
+        let menu = client.surface();
+        let popup = client.xdg(&menu);
+        let popup = popup.get_popup(None, &client.place(), &client.queue.handle(), ());
+        panel.get_popup(&popup);
+        client.show(&menu);
+        assert_eq!(client.log.popup, ["64x64"]);
+        let on_it = |app: &mut App| {
+            let panel = app.panel.expect("a panel");
+            app.runtime.popups_of(PopupParent::Layer(panel)).len()
+        };
+        assert_eq!(stage.run(on_it), 1);
+
+        popup.destroy();
+        stage.run(|app| app.panels.clear());
+        panel.destroy();
+        client.sync();
+        assert_eq!(stage.run(|app| app.panels.join(", ")), "gone");
+        // It is another one now, by a new object.
+        surface.attach(None, 0, 0);
+        client.panel_of(&surface, 5);
+        client.show(&surface);
+
+        // One that was never sent.
+        let mut client = stage.connect("another panel");
+        let panel = client.panel_of(&client.surface(), 5);
+        panel.ack_configure(12345);
+        let code = zwlr_layer_surface_v1::Error::InvalidSurfaceState as u32;
+        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), code));
+    });
+}
+
+/// wlroots 0.20.3 reads the popup, and that is null then. The client can't know yet
+/// that it was closed, but can see to it as well.
+// Mutation checks: hand the `get_popup` on as it is; look at another object.
+#[test]
+fn a_popup_that_was_closed_may_be_given_to_a_panel() {
+    with_stage(|stage| {
+        let mut client = stage.connect("panel");
+        let below = client.surface();
+        let panel = client.panel_of(&below, 5);
+        client.show(&below);
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let menu = client.surface();
+        let popup = client.popup_of(&client.xdg(&menu), &window);
+        client.show(&menu);
+        client.hide(&surface);
+        assert_eq!(client.log.popup, ["64x64", "done"]);
+        panel.get_popup(&popup);
+        client.sync();
+
+        // As when the compositor closes one of the panel's own.
+        let menu = client.surface();
+        let own = client.xdg(&menu);
+        let own = own.get_popup(None, &client.place(), &client.queue.handle(), ());
+        panel.get_popup(&own);
+        client.show(&menu);
+        client.hide(&below);
+        panel.get_popup(&own);
+        client.sync();
+        // And for a panel that is closed itself.
+        stage.run(|app| {
+            let panel = app.panel.expect("a panel");
+            app.runtime.destroy_layer_surface(panel).expect("live");
+        });
+        client.sync();
+        stage.run(|app| assert_eq!(app.panels.last().expect("one"), "gone"));
+        panel.get_popup(&own);
+        client.sync();
+        own.destroy();
+        popup.destroy();
+        client.sync();
+
+        // A popup that is there but has a parent is an error, as before.
+        let panel = client.panel_of(&client.surface(), 5);
+        client.show(&surface);
+        let popup = client.popup_of(&client.xdg(&client.surface()), &window);
+        panel.get_popup(&popup);
+        assert_eq!(client.error(), ("zwlr_layer_surface_v1".into(), u32::MAX));
+    });
+}
+
+/// libwayland refuses them before anybody is asked, whoever sees to the requests.
+#[test]
+fn a_panel_has_no_requests_of_a_later_version() {
+    with_stage(|stage| {
+        // `set_layer` came with 2, `set_exclusive_edge` with 5.
+        for (version, opcode, known) in [(1, 8, false), (2, 8, true), (4, 9, false), (5, 9, true)] {
+            let mut client = stage.connect("panel");
+            let surface = client.surface();
+            let panel = client.panel_of(&surface, version);
+            client.show(&surface);
+            // The library sends none that it knows to be refused.
+            let words = [panel.id().protocol_id(), 12 << 16 | opcode, 1];
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            client.socket.write_all(&bytes).expect("a request");
+            if known {
+                client.sync();
+            } else {
+                // `wl_display.error.invalid_method`.
+                assert_eq!(client.error(), ("wl_display".into(), 1), "{version}");
+            }
+        }
+    });
+}
+
+#[test]
+fn an_idle_inhibitor_of_a_panel_counts_while_that_is_mapped() {
+    with_stage(|stage| {
+        let mut watcher = Watcher::new(stage);
+        let mut panel = stage.connect("panel");
+        let surface = panel.surface();
+        panel.inhibit(&surface);
+        panel.sync();
+        watcher.sees_inhibited(true, "it has no role yet");
+        panel.panel_of(&surface, 5);
+        panel.sync();
+        watcher.sees_inhibited(false, "not mapped yet");
+        panel.show(&surface);
+        watcher.sees_inhibited(true, "mapped");
+        panel.hide(&surface);
+        watcher.sees_inhibited(false, "unmapped");
+        panel.show(&surface);
+        watcher.sees_inhibited(true, "mapped again");
     });
 }
 
@@ -1520,6 +2268,40 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Log {
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure { width, height, .. } => {
+                log.popup.push(format!("{width}x{height}"));
+            }
+            xdg_popup::Event::Repositioned { token } => log.popup.push(format!("by {token}")),
+            _ => log.popup.push("done".into()),
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Log {
+    fn event(
+        _: &mut Self,
+        surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            surface.ack_configure(serial);
+        }
+    }
+}
+
 impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for Log {
     fn event(
         log: &mut Self,
@@ -1578,3 +2360,5 @@ delegate_noop!(Log: ignore wl_buffer::WlBuffer);
 delegate_noop!(Log: ignore wl_surface::WlSurface);
 delegate_noop!(Log: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Log: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Log: xdg_positioner::XdgPositioner);
+delegate_noop!(Log: zwlr_layer_shell_v1::ZwlrLayerShellV1);

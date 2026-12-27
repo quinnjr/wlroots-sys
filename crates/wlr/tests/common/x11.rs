@@ -85,6 +85,16 @@ impl Client {
         bytes
     }
 
+    /// Set the window's `_MOTIF_WM_HINTS` to `hints`, or delete them.
+    pub fn motif(&mut self, hints: Option<[u32; 5]>) -> Vec<u8> {
+        let property = self.atom("_MOTIF_WM_HINTS");
+        let Some(hints) = hints else {
+            return Self::request(19, 0, &[self.window, property]);
+        };
+        let head = [self.window, property, property, 32, 5];
+        Self::request(18, 0, &[&head[..], &hints].concat())
+    }
+
     /// Unmap the window, and leave time for wlroots to delete the property on
     /// that, as a client has to.
     pub fn unmap(&mut self) {

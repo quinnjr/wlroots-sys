@@ -4,7 +4,7 @@ name = "wlr"
 # tells consumers and how `wlr-sys` is versioned. Not a semver-from-zero
 # sequence: publishing a 0.1.0 would make that promise false on the first
 # release and leave no way back to 0.20 without an unexplained jump.
-version = "0.20.43"
+version = "0.20.44"
 description = "Safe bindings to wlroots"
 keywords = ["wayland", "wlroots", "compositor"]
 categories = ["api-bindings", "gui"]
@@ -126,6 +126,9 @@ wayland-protocols = { version = "=0.32.13", features = ["client", "staging", "un
 # against the same wayland-protocols 0.32 / wayland-client 0.31 already in the
 # graph. Dev-dependency only, like the rest. `=`-pinned (see above).
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# The KDE protocol for title bars, for `tests/server_decoration.rs`. Of the same
+# family and with the same MSRV and pin as the one above.
+wayland-protocols-plasma = { version = "=0.3.12", features = ["client"] }
 # Client bindings of virtual-keyboard and input-method, which neither of the two
 # above carries, for the tests that type. `=`-pinned (see above).
 wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }

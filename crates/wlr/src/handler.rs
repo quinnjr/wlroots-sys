@@ -8,8 +8,8 @@ use crate::{
     ActivationToken, AxisSource, CommittedFields, ConstraintId, CursorShape, CursorShapeDevice,
     DecorationMode, Edges, ForeignToplevelId, GestureId, InputPopupSurfaceId, KeyEvent,
     LayerSurface, LayerSurfaceId, NodeId, Output, OutputId, PointerAxis, Popup, PopupId, PowerMode,
-    Region, SceneOutputId, Surface, SurfaceId, SwitchId, Toplevel, ToplevelIcon, ToplevelId,
-    TouchId, Transform, WorkspaceRequest,
+    Region, SceneOutputId, ServerDecorationMode, Surface, SurfaceId, SwitchId, Toplevel,
+    ToplevelIcon, ToplevelId, TouchId, Transform, WorkspaceRequest,
 };
 #[cfg(wlr_has_xwayland)]
 use crate::{Box2D, XwaylandSurface, XwaylandSurfaceId};
@@ -630,9 +630,27 @@ pub trait ToplevelHandler {
         let _ = (toplevel, fullscreen);
     }
 
+    /// The client asked to be minimized (`xdg_toplevel.set_minimized`). Its
+    /// title bar has a button for that only if it is told that the compositor
+    /// can do it, see
+    /// [`Runtime::set_toplevel_wm_capabilities`](crate::Runtime::set_toplevel_wm_capabilities).
+    ///
+    /// xdg-shell has neither an answer to this nor a request for the opposite,
+    /// and a client is not told that it is minimized. So ignoring it is legal,
+    /// and nothing is sent after this returns.
+    ///
+    /// A client may ask before its first commit. The window is not mapped then,
+    /// and [`Toplevel::requested`](crate::Toplevel::requested) still has the
+    /// request later: it stays `minimized` until the toplevel is unmapped.
+    ///
+    /// Added in 0.20.44.
+    fn request_minimize(&mut self, id: ToplevelId) {
+        let _ = id;
+    }
+
     /// Interactive move request (`xdg_toplevel.move`).
     ///
-    /// Unlike the two methods above, ignoring this is legal on its own
+    /// Unlike maximizing and fullscreen above, ignoring this is legal on its own
     /// terms — an interactive move that never starts is not a protocol
     /// violation — so there is no configure guarantee to keep and no
     /// dispatch-layer follow-up after it.
@@ -702,6 +720,66 @@ pub trait ToplevelHandler {
     /// for), so the default is conditional rather than unconditional.
     fn request_decoration_mode(&mut self, id: ToplevelId, preference: Option<DecorationMode>) {
         let _ = (id, preference);
+    }
+
+    /// The client made the object by which it speaks of its title bar
+    /// (`zxdg_toplevel_decoration_v1`). It has not said yet what it wants, and
+    /// may never.
+    ///
+    /// By the protocol a client without the object draws its own title bar, and
+    /// one that has it and states no preference leaves the choice to the
+    /// compositor. This tells the two apart before
+    /// [`initial_commit`](ToplevelHandler::initial_commit), where the size is
+    /// chosen. [`request_decoration_mode`](ToplevelHandler::request_decoration_mode)
+    /// is called for a client that states nothing as well, but only after that,
+    /// and not if [`Runtime::set_decoration_mode`](crate::Runtime::set_decoration_mode)
+    /// was called for it by then, which works from here on.
+    ///
+    /// Added in 0.20.44.
+    fn decoration_created(&mut self, id: ToplevelId) {
+        let _ = id;
+    }
+
+    /// The client destroyed that object, and draws its own title bar from now
+    /// on, if any. It is told of no mode any more, and `Runtime::set_decoration_mode`
+    /// returns `None`.
+    ///
+    /// Not called if the toplevel goes first, which
+    /// [`toplevel_destroyed`](ToplevelHandler::toplevel_destroyed) tells of. As
+    /// a client disconnects, its objects go in any order, so this may come right
+    /// before that.
+    ///
+    /// Added in 0.20.44.
+    fn decoration_destroyed(&mut self, id: ToplevelId) {
+        let _ = id;
+    }
+
+    /// Who draws the title bar of this toplevel by the KDE protocol, which GTK
+    /// speaks, has changed. See
+    /// [`Runtime::create_server_decoration_manager`](crate::Runtime::create_server_decoration_manager).
+    ///
+    /// `mode` is what is in force and what the client was told, not a request:
+    /// here the client decides, and there is no way to answer with another
+    /// mode. It is called with
+    ///
+    /// - the default mode, as the client makes its object. If it did that before
+    ///   there was a toplevel, this is called right after
+    ///   [`new_toplevel`](ToplevelHandler::new_toplevel).
+    /// - the mode that the client asks for, if that is another than before.
+    /// - `None`, as the client destroys the object. Not if the toplevel goes
+    ///   first; as a client disconnects, this may come right before that.
+    ///
+    /// A client that says nothing by either protocol draws its own title bar, if
+    /// any. **One that uses both** is told of here and in
+    /// [`request_decoration_mode`](ToplevelHandler::request_decoration_mode),
+    /// each by itself. Go by xdg-decoration then, as long as its object is there:
+    /// it is the newer one, and the only one where the client has to do as the
+    /// compositor says. [`Runtime::server_decoration_mode`](crate::Runtime::server_decoration_mode)
+    /// says what holds by this one once that object is gone.
+    ///
+    /// Added in 0.20.44.
+    fn server_decoration_changed(&mut self, id: ToplevelId, mode: Option<ServerDecorationMode>) {
+        let _ = (id, mode);
     }
 
     /// A client created a wlr-layer-shell surface (`get_layer_surface`).
@@ -1010,6 +1088,21 @@ pub trait ToplevelHandler {
     /// be read — the values a compositor maps to `app_id`.
     #[cfg(wlr_has_xwayland)]
     fn xwayland_class_changed(&mut self, surface: &XwaylandSurface<'_>) {
+        let _ = surface;
+    }
+
+    /// Which decorations the window wants was read, and may have changed
+    /// (`_MOTIF_WM_HINTS`). The whole handle is passed so that
+    /// [`XwaylandSurface::decorations`] can be read.
+    ///
+    /// They are read each time that the window asks to be mapped, so this comes
+    /// before
+    /// [`xwayland_surface_associate`](ToplevelHandler::xwayland_surface_associate),
+    /// also for a window that says nothing of it.
+    ///
+    /// Added in 0.20.44.
+    #[cfg(wlr_has_xwayland)]
+    fn xwayland_decorations_changed(&mut self, surface: &XwaylandSurface<'_>) {
         let _ = surface;
     }
 

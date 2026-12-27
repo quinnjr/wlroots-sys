@@ -125,6 +125,7 @@ fn every_by_id_mutator_reports_an_unknown_id_rather_than_dereferencing_it() {
     assert_eq!(runtime.set_toplevel_fullscreen(ghost, true), None);
     assert_eq!(runtime.set_toplevel_position(ghost, 1, 2), None);
     assert_eq!(runtime.set_toplevel_visible(ghost, false), None);
+    assert_eq!(runtime.set_toplevel_idle_inhibit(ghost, false), None);
     assert_eq!(runtime.raise_toplevel(ghost), None);
     assert_eq!(runtime.close_toplevel(ghost), None);
 }
