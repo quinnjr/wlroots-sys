@@ -1641,8 +1641,8 @@ note      = "Grab-bypassing direct clear; focus clears through wlr_seat_pointer_
 
 [[waived]]
 symbol    = "wlr_seat_pointer_enter"
-reason    = "superseded-by"
-note      = "Grab-bypassing direct enter; focus moves through wlr_seat_pointer_notify_enter (PointerFrame::send_enter)."
+reason    = "internal"
+note      = "Called for a menu that a press opened, as it keeps the held button (PointerFrame::send_enter_with_buttons); otherwise focus moves through wlr_seat_pointer_notify_enter (PointerFrame::send_enter)."
 
 [[waived]]
 symbol    = "wlr_seat_pointer_grab"

@@ -182,7 +182,10 @@ macro_rules! opaque_id {
 /// dereferenced after being compared equal to the seat's *current*
 /// `focused_surface`, which wlroots itself nulls when the surface is
 /// destroyed — so a grab left behind by a destroyed surface fails that
-/// comparison and is dropped rather than followed.
+/// comparison and is dropped rather than followed. (With `opened_for` it
+/// may stay while nothing has the focus, and is not dereferenced.)
+///
+/// `surface` changes during a press only by `opened_for`.
 #[derive(Clone, Copy)]
 pub(crate) struct PointerGrab {
     /// The surface the press landed on and every subsequent event goes to.
@@ -195,6 +198,11 @@ pub(crate) struct PointerGrab {
     pub(crate) ref_sx: f64,
     /// The surface-local coordinates the enter established at that point.
     pub(crate) ref_sy: f64,
+    /// The client, if a popup of its got a grab since the press. That is a menu
+    /// that the press opened: the user then goes on into it with the button
+    /// held, and lets go over an item. The client only knows of that by an
+    /// enter. Only ever compared.
+    pub(crate) opened_for: Option<*mut sys::wl_client>,
 }
 
 impl PointerGrab {
@@ -1599,6 +1607,27 @@ impl PointerFrame {
         // SAFETY: `seat` as for `send_motion`; `surface` is live per the
         // caller's contract.
         unsafe { sys::wlr_seat_pointer_notify_enter(seat.as_ptr(), surface, sx, sy) };
+    }
+
+    /// As [`send_enter`](Self::send_enter), but what the seat holds down stays
+    /// so, and its release is sent to `surface`. wlroots forgets all buttons at
+    /// an enter by its notify function.
+    ///
+    /// # Safety
+    ///
+    /// As for `send_enter`. If popups have a grab, `surface` must be of their
+    /// client: they are not asked.
+    pub(crate) unsafe fn send_enter_with_buttons(
+        &self,
+        surface: *mut sys::wlr_surface,
+        sx: f64,
+        sy: f64,
+    ) {
+        let Some(seat) = self.runtime.seat_ptr() else {
+            return;
+        };
+        // SAFETY: as for `send_enter`.
+        unsafe { sys::wlr_seat_pointer_enter(seat.as_ptr(), surface, sx, sy) };
     }
 
     /// Clear pointer focus: the cursor is over nothing.
@@ -10067,7 +10096,7 @@ impl Runtime {
     /// The implicit pointer grab in force, or `None` when no button is held.
     ///
     /// See [`PointerGrab`] for the model. Read by `backend.rs`'s motion and
-    /// button paths, which are also its only writers.
+    /// button paths, which are its writers but for a popup that comes.
     pub(crate) fn pointer_grab(&self) -> Option<PointerGrab> {
         self.inner.pointer_grab.get()
     }
@@ -11776,6 +11805,23 @@ impl Runtime {
         None
     }
 
+    /// Whether it is the popup grab that has the pointer, and not a drag, or
+    /// none.
+    pub(crate) fn popups_have_pointer(&self) -> bool {
+        self.client_of_popups_with_pointer().is_some()
+    }
+
+    /// The client whose popup grab has the pointer, if one does.
+    pub(crate) fn client_of_popups_with_pointer(&self) -> Option<*mut sys::wl_client> {
+        let seat = self.seat_ptr()?;
+        let grab = self.popup_grab(seat)?;
+        // SAFETY: both are live, and only an address of the grab is taken.
+        unsafe {
+            let pointers = &raw mut (*grab.as_ptr()).pointer_grab;
+            ((*seat.as_ptr()).pointer_state.grab == pointers).then_some((*grab.as_ptr()).client)
+        }
+    }
+
     /// The popups that are on `grab`, the last that asked for it first. Also
     /// one that is not announced, as it has no parent yet: a layer surface's
     /// gets that later.
@@ -11870,6 +11916,7 @@ impl Runtime {
             }
             if self.popup_may_grab(popup.raw, seat, grab) {
                 self.inner.popups_with_grab.borrow_mut().insert(popup.raw);
+                self.note_popup_during_press(popup.client(), seat);
             } else {
                 self.deny_popup_grab(popup.raw, seat, grab);
             }
@@ -11900,6 +11947,23 @@ impl Runtime {
                 && (Self::surface_client(focused) == client
                     || self.is_last_input_client(client)
                     || self.popups_on_grab(grab).iter().any(has_menu))
+        }
+    }
+
+    /// A popup of `client` got a grab. If what is pressed is the client's as
+    /// well, say so in the implicit grab. That can't have opened another's.
+    ///
+    /// Each popup comes by here, so none can be taken for one that it replaced.
+    fn note_popup_during_press(&self, client: *mut sys::wl_client, seat: NonNull<sys::wlr_seat>) {
+        if let Some(mut grab) = self.pointer_grab() {
+            // SAFETY: the seat is live, and so is the surface with its focus.
+            // That is null if it has gone, which is no client then.
+            let pressed =
+                unsafe { Self::surface_client((*seat.as_ptr()).pointer_state.focused_surface) };
+            if client == pressed {
+                grab.opened_for = Some(client);
+                self.set_pointer_grab(Some(grab));
+            }
         }
     }
 
