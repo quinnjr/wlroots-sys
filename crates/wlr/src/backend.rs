@@ -108,7 +108,7 @@ pub struct Backend<'d> {
     /// pointers into the allocation valid. `Backend` is already `!Send`/`!Sync`
     /// through its `NonNull` fields, so the non-atomic refcount costs nothing.
     ///
-    /// Cleared, permanently, by [`on_backend_destroy`]. wlroots emits
+    /// Cleared, permanently, by [`on_owner_destroy`]. wlroots emits
     /// `events.destroy` from `wlr_backend_finish` *before* freeing anything, so
     /// the flag is always brought down while the struct is still valid — there
     /// is no window in which it reads `true` for a freed backend.
@@ -331,15 +331,15 @@ struct Bound {
 
     /// An erased `*const Session<S>`, or null for listeners that route no
     /// events (the destroy watch). For the watch that
-    /// [`Registration::link_to_backend`] adds, the listener it unlinks.
+    /// [`Registration::link_to_owner`] adds, the listener it unlinks.
     ///
     /// The obligation this creates is the same one [`bound_of`] already carried:
     /// a notify function must be paired with the `S` its `Bound` was built for.
     /// Every site that creates one pairs the two in a single expression, so the
     /// `S` cannot drift apart from the callback:
     ///
-    /// * [`Backend::autocreate`] pairs null with [`on_backend_destroy`], and
-    ///   [`Registration::link_to_backend`] a listener: that callback knows no `S`.
+    /// * [`Backend::autocreate`] pairs null with [`on_owner_destroy`], and
+    ///   [`Registration::link_to_owner`] a listener: that callback knows no `S`.
     /// * [`Backend::run`] pairs its `*const Session<S>` with
     ///   `on_new_output::<S>`.
     /// * [`on_new_output`] — already instantiated at one `S` — forwards *its
@@ -623,13 +623,34 @@ impl Registration {
         session: *const (),
         alive: *const Cell<bool>,
     ) -> [Self; 2] {
+        // SAFETY: forwarded.
+        unsafe {
+            let destroy = &raw mut (*backend.as_ptr()).events.destroy;
+            Self::link_to_owner(destroy, signal, notify, session, alive)
+        }
+    }
+
+    /// The same for anything else whose signals have to be empty when it has emitted
+    /// `destroy`, which is on the same object as `signal`.
+    ///
+    /// # Safety
+    ///
+    /// * As for [`Registration::link`], of both signals, `notify` and `session`.
+    /// * `alive` must be the flag of the object, which must outlive what is returned.
+    pub(crate) unsafe fn link_to_owner(
+        destroy: *mut sys::wl_signal,
+        signal: *mut sys::wl_signal,
+        notify: sys::wl_notify_func_t,
+        session: *const (),
+        alive: *const Cell<bool>,
+    ) -> [Self; 2] {
         // SAFETY: forwarded. The listener stays where it is until both are
-        // dropped, and the backend is not destroyed between the two drops.
+        // dropped, and the object is not destroyed between the two drops.
         unsafe {
             let mut listener = Self::link_bare(signal, notify, session, alive);
             let watch = Self::link_bare(
-                &raw mut (*backend.as_ptr()).events.destroy,
-                on_backend_destroy,
+                destroy,
+                on_owner_destroy,
                 (&raw mut listener.bound.listener).cast_const().cast(),
                 alive,
             );
@@ -1910,17 +1931,17 @@ impl<'d> Backend<'d> {
         //
         // SAFETY: `wlr_backend_autocreate` returned non-null, so `events.destroy`
         // is an initialised signal on a live backend. The backend is not
-        // required to outlive this registration, because `on_backend_destroy`
+        // required to outlive this registration, because `on_owner_destroy`
         // clears `alive` before wlroots frees it. `alive` is heap-allocated
         // behind an `Rc`, so moving the `Backend` returned below neither moves
         // the flag nor re-tags it (see the field's own comment), and the
         // `_death_watch` field is declared before `alive` so it drops — and so
         // reads the flag — while the flag is still there. A null `session`
-        // tells `on_backend_destroy` that there is no other listener to unlink.
+        // tells `on_owner_destroy` that there is no other listener to unlink.
         let death_watch = unsafe {
             Registration::link_bare(
                 &raw mut (*raw.as_ptr()).events.destroy,
-                on_backend_destroy,
+                on_owner_destroy,
                 std::ptr::null(),
                 &raw const *alive,
             )
@@ -2651,7 +2672,7 @@ impl<'d> Backend<'d> {
             // on entry, before this hook runs), so `events.new_input` is an
             // initialised signal; and the registration is not required to
             // outlive the backend, because `self.alive` — cleared by
-            // `on_backend_destroy` before wlroots frees anything — is passed
+            // `on_owner_destroy` before wlroots frees anything — is passed
             // as the liveness flag. `session` is paired with `on_new_input`
             // at the same `S`, as above.
             regs.extend(unsafe {
@@ -4805,7 +4826,7 @@ unsafe extern "C" fn on_renderer_lost<S: Handlers>(
 
 /// The signal this listener was linked into fired; record that and nothing else.
 ///
-/// The counterpart to [`on_backend_destroy`] for signals that do not mean "the
+/// The counterpart to [`on_owner_destroy`] for signals that do not mean "the
 /// object is going away" — `wlr_renderer.events.lost` is the one this exists
 /// for. See [`Registration::link_flag`].
 unsafe extern "C" fn on_set_flag(l: *mut sys::wl_listener, _data: *mut std::ffi::c_void) {
@@ -4821,15 +4842,15 @@ unsafe extern "C" fn on_set_flag(l: *mut sys::wl_listener, _data: *mut std::ffi:
     }
 }
 
-/// The backend is about to free itself, and its signals with it.
-unsafe extern "C" fn on_backend_destroy(l: *mut sys::wl_listener, _data: *mut std::ffi::c_void) {
+/// The backend, or another object, is about to free itself, and its signals with it.
+unsafe extern "C" fn on_owner_destroy(l: *mut sys::wl_listener, _data: *mut std::ffi::c_void) {
     // SAFETY: wlroots invokes this only for a listener that `Backend::autocreate`
-    // or `Registration::link_to_backend` linked into `events.destroy`, which is
+    // or `Registration::link_to_owner` linked into `events.destroy`, which is
     // the `listener` field of a live `Bound` whose `alive` flag outlives it. Its
     // `session` is null or a listener that is still linked: it leaves its signal
     // only here, or when it is dropped, together with this one.
     //
-    // Unlinking here is what `wlr_backend_finish` demands; see
+    // Unlinking here is what wlroots asserts afterwards; see
     // `on_owned_object_destroy`, which also says why it is sound and happens
     // once.
     unsafe {
@@ -11931,7 +11952,7 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
         // Registered before anything else on this device, mirroring
         // `Backend::autocreate`'s own death watch — and, unlike that one,
         // this is load-bearing for more than the flag: see `InputDevice`'s
-        // own doc for why `on_input_destroy` (not `on_backend_destroy`,
+        // own doc for why `on_input_destroy` (not `on_owner_destroy`,
         // which this device-watch reused before this was found unsound)
         // must unlink this device's other listeners synchronously, from
         // inside the very emission this registers for.
@@ -14672,7 +14693,7 @@ mod tests {
                 "the list is non-empty while the registration is linked"
             );
 
-            // Stands in for `on_backend_destroy` having run.
+            // Stands in for `on_owner_destroy` having run.
             (*hp).alive.set(false);
             drop(reg);
 
@@ -14688,7 +14709,7 @@ mod tests {
     }
 
     /// The destroy watch end to end, against real libwayland: emitting the
-    /// signal must run `on_backend_destroy`, which must recover its `Bound` via
+    /// signal must run `on_owner_destroy`, which must recover its `Bound` via
     /// `bound_of` and clear the flag the whole design hangs on.
     #[test]
     fn emitting_destroy_clears_the_liveness_flag() {
@@ -14698,13 +14719,13 @@ mod tests {
         // SAFETY: `hp` is a live, exclusively-derived pointer to the boxed
         // harness. The listener linked below stays alive across the emission,
         // and `wl_signal_emit_mutable` tolerates handlers that unlink, as this
-        // one does. `on_backend_destroy` ignores its `data`, so
+        // one does. `on_owner_destroy` ignores its `data`, so
         // null is safe to pass here in a way it would not be for a signal whose
         // handlers dereference it.
         unsafe {
             let reg = Registration::link_bare(
                 &raw mut (*hp).signal,
-                on_backend_destroy,
+                on_owner_destroy,
                 std::ptr::null(),
                 &raw const (*hp).alive,
             );
@@ -14718,7 +14739,7 @@ mod tests {
             );
 
             assert!(
-                !is_linked(hp, on_backend_destroy),
+                !is_linked(hp, on_owner_destroy),
                 "wlroots asserts that nobody listens any more"
             );
 

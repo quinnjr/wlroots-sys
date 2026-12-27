@@ -1498,36 +1498,47 @@ fn an_idle_inhibitor_of_a_popup_goes_by_the_window() {
 }
 
 /// wlroots lets a client close a circle of popups, as an `xdg_surface` is a popup from
-/// before its parent is looked at, and stays one when its popup is gone.
-// Mutation check: go by the parents that wlroots has.
+/// before its parent is looked at, and stays one when its popup is gone. It would then
+/// call itself until the stack is full when one of them is closed.
+// Mutation checks: do not look; look at the direct parent only; do not unlink from the
+// shell when that goes.
 #[test]
-fn popups_in_a_circle_are_seen_nowhere() {
-    for others in [false, true] {
+fn a_client_with_a_circle_of_popups_is_gone_and_nobody_else() {
+    for length in 1..=3 {
         with_stage(move |stage| {
             let mut watcher = Watcher::new(stage);
+            let mut other = stage.connect("other");
+            let window = other.open_window();
             let mut rogue = stage.connect("rogue");
-            let window = rogue.surface();
-            let parent = rogue.window_of(&window);
-            rogue.show(&window);
+            let parent = rogue.surface();
+            let parent = rogue.window_of(&parent);
             let surface = rogue.surface();
             let first = rogue.xdg(&surface);
-            let mut popups = Vec::new();
-            if others {
-                rogue.popup_of(&first, &parent).destroy();
-                let second = rogue.xdg(&rogue.surface());
-                popups.push(rogue.popup_of(&second, &first));
-                popups.push(rogue.popup_of(&first, &second));
-            } else {
-                popups.push(rogue.popup_of(&first, &first));
+            rogue.popup_of(&first, &parent).destroy();
+            let mut last = first.clone();
+            for _ in 1..length {
+                let next = rogue.xdg(&rogue.surface());
+                rogue.popup_of(&next, &last);
+                // One that is on the circle and not in it.
+                rogue.popup_of(&rogue.xdg(&rogue.surface()), &next);
+                last = next;
             }
             rogue.inhibit(&surface);
-            surface.commit();
-            // Nobody else has it told that it may be mapped.
-            let popup = popups.last().expect("one");
-            popup.reposition(&rogue.place(), 1);
             rogue.sync();
-            rogue.paint(&surface, 64, 64);
-            watcher.sees_inhibited(false, "in a circle");
+            let popup = rogue.popup_of(&first, &last);
+            // Then it is mapped, and unmapped.
+            surface.commit();
+            popup.reposition(&rogue.place(), 1);
+            assert!(rogue.queue.roundtrip(&mut rogue.log).is_err());
+            let error = rogue.connection.protocol_error().expect("an error");
+            assert_eq!(error.object_interface, "xdg_wm_base");
+            assert_eq!(error.code, xdg_wm_base::Error::InvalidPopupParent as u32);
+
+            other.inhibit(&window);
+            other.sync();
+            watcher.sees_inhibited(true, "the others go on");
+            other.hide(&window);
+            watcher.sees_inhibited(false, "and are heard");
         });
     }
 }

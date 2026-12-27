@@ -868,24 +868,80 @@ pub(crate) unsafe fn send_popup_done(popup: NonNull<sys::wlr_xdg_popup>) {
 /// # Safety
 /// `popup` must be live, with its resource.
 pub(crate) unsafe fn post_invalid_grab(popup: NonNull<sys::wlr_xdg_popup>) {
+    /// `xdg_popup.error.invalid_grab`.
+    const INVALID_GRAB: u32 = 0;
+    // SAFETY: the caller guarantees the resource.
+    unsafe {
+        let resource = (*popup.as_ptr()).resource;
+        post_error(
+            resource,
+            INVALID_GRAB,
+            c"the popup has asked for a grab already",
+        );
+    }
+}
+
+/// Disconnect the client of `resource`, once its request is done with.
+///
+/// # Safety
+/// `resource` must be live, and `message` have nothing to be formatted.
+unsafe fn post_error(resource: *mut sys::wl_resource, code: u32, message: &std::ffi::CStr) {
     use sys::wayland_sys::ffi_dispatch;
     // As in `send_popup_done`.
     #[allow(unused_imports)]
     use sys::wayland_sys::server::*;
-    /// `xdg_popup.error.invalid_grab`.
-    const INVALID_GRAB: u32 = 0;
-    // SAFETY: the caller guarantees the resource, and the message has nothing
-    // to be formatted. The client is only destroyed after its request.
+    // SAFETY: the caller's.
     unsafe {
         ffi_dispatch!(
             sys::wayland_sys::server::wayland_server_handle(),
             wl_resource_post_error,
-            (*popup.as_ptr())
-                .resource
-                .cast::<sys::wayland_sys::server::wl_resource>(),
-            INVALID_GRAB,
-            c"the popup has asked for a grab already".as_ptr()
+            resource.cast::<sys::wayland_sys::server::wl_resource>(),
+            code,
+            message.as_ptr()
         );
+    }
+}
+
+/// A client made a popup. End the client if the popup's parents lead back to it.
+///
+/// wlroots lets that pass, as an `xdg_surface` is a popup from before its parent is
+/// looked at, and stays one when its popup is gone. But it closes the popups on a
+/// popup before that one, by a call to itself that has no end if they are in a
+/// circle, and other functions of its follow the parents for ever.
+///
+/// The client is gone before its next request, so before anything can be mapped or
+/// unmapped. That takes its objects one by one, and the first popup of the circle to
+/// go is taken out of it before those on it are closed.
+pub(crate) unsafe extern "C" fn on_popup_made(
+    _: *mut sys::wl_listener,
+    data: *mut std::ffi::c_void,
+) {
+    /// `xdg_wm_base.error.invalid_popup_parent`.
+    const INVALID_POPUP_PARENT: u32 = 3;
+    // SAFETY: linked to the shell's `new_popup`, which carries a live popup that has
+    // its parent by now, or none. Each parent is live, as wlroots closes the popups on
+    // a surface before that goes. The walk ends: only a new popup can close a circle,
+    // as nothing but a layer surface becomes the parent of one later, and a client
+    // that did so before makes no other one.
+    unsafe {
+        let popup = data.cast::<sys::wlr_xdg_popup>();
+        let base = (*popup).base;
+        let mut parent = (*popup).parent;
+        while !parent.is_null() {
+            if std::ptr::eq(parent, (*base).surface) {
+                post_error(
+                    (*(*base).client).resource,
+                    INVALID_POPUP_PARENT,
+                    c"a popup can't be its own parent",
+                );
+                return;
+            }
+            let next = sys::wlr_xdg_popup_try_from_wlr_surface(parent);
+            if next.is_null() {
+                return;
+            }
+            parent = (*next).parent;
+        }
     }
 }
 

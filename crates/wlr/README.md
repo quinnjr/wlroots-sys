@@ -576,6 +576,10 @@ callback is answered. Bounded to the handshake commits; never busy-loops.
 
 - An idle inhibitor of a window, popup, panel or subsurface counts only while that is mapped, as the protocol has it. It used to count for as long as it existed, so a video player that had hidden its window kept the screen on. One whose surface was never given a role counts as before: programs without a window make it, which are started to keep the screen on. While the session is locked it is as in 0.20.43, and only those of the lock screen count.
 
+### Fixed
+
+- A client could crash the compositor with a popup that is its own parent, directly or by way of others, which wlroots lets it make. Such a client is disconnected with a protocol error now (`xdg_wm_base.invalid_popup_parent`), and the others go on.
+
 No public signatures changed.
 
 ## 0.20.43 — keys held for a menu, and a lock screen that only the user types at

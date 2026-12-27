@@ -2578,6 +2578,13 @@ pub(crate) struct RuntimeInner {
     /// own bound version does not enter into it.
     pub(crate) xdg_shell_version: std::cell::Cell<Option<u32>>,
 
+    /// Whether the xdg shell is there still, which goes with the display.
+    xdg_shell_alive: std::cell::Cell<bool>,
+
+    /// Looks at each new popup, in a run or not. See
+    /// [`on_popup_made`](crate::popup::on_popup_made).
+    popup_watch: RefCell<Option<[crate::backend::Registration; 2]>>,
+
     /// The xdg-decoration manager, once created. `Option` for the same
     /// reason `xdg_shell` is: a consumer that never negotiates decorations
     /// never calls [`Runtime::create_xdg_decoration_manager`], and a second
@@ -4380,6 +4387,8 @@ impl Runtime {
                 pending_layer_destroys: RefCell::new(Vec::new()),
                 xdg_shell: RefCell::new(None),
                 xdg_shell_version: std::cell::Cell::new(None),
+                xdg_shell_alive: std::cell::Cell::new(false),
+                popup_watch: RefCell::new(None),
                 xdg_decoration_manager: RefCell::new(None),
                 primary_selection_manager: RefCell::new(None),
                 data_control_manager: RefCell::new(None),
@@ -8564,6 +8573,20 @@ impl Runtime {
         // outright rather than refreshing.
         *self.inner.xdg_shell.borrow_mut() = Some(raw);
         self.inner.xdg_shell_version.set(Some(version));
+        self.inner.xdg_shell_alive.set(true);
+        // SAFETY: the shell is live, and tells of its end by `destroy`, for which the
+        // flag is. That is in the runtime, as what is returned is.
+        let watch = unsafe {
+            let events = &raw mut (*raw.as_ptr()).events;
+            crate::backend::Registration::link_to_owner(
+                &raw mut (*events).destroy,
+                &raw mut (*events).new_popup,
+                crate::popup::on_popup_made,
+                std::ptr::null(),
+                &raw const self.inner.xdg_shell_alive,
+            )
+        };
+        *self.inner.popup_watch.borrow_mut() = Some(watch);
         Ok(())
     }
 
@@ -13176,12 +13199,12 @@ impl Runtime {
     /// The table cannot have a cycle — a popup is recorded once, under a parent
     /// that was recorded before it — and no real menu is anywhere near this
     /// deep. wlroots' own `wlr_xdg_popup.parent` can have one, so never walk
-    /// that. The cap is not about correctness of the
-    /// happy path; it is about the failure mode. Every walk here runs on the
-    /// compositor's input path, and an unbounded walk over a corrupted table
-    /// would hang the session, which a user cannot distinguish from a freeze. A
-    /// bounded walk returns a wrong-but-finite answer instead, and the tests
-    /// that forge a cycle pin that it does.
+    /// that. The cap is not about correctness of the happy path; it is about the
+    /// failure mode. Every walk here runs on the compositor's input path, and an
+    /// unbounded walk over a corrupted table would hang the session, which a
+    /// user cannot distinguish from a freeze. A bounded walk returns a
+    /// wrong-but-finite answer instead, and the tests that forge a cycle pin
+    /// that it does.
     pub(crate) const MAX_POPUP_DEPTH: usize = 64;
 
     /// Record a newly-announced popup under `id`.
