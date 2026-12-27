@@ -257,6 +257,8 @@ struct Log {
     /// How often an input method was told all of something.
     done: u32,
     locked: bool,
+    /// What a popup of it is told.
+    popup: Vec<String>,
 }
 
 impl Log {
@@ -1654,6 +1656,72 @@ fn a_client_with_popups_without_end_is_gone_and_nobody_else() {
     });
 }
 
+/// wlroots would abort, as it has to send a configure for it, which can't be before the
+/// first commit. That is after a popup was made, and again after it was unmapped.
+// Mutation checks: leave it to wlroots; forget the place, the token or the rules; do not
+// hand the other requests on.
+#[test]
+fn a_popup_may_be_moved_before_it_has_a_place() {
+    with_stage(|stage| {
+        let mut client = stage.connect("menu");
+        let surface = client.surface();
+        let window = client.window_of(&surface);
+        client.show(&surface);
+        let on_it = client.surface();
+        let popup = client.popup_of(&client.xdg(&on_it), &window);
+        for token in [1, 3] {
+            let place = client.place();
+            place.set_size(32, 16);
+            popup.reposition(&place, token);
+            client.sync();
+            assert_eq!(client.log.popup, [""; 0], "it has to commit first");
+            // By which the compositor places it.
+            let width = stage.run(|app| {
+                let window = PopupParent::Toplevel(app.window.expect("a window"));
+                let id = app.runtime.popups_of(window)[0];
+                let popup = app.runtime.popup(id).expect("a popup");
+                popup.positioner_rules().geometry().width
+            });
+            assert_eq!(width, 32);
+            on_it.commit();
+            client.sync();
+            let at_first = [format!("by {token}"), "32x16".into()];
+            assert_eq!(std::mem::take(&mut client.log.popup), at_first);
+
+            client.paint(&on_it, 32, 16);
+            popup.reposition(&client.place(), token + 1);
+            client.sync();
+            let later = [format!("by {}", token + 1), "64x64".into()];
+            assert_eq!(std::mem::take(&mut client.log.popup), later);
+            client.hide(&on_it);
+        }
+        // The compositor closed it, and then it is gone.
+        client.show(&on_it);
+        client.log.popup.clear();
+        stage.run(|app| {
+            let window = app.window.expect("a window");
+            app.runtime.dismiss_popups_of(PopupParent::Toplevel(window));
+        });
+        popup.reposition(&client.place(), 5);
+        client.sync();
+        assert_eq!(client.log.popup, ["done"]);
+        popup.destroy();
+        client.sync();
+
+        // A place that is none is an error, as at any time.
+        let popup = client.popup_of(&client.xdg(&client.surface()), &window);
+        let nowhere = client.shell().create_positioner(&client.queue.handle(), ());
+        popup.reposition(&nowhere, 6);
+        assert!(client.queue.roundtrip(&mut client.log).is_err());
+        let error = client.connection.protocol_error().expect("an error");
+        let code = xdg_wm_base::Error::InvalidPositioner as u32;
+        assert_eq!(
+            (&*error.object_interface, error.code),
+            ("xdg_wm_base", code)
+        );
+    });
+}
+
 /// The client can't know yet that the menu, whose submenu it opens, was closed.
 // Mutation check: go by whether the parent is still a popup alone.
 #[test]
@@ -1974,6 +2042,25 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Log {
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, ()> for Log {
+    fn event(
+        log: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure { width, height, .. } => {
+                log.popup.push(format!("{width}x{height}"));
+            }
+            xdg_popup::Event::Repositioned { token } => log.popup.push(format!("by {token}")),
+            _ => log.popup.push("done".into()),
+        }
+    }
+}
+
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Log {
     fn event(
         _: &mut Self,
@@ -2047,6 +2134,5 @@ delegate_noop!(Log: ignore wl_buffer::WlBuffer);
 delegate_noop!(Log: ignore wl_surface::WlSurface);
 delegate_noop!(Log: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Log: ignore xdg_toplevel::XdgToplevel);
-delegate_noop!(Log: ignore xdg_popup::XdgPopup);
 delegate_noop!(Log: xdg_positioner::XdgPositioner);
 delegate_noop!(Log: zwlr_layer_shell_v1::ZwlrLayerShellV1);
