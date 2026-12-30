@@ -294,9 +294,10 @@ pub(crate) struct InputMethodEntry {
     /// destroy) sound too: the grab is still alive then, so the listener is
     /// unlinked while its owner stands.
     pub(crate) keyboard_grab_destroy: Option<crate::backend::Registration>,
-    /// The keys `keyboard_grab` was sent the press of, and no release yet.
-    /// Only those are released for it; the others are the seat's.
-    pub(crate) grab_keys: Vec<u32>,
+    /// The keys `keyboard_grab` was sent the press of, and no release yet, each by
+    /// the keyboard that it is on. Only those are released for it; the others are the
+    /// seat's.
+    pub(crate) grab_keys: Vec<crate::key_queue::Key>,
     pub(crate) _listeners: Vec<crate::backend::Registration>,
 }
 
@@ -871,6 +872,8 @@ pub(crate) struct KeyboardEntry {
 /// run's input entry) is reachable — never the virtual keyboard itself.
 pub(crate) struct VirtualKeyboardEntry {
     pub(crate) keyboard: NonNull<sys::wlr_keyboard>,
+    /// Whether it got a keymap, which it does not have at first.
+    pub(crate) has_keymap: std::cell::Cell<bool>,
     pub(crate) source: crate::virtual_input::VirtualSource,
 }
 
@@ -12696,10 +12699,14 @@ impl Runtime {
         let source = unsafe {
             crate::virtual_input::VirtualSource::of(self, (*vk.as_ptr()).resource, device)
         };
-        self.inner
-            .virtual_keyboards
-            .borrow_mut()
-            .insert(key, VirtualKeyboardEntry { keyboard, source });
+        self.inner.virtual_keyboards.borrow_mut().insert(
+            key,
+            VirtualKeyboardEntry {
+                keyboard,
+                has_keymap: std::cell::Cell::new(false),
+                source,
+            },
+        );
         id
     }
 
@@ -12756,6 +12763,15 @@ impl Runtime {
         // own contract for this lookup, which is what `try_virtual_keyboard`
         // requires.
         unsafe { self.try_virtual_keyboard(vk) }
+    }
+
+    /// `kb` got a keymap. Returns whether it is a virtual keyboard's first.
+    pub(crate) fn note_keymap(&self, kb: NonNull<sys::wlr_keyboard>) -> bool {
+        let entries = self.inner.virtual_keyboards.borrow();
+        entries
+            .values()
+            .find(|entry| entry.keyboard == kb)
+            .is_some_and(|entry| !entry.has_keymap.replace(true))
     }
 
     /// Forget every virtual keyboard whose embedded keyboard is `kb`, called
@@ -17978,7 +17994,7 @@ mod tests {
         impl crate::LoopHandler for App {
             fn should_stop(&mut self) -> bool {
                 if let Some(entry) = self.0.inner.input_method.borrow_mut().as_mut() {
-                    entry.grab_keys = vec![30];
+                    entry.grab_keys = vec![(0, 30)];
                     entry.focused_text_input = Some(1);
                 }
                 false

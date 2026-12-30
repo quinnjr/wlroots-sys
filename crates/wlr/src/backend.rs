@@ -7185,26 +7185,31 @@ fn is_grab_bypassed(runtime: &Runtime) -> bool {
 /// The input method's keyboard grab, if it is to get this key: a press whenever
 /// keys go to it at all, and a release only if it got the press. One pressed
 /// before the grab, or while the session was locked, is the seat's to release.
+///
+/// Not one that it sends on itself, with a virtual keyboard of its own: it would do
+/// that again, and so on without end.
 fn grab_for_key(
     runtime: &Runtime,
-    keycode: u32,
+    key: crate::key_queue::Key,
     pressed: bool,
     consumed: bool,
 ) -> Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>> {
     let grab = key_receiving_grab(runtime)?;
+    let source = runtime.keyboard_at(key.0);
+    let is_own = source.is_some_and(|it| runtime.is_of_input_method(it));
     let mut input_method = runtime.inner.input_method.borrow_mut();
     let entry = input_method.as_mut()?;
     let keys = &mut entry.grab_keys;
     if pressed {
-        if entry.is_grab_bypassed {
+        if entry.is_grab_bypassed || is_own {
             return None;
         }
         if !consumed {
-            keys.push(keycode);
+            keys.push(key);
         }
         return Some(grab);
     }
-    let at = keys.iter().position(|key| *key == keycode)?;
+    let at = keys.iter().position(|down| *down == key)?;
     keys.swap_remove(at);
     Some(grab)
 }
@@ -7212,14 +7217,13 @@ fn grab_for_key(
 /// Let go of every key and modifier for the input method's keyboard grab, which
 /// will not see them released: [`key_receiving_grab`] is about to end.
 pub(crate) fn release_input_method_keys(runtime: &Runtime) {
-    let (Some(grab), Some(seat)) = (key_receiving_grab(runtime), runtime.seat_ptr()) else {
+    let Some(grab) = key_receiving_grab(runtime) else {
         return;
     };
-    // SAFETY: the grab is live, as its destroy listener takes it out first, and
-    // so is the seat, whose keyboard is live or null.
+    // SAFETY: the grab is live, as its destroy listener takes it out first, and its
+    // keyboard is live or null.
     unsafe {
-        // Not the seat's keyboard's: the keys are of all the keyboards, and the
-        // input method's own virtual one may be the seat's.
+        // The keys are of all the keyboards.
         let held = runtime
             .inner
             .input_method
@@ -7227,7 +7231,7 @@ pub(crate) fn release_input_method_keys(runtime: &Runtime) {
             .as_mut()
             .map(|entry| std::mem::take(&mut entry.grab_keys))
             .unwrap_or_default();
-        for keycode in held {
+        for (_, keycode) in held {
             sys::wlr_input_method_keyboard_grab_v2_send_key(
                 grab.as_ptr(),
                 0,
@@ -7235,7 +7239,7 @@ pub(crate) fn release_input_method_keys(runtime: &Runtime) {
                 sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_RELEASED.0,
             );
         }
-        let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
+        let kb = (*grab.as_ptr()).keyboard;
         if kb.is_null() {
             return;
         }
@@ -7261,7 +7265,7 @@ pub(crate) fn release_input_method_keys(runtime: &Runtime) {
 ///
 /// # Safety
 ///
-/// `kb` must be the seat's live keyboard.
+/// `kb` must be live.
 pub(crate) unsafe fn resync_input_method_grab_keyboard(
     runtime: &Runtime,
     kb: *mut sys::wlr_keyboard,
@@ -7270,6 +7274,30 @@ pub(crate) unsafe fn resync_input_method_grab_keyboard(
         // SAFETY: the caller guarantees the keyboard. The grab is live, as its
         // destroy listener takes it out first.
         unsafe { sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb) };
+    }
+}
+
+impl Runtime {
+    /// Whether an input method has grabbed the keyboard, and keys go to it now.
+    pub(crate) fn has_receiving_grab(&self) -> bool {
+        key_receiving_grab(self).is_some()
+    }
+}
+
+/// If the keyboard of the input method's grab is gone, or none was there as it
+/// grabbed, give it another one.
+pub(crate) fn settle_input_method_grab_keyboard(runtime: &Runtime) {
+    let Some(grab) = key_receiving_grab(runtime) else {
+        return;
+    };
+    // SAFETY: the grab is live, as its destroy listener takes it out first. Its
+    // keyboard is only compared.
+    let current = unsafe { (*grab.as_ptr()).keyboard } as usize;
+    if runtime.keyboard_at(current).is_none()
+        && let Some(kb) = runtime.typed_on()
+    {
+        // SAFETY: a keyboard that is there is live.
+        unsafe { resync_input_method_grab_keyboard(runtime, kb.as_ptr()) };
     }
 }
 
@@ -7306,24 +7334,18 @@ unsafe extern "C" fn on_input_method_grab_keyboard<S: Handlers>(
         let Some(grab) = NonNull::new(data.cast::<sys::wlr_input_method_keyboard_grab_v2>()) else {
             return;
         };
-        // Hand the grab the seat's *active* keyboard — the one
-        // `wlr_seat_set_keyboard` established — mirroring `on_keyboard_key`'s own
-        // `wlr_seat_get_keyboard` read. wlroots' `set_keyboard` sends the keymap
-        // and wires the grab's own keyboard listeners; passing a null keyboard is
-        // tolerated (a no-op), so a seat with no keyboard yet is handled by simply
-        // not calling it. That skip heals itself: the keyboard-attach paths
-        // re-issue `set_keyboard` through `resync_input_method_grab_keyboard`
-        // when a keyboard arrives while a grab is held.
+        // Hand the grab the keyboard that the user types on. That is the seat's, unless
+        // it is one of the input method: with the keymap that it is told here it sets up
+        // its own. wlroots' `set_keyboard` sends the keymap and wires the grab's own
+        // keyboard listeners. Without a keyboard yet it gets the next one, by
+        // `resync_input_method_grab_keyboard`, and with each key the one that it is on.
         //
         // Nor while the session is locked, where `set_keyboard` would tell of
         // the modifiers in a password; `on_session_unlock` calls it then.
-        if let Some(seat) = runtime.seat_ptr()
-            && !runtime.is_session_locked()
+        if !runtime.is_session_locked()
+            && let Some(kb) = runtime.typed_on()
         {
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if !kb.is_null() {
-                sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
-            }
+            sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb.as_ptr());
         }
         // Linked on the grab's own `destroy`. No `alive` backstop: the grab
         // cannot be freed by anything other than the `destroy` this listener
@@ -7369,6 +7391,8 @@ unsafe extern "C" fn on_input_method_grab_destroy<S: Handlers>(
         let session = (*bound).session.cast::<Session<'_, S>>();
         let runtime = (*session).runtime;
         let key = l as usize;
+        // The one that was last typed on.
+        let kb = input_method_grab(runtime).map(|grab| (*grab.as_ptr()).keyboard as usize);
         if let Some(entry) = runtime.inner.input_method.borrow_mut().as_mut()
             && entry
                 .keyboard_grab_destroy
@@ -7383,7 +7407,10 @@ unsafe extern "C" fn on_input_method_grab_destroy<S: Handlers>(
             return;
         }
         // Whatever has the focus missed those that the grab was told of.
-        runtime.repeat_modifiers();
+        match kb.and_then(|kb| runtime.keyboard_at(kb)) {
+            Some(kb) => runtime.queue_modifiers(ModifierState::of(kb)),
+            None => runtime.repeat_modifiers(),
+        }
     }
 }
 
@@ -9340,15 +9367,12 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
 
         // Its modifiers were zeroed for the lock, and its keyboard may have
         // changed since.
-        if let (Some(grab), Some(seat)) = (input_method_grab(runtime), runtime.seat_ptr()) {
-            let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-            if !kb.is_null() {
-                sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb);
-                sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
-                    grab.as_ptr(),
-                    &raw mut (*kb).modifiers,
-                );
-            }
+        if let (Some(grab), Some(kb)) = (input_method_grab(runtime), runtime.typed_on()) {
+            sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb.as_ptr());
+            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
+                grab.as_ptr(),
+                &raw mut (*kb.as_ptr()).modifiers,
+            );
         }
 
         let deliver = (*session).deliver;
@@ -11559,12 +11583,11 @@ unsafe extern "C" fn on_new_virtual_keyboard<S: Handlers>(
         );
 
         // No keymap set here: the virtual-keyboard protocol delivers the
-        // client's own keymap to `kb`. Serial minting (enter/key) does not
-        // depend on a keymap.
+        // client's own keymap to `kb`. It is no one's keyboard until then, or the
+        // input method is told that there is no keymap: see `on_keymap`.
         sys::wlr_keyboard_set_repeat_info(kb, 25, 600);
         let kb_nn = NonNull::new_unchecked(kb);
         runtime.record_keyboard(kb_nn);
-        runtime.settle_seat_keyboard();
 
         let listeners = vec![
             Registration::link(
@@ -12030,8 +12053,9 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                     // One of an earlier run may have been there, whose going
                     // nobody heard of.
                     runtime.forget_virtual_keyboards_for_keyboard(kb_nn);
+                    runtime.share_keymap(kb_nn);
                     runtime.record_keyboard(kb_nn);
-                    runtime.settle_seat_keyboard();
+                    runtime.begin_keyboard(kb_nn);
                     keyboard = Some(kb_nn);
 
                     listeners.push(Registration::link(
@@ -12516,43 +12540,36 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
         let BoundKind::Keyboard(source) = (*bound).kind else {
             return;
         };
-        let counts = (*session).runtime.keyboard_counts(source);
-        let source = (source.as_ptr() as usize, (*ev).keycode);
+        let runtime = (*session).runtime;
+        let counts = runtime.keyboard_counts(source);
+        let key = (source.as_ptr() as usize, (*ev).keycode);
         let pressed = (*ev).state == sys::wl_keyboard_key_state::WL_KEYBOARD_KEY_STATE_PRESSED;
-        if !(*session).runtime.admit_key(source, pressed, counts) {
+        if !runtime.admit_key(key, pressed, counts) {
             return;
         }
-        (*session).runtime.notify_seat_activity();
+        runtime.notify_seat_activity();
         // Before anything returns: a release that this misses costs the next press.
-        let repeated = (*session).runtime.note_key(source, pressed);
-        let Some(seat) = (*session).runtime.seat_ptr() else {
-            return;
-        };
-        // The seat's *active* keyboard, not necessarily the one that fired
-        // this signal: with more than one keyboard attached, every key
-        // event is still funnelled through one logical keyboard identity at
-        // the seat, which is what `wlr_seat_set_keyboard` in `on_new_input`
-        // established. A client sees one keyboard regardless of how many
-        // physical ones are plugged in.
-        let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-        if kb.is_null() {
+        let repeated = runtime.note_key(key, pressed);
+        if runtime.is_past_grab(source, (*ev).keycode, pressed, repeated) {
+            if !repeated {
+                let modifiers = ModifierState::of(source);
+                forward_key(runtime, key, pressed, (*ev).time_msec, modifiers, false);
+            }
             return;
         }
+        let kb = runtime.read_by(source);
 
-        let keysym = keysym_for_keycode(kb, (*ev).keycode);
-        let modifiers_raw = sys::wlr_keyboard_get_modifiers(kb);
+        let keysym = keysym_for_keycode(kb.as_ptr(), (*ev).keycode);
+        let modifiers_raw = sys::wlr_keyboard_get_modifiers(kb.as_ptr());
 
         // From here on it has its place in the order in which keys are sent on,
         // whenever the handler gets to answer: now, or if another one is running
         // after that. See `key_queue`.
-        let kb = NonNull::new_unchecked(kb);
         // `wl_keyboard` has no second press of a key that is down.
         let queued = if repeated {
             None
         } else {
-            (*session)
-                .runtime
-                .queue_key(source, kb, pressed, (*ev).time_msec)
+            runtime.queue_key(key, kb, pressed, (*ev).time_msec)
         };
         let deliver = (*session).deliver;
         (*session).dispatcher.emit(
@@ -12570,15 +12587,68 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
     }
 }
 
+/// Have what gets the next key read it by the keyboard that `modifiers` are of, and
+/// with those. Returns whether it was told of them, as that is another keyboard than
+/// before.
+///
+/// Another keyboard with the same keymap is no news to a client: see
+/// [`Runtime::share_keymap`].
+///
+/// # Safety
+///
+/// `seat` must be live, and `grab` if there is one.
+unsafe fn read_keys_by(
+    runtime: &Runtime,
+    seat: NonNull<sys::wlr_seat>,
+    grab: Option<NonNull<sys::wlr_input_method_keyboard_grab_v2>>,
+    modifiers: ModifierState,
+) -> bool {
+    let Some(kb) = runtime.keyboard_at(modifiers.keyboard) else {
+        return false;
+    };
+    // SAFETY: the caller's, and a keyboard that is there is live. Both tell of the
+    // modifiers that it has now, which may be later ones.
+    unsafe {
+        let current = match grab {
+            Some(grab) => (*grab.as_ptr()).keyboard,
+            None => sys::wlr_seat_get_keyboard(seat.as_ptr()),
+        };
+        if current == kb.as_ptr() {
+            return false;
+        }
+        let is_later = ModifierState::of(kb) != modifiers;
+        let mut modifiers = modifiers.to_raw();
+        match grab {
+            Some(grab) => {
+                let grab = grab.as_ptr();
+                sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab, kb.as_ptr());
+                if is_later {
+                    let modifiers = &raw mut modifiers;
+                    sys::wlr_input_method_keyboard_grab_v2_send_modifiers(grab, modifiers);
+                }
+            }
+            None => {
+                sys::wlr_seat_set_keyboard(seat.as_ptr(), kb.as_ptr());
+                if is_later {
+                    sys::wlr_seat_keyboard_notify_modifiers(seat.as_ptr(), &raw const modifiers);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Send a key on. One that the handler `consumed` is only noted.
 pub(crate) fn forward_key(
     runtime: &Runtime,
-    keycode: u32,
+    key: crate::key_queue::Key,
     pressed: bool,
     time_msec: u32,
+    modifiers: ModifierState,
     consumed: bool,
 ) {
-    let grab = grab_for_key(runtime, keycode, pressed, consumed);
+    let grab = grab_for_key(runtime, key, pressed, consumed);
+    let keycode = key.1;
     let Some(seat) = runtime.seat_ptr().filter(|_| !consumed) else {
         return;
     };
@@ -12593,6 +12663,10 @@ pub(crate) fn forward_key(
         let focused = (*seat.as_ptr()).keyboard_state.focused_surface;
         if pressed && !focused.is_null() {
             runtime.record_input_client(focused);
+        }
+        // It does not matter for a release.
+        if pressed {
+            read_keys_by(runtime, seat, grab, modifiers);
         }
         // The grab gets the key *instead of* the focused client.
         if let Some(grab) = grab {
@@ -12613,10 +12687,15 @@ pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
     let Some(seat) = runtime.seat_ptr() else {
         return;
     };
-    let modifiers = modifiers.to_raw();
+    let source = runtime.keyboard_at(modifiers.keyboard);
+    let is_own = source.is_some_and(|it| runtime.is_of_input_method(it));
+    let grab = key_receiving_grab(runtime).filter(|_| !is_own && !is_grab_bypassed(runtime));
     // SAFETY: as in `forward_key`.
     unsafe {
-        let grab = key_receiving_grab(runtime).filter(|_| !is_grab_bypassed(runtime));
+        if read_keys_by(runtime, seat, grab, modifiers) {
+            return;
+        }
+        let modifiers = modifiers.to_raw();
         if let Some(grab) = grab {
             sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
                 grab.as_ptr(),
@@ -12628,14 +12707,21 @@ pub(crate) fn forward_modifiers(runtime: &Runtime, modifiers: ModifierState) {
     }
 }
 
-unsafe extern "C" fn on_keymap<S: Handlers>(
-    l: *mut sys::wl_listener,
-    _data: *mut std::ffi::c_void,
-) {
-    // SAFETY: linked into a live keyboard's `events.keymap`, with this `S`.
+unsafe extern "C" fn on_keymap<S: Handlers>(l: *mut sys::wl_listener, data: *mut std::ffi::c_void) {
+    // SAFETY: linked into a live keyboard's `events.keymap`, whose data is that, with
+    // this `S`.
     unsafe {
         let session = (*bound_of(l)).session.cast::<Session<'_, S>>();
-        (*session).runtime.check_keymap_of_held_keys();
+        let runtime = (*session).runtime;
+        if let Some(kb) = NonNull::new(data.cast::<sys::wlr_keyboard>()) {
+            // This can be called again in here, for the same keymap.
+            runtime.share_keymap(kb);
+            // A virtual keyboard can be typed on from its first one on.
+            if runtime.note_keymap(kb) {
+                runtime.begin_keyboard(kb);
+            }
+        }
+        runtime.check_keymap_of_held_keys();
     }
 }
 
@@ -12654,15 +12740,18 @@ unsafe extern "C" fn on_modifiers<S: Handlers>(
         if source.is_some_and(|it| !(*session).runtime.keyboard_counts(it)) {
             return;
         }
-        let Some(seat) = (*session).runtime.seat_ptr() else {
+        let Some(source) = source else {
             return;
         };
-        let kb = sys::wlr_seat_get_keyboard(seat.as_ptr());
-        if kb.is_null() {
-            return;
+        let runtime = (*session).runtime;
+        runtime.note_modifiers(source);
+        let modifiers = ModifierState::of(source);
+        if runtime.has_receiving_grab() && runtime.is_of_input_method(source) {
+            // Those of the keys that are past it too, for which nothing waits.
+            forward_modifiers(runtime, modifiers);
+        } else {
+            runtime.queue_modifiers(modifiers);
         }
-        let modifiers = ModifierState::of(NonNull::new_unchecked(kb));
-        (*session).runtime.queue_modifiers(modifiers);
     }
 }
 

@@ -17,6 +17,7 @@
 //!   heard of either, whenever it comes. The next press is one like any other.
 
 use std::cell::Cell;
+use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
@@ -351,35 +352,149 @@ impl Runtime {
         (keys, buttons)
     }
 
-    /// Have the seat's keyboard be the last of those that count, and none if there
-    /// is none. Called when there is another one, or one less, or when others count.
+    /// Whether `keyboard` is one with which the input method sends on what it does not
+    /// use itself of what was typed. It is no other source of keys than the keyboard
+    /// that those came from.
+    pub(crate) fn is_of_input_method(&self, keyboard: NonNull<sys::wlr_keyboard>) -> bool {
+        let input_method = self.inner.input_method.borrow().as_ref().map(|it| it.raw);
+        let Some(input_method) = input_method else {
+            return false;
+        };
+        let entries = self.inner.virtual_keyboards.borrow();
+        let Some(key) = entries
+            .iter()
+            .find_map(|(key, it)| (it.keyboard == keyboard).then_some(*key))
+        else {
+            return false;
+        };
+        let virtual_keyboard = key as *mut sys::wlr_virtual_keyboard_v1;
+        // SAFETY: both are live, as they are taken out before they go, and so are their
+        // resources.
+        unsafe {
+            let client = client_of((*input_method.as_ptr()).resource);
+            client.is_some() && client == client_of((*virtual_keyboard).resource)
+        }
+    }
+
+    /// The keyboard at that address, if it is there and counts.
+    pub(crate) fn keyboard_at(&self, address: usize) -> Option<NonNull<sys::wlr_keyboard>> {
+        self.last_keyboard(|it| it.as_ptr() as usize == address)
+    }
+
+    /// The last that was attached of those that count and that `f` holds for.
+    fn last_keyboard(
+        &self,
+        f: impl Fn(NonNull<sys::wlr_keyboard>) -> bool,
+    ) -> Option<NonNull<sys::wlr_keyboard>> {
+        let keyboards = self.inner.keyboards.borrow();
+        // Of those of an earlier run it is not known whether they are there still.
+        let mut watched = keyboards.iter().rev().filter(|it| it.watched);
+        watched
+            .find(|it| self.keyboard_counts(it.raw) && f(it.raw))
+            .map(|it| it.raw)
+    }
+
+    /// Whether `keyboard` can be the seat's, or an input method's, before anything is
+    /// typed on it. A virtual one has no keymap at first, and nobody can read a key
+    /// without one.
+    fn is_ready(&self, keyboard: NonNull<sys::wlr_keyboard>) -> bool {
+        // SAFETY: the caller has it from the keyboards that are there.
+        let has_keymap = unsafe { !(*keyboard.as_ptr()).keymap.is_null() };
+        (has_keymap || !self.is_virtual_keyboard(keyboard)) && !self.is_of_input_method(keyboard)
+    }
+
+    /// The keyboard that the user types on, as far as is known: the seat's, but not one
+    /// of the input method.
+    pub(crate) fn typed_on(&self) -> Option<NonNull<sys::wlr_keyboard>> {
+        let seat = self.seat_ptr()?;
+        // SAFETY: the seat is live.
+        let current = NonNull::new(unsafe { sys::wlr_seat_get_keyboard(seat.as_ptr()) });
+        current
+            .filter(|it| self.keyboard_counts(*it) && !self.is_of_input_method(*it))
+            .or_else(|| self.last_keyboard(|it| self.is_ready(it)))
+    }
+
+    /// There is another keyboard, which has a keymap: it becomes the seat's, until
+    /// another one is typed on. It does not if it is the input method's, or does not
+    /// count.
+    pub(crate) fn begin_keyboard(&self, keyboard: NonNull<sys::wlr_keyboard>) {
+        if self.keyboard_counts(keyboard) && self.is_ready(keyboard) {
+            // SAFETY: the caller has just been told of it.
+            unsafe { self.set_seat_keyboard(Some(keyboard)) };
+        } else {
+            self.settle_seat_keyboard();
+        }
+    }
+
+    /// Have the seat and the input method have a keyboard that is there and counts, if
+    /// there is any. Called when there is one less, or when others count.
     pub(crate) fn settle_seat_keyboard(&self) {
         let Some(seat) = self.seat_ptr() else {
             return;
         };
-        let last = {
-            let keyboards = self.inner.keyboards.borrow();
-            // Of those of an earlier run it is not known whether they are there still.
-            let mut watched = keyboards.iter().rev().filter(|it| it.watched);
-            watched
-                .find(|it| self.keyboard_counts(it.raw))
-                .map(|it| it.raw)
-        };
-        // SAFETY: the seat is live, and so are its keyboard and one that is watched.
+        // SAFETY: the seat is live, and so are its keyboard and those that are watched.
         unsafe {
             let current = NonNull::new(sys::wlr_seat_get_keyboard(seat.as_ptr()));
-            let next = last.or(current.filter(|it| self.keyboard_counts(*it)));
-            if next == current {
-                return;
+            let next = self
+                .last_keyboard(|it| Some(it) == current)
+                .or_else(|| self.last_keyboard(|it| self.is_ready(it)))
+                .or(current.filter(|it| self.keyboard_counts(*it)));
+            if next != current {
+                self.set_seat_keyboard(next);
             }
-            let raw = next.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+            crate::backend::settle_input_method_grab_keyboard(self);
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `keyboard` must be live.
+    unsafe fn set_seat_keyboard(&self, keyboard: Option<NonNull<sys::wlr_keyboard>>) {
+        let Some(seat) = self.seat_ptr() else {
+            return;
+        };
+        let raw = keyboard.map_or(std::ptr::null_mut(), NonNull::as_ptr);
+        // SAFETY: the seat is live, and the caller guarantees the keyboard.
+        unsafe {
             sys::wlr_seat_set_keyboard(seat.as_ptr(), raw);
             if !raw.is_null() {
-                // A grab that is held would otherwise keep the old one, or none.
                 crate::backend::resync_input_method_grab_keyboard(self, raw);
             }
         }
         self.check_keymap_of_held_keys();
+    }
+
+    /// If another keyboard has the same keymap, have this one have the very same. The
+    /// seat tells clients of a keymap whenever it goes from one to another, and it goes
+    /// by that. A client takes a while to read one.
+    ///
+    /// # Safety
+    ///
+    /// `keyboard` must be live.
+    pub(crate) unsafe fn share_keymap(&self, keyboard: NonNull<sys::wlr_keyboard>) {
+        // SAFETY: the caller's, and those that are watched are live. The string of a
+        // keymap is one that ends, or null.
+        unsafe {
+            let own = &*keyboard.as_ptr();
+            if own.keymap_string.is_null() {
+                return;
+            }
+            let text = CStr::from_ptr(own.keymap_string);
+            let same = {
+                let keyboards = self.inner.keyboards.borrow();
+                keyboards
+                    .iter()
+                    .filter(|it| it.watched && it.raw != keyboard)
+                    .map(|it| &*it.raw.as_ptr())
+                    .find(|it| {
+                        !it.keymap_string.is_null() && CStr::from_ptr(it.keymap_string) == text
+                    })
+                    .map(|it| it.keymap)
+            };
+            if let Some(same) = same.filter(|it| *it != own.keymap) {
+                sys::wlr_keyboard_set_keymap(keyboard.as_ptr(), same);
+            }
+        }
     }
 }
 

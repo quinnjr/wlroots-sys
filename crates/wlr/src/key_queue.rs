@@ -78,9 +78,11 @@ impl From<XwaylandSurfaceId> for KeyboardTarget {
     }
 }
 
-/// `struct wlr_keyboard_modifiers`.
+/// `struct wlr_keyboard_modifiers`, and whose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ModifierState {
+    /// The keyboard's address, as it may be gone by the time that this is sent on.
+    pub(crate) keyboard: usize,
     pub(crate) depressed: u32,
     pub(crate) latched: u32,
     pub(crate) locked: u32,
@@ -95,6 +97,7 @@ impl ModifierState {
         // SAFETY: the caller guarantees it.
         let raw = unsafe { &(*keyboard.as_ptr()).modifiers };
         Self {
+            keyboard: keyboard.as_ptr() as usize,
             depressed: raw.depressed,
             latched: raw.latched,
             locked: raw.locked,
@@ -113,7 +116,7 @@ impl ModifierState {
 }
 
 /// A key of one keyboard, by the keyboard's address.
-type Key = (usize, u32);
+pub(crate) type Key = (usize, u32);
 
 /// Keys that are down, each once, the oldest first.
 #[derive(Debug, Default)]
@@ -156,6 +159,8 @@ struct QueuedKey {
     key: Key,
     pressed: bool,
     time_msec: u32,
+    /// Those that it was typed with.
+    modifiers: ModifierState,
     /// A release whose press is not queued any more, or never was. It does not
     /// wait for its turn. Of any other the press is ahead of it in the queue.
     ahead: bool,
@@ -172,9 +177,11 @@ enum Entry {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Step {
     Key {
-        keycode: u32,
+        key: Key,
         pressed: bool,
         time_msec: u32,
+        /// Those that it was typed with, on the keyboard whose keymap it is to be read by.
+        modifiers: ModifierState,
         /// The handler took it. There is something to note, but nothing to send.
         consumed: bool,
     },
@@ -200,6 +207,11 @@ pub(crate) struct KeyQueue {
     /// Keys of virtual keyboards that were pressed, or let go for them, while the
     /// session was locked. Nobody is told of the release.
     refused: KeySet,
+    /// Keys that an input method sent on past its own grab, and that are down. Their
+    /// releases go the same way.
+    past_grab: KeySet,
+    /// The keyboard, of those that no client brought along, whose modifiers changed last.
+    modified: usize,
     /// What the modifiers were ahead of `entries`, if there are any.
     before: ModifierState,
     next: u64,
@@ -239,6 +251,7 @@ impl KeyQueue {
             key,
             pressed,
             time_msec,
+            modifiers,
             ahead: !pressed && !down,
             status: Status::Waiting,
         }));
@@ -292,9 +305,10 @@ impl KeyQueue {
         }
         let (name, pressed) = (key.key, key.pressed);
         let step = Step::Key {
-            keycode: name.1,
+            key: name,
             pressed,
             time_msec: key.time_msec,
+            modifiers: key.modifiers,
             consumed,
         };
         self.entries.remove(at);
@@ -338,11 +352,15 @@ impl KeyQueue {
             }
             Entry::Key(key) => match key.status {
                 Status::Passed { held } if !held || self.hold.is_none() => {
-                    press = key.pressed.then_some(key.key);
+                    if key.pressed {
+                        press = Some(key.key);
+                        self.before = key.modifiers;
+                    }
                     Step::Key {
-                        keycode: key.key.1,
+                        key: key.key,
                         pressed: key.pressed,
                         time_msec: key.time_msec,
+                        modifiers: key.modifiers,
                         consumed: false,
                     }
                 }
@@ -356,15 +374,15 @@ impl KeyQueue {
         Some(step)
     }
 
-    /// Forget what is queued, and return whether modifiers were among it. If
+    /// Forget what is queued, and return the last modifiers that were among it. If
     /// `keep_current`, the key that the handler is running for is not.
-    fn clear(&mut self, keep_current: bool) -> bool {
-        let mut modifiers = false;
+    fn clear(&mut self, keep_current: bool) -> Option<ModifierState> {
+        let mut modifiers = None;
         let mut kept = VecDeque::new();
         let mut current = None;
         for entry in std::mem::take(&mut self.entries) {
             match entry {
-                Entry::Modifiers(_) => modifiers = true,
+                Entry::Modifiers(last) => modifiers = Some(last),
                 Entry::Key(key) if key.ahead => kept.push_back(Entry::Key(key)),
                 Entry::Key(key)
                     if keep_current
@@ -606,8 +624,11 @@ impl Runtime {
             let queue = self.inner.key_queue.borrow();
             (earlier.is_some() && queue.entries.is_empty()).then_some(queue.before)
         };
-        if last.is_some_and(|last| Some(last) != self.current_modifiers()) {
-            self.catch_up_with_modifiers();
+        if let Some(last) = last {
+            let now = self.modifiers_since(last);
+            if let Some(now) = now.filter(|now| *now != last) {
+                self.forward_modifiers(now);
+            }
         }
         Some(presses)
     }
@@ -663,8 +684,8 @@ impl Runtime {
             let modifiers = queue.clear(keep_current);
             (presses - queue.presses(), modifiers)
         };
-        if modifiers {
-            self.catch_up_with_modifiers();
+        if let Some(now) = modifiers.and_then(|last| self.modifiers_since(last)) {
+            self.forward_modifiers(now);
         }
         presses
     }
@@ -693,6 +714,8 @@ impl Runtime {
         queue.withheld = KeySet::default();
         queue.down = KeySet::default();
         queue.refused = KeySet::default();
+        queue.past_grab = KeySet::default();
+        queue.modified = 0;
         queue.running = running;
     }
 
@@ -700,7 +723,10 @@ impl Runtime {
     pub(crate) fn forget_keys_of(&self, keyboard: NonNull<sys::wlr_keyboard>) {
         let gone = keyboard.as_ptr() as usize;
         // wlroots may have told the seat first.
-        let current = self.seat_keyboard().is_none_or(|kb| kb == keyboard);
+        // One of an input method goes with the focus of a text field, and nothing that is
+        // held was typed on it.
+        let current = self.seat_keyboard().is_none_or(|kb| kb == keyboard)
+            && !self.is_of_input_method(keyboard);
         let of_it = |entry: &Entry| matches!(entry, Entry::Key(key) if key.key.0 == gone);
         let ends = {
             let queue = self.inner.key_queue.borrow();
@@ -713,22 +739,80 @@ impl Runtime {
         queue.withheld.0.retain(|key| key.0 != gone);
         queue.down.0.retain(|key| key.0 != gone);
         queue.refused.0.retain(|key| key.0 != gone);
+        queue.past_grab.0.retain(|key| key.0 != gone);
+        if queue.modified == gone {
+            queue.modified = 0;
+        }
     }
 
     /// `keyboard` lets go of all of its keys, though it says so only later. Returns
-    /// which they are.
+    /// which they are, of those that the handler knows of.
     pub(crate) fn let_go_of_keys(&self, keyboard: NonNull<sys::wlr_keyboard>) -> Vec<u32> {
         let source = keyboard.as_ptr() as usize;
         let mut queue = self.inner.key_queue.borrow_mut();
         let queue = &mut *queue;
         let down = queue.down.0.iter().copied();
-        let of_it: Vec<Key> = down.filter(|key| key.0 == source).collect();
+        let mut of_it: Vec<Key> = down.filter(|key| key.0 == source).collect();
         for key in &of_it {
             queue.down.remove(*key);
             queue.withheld.remove(*key);
             queue.refused.insert(*key);
         }
+        of_it.retain(|key| !queue.past_grab.remove(*key));
         of_it.into_iter().map(|key| key.1).collect()
+    }
+
+    /// Whether this key is one that the input method sends on, and so goes to what has
+    /// the focus at once: to its grab it would only go again, and the handler was called
+    /// for it as it was typed. No hold keeps it back either, which only has what was
+    /// typed after this.
+    pub(crate) fn is_past_grab(
+        &self,
+        keyboard: NonNull<sys::wlr_keyboard>,
+        keycode: u32,
+        pressed: bool,
+        repeated: bool,
+    ) -> bool {
+        let key = (keyboard.as_ptr() as usize, keycode);
+        let sent_on =
+            pressed && !repeated && self.has_receiving_grab() && self.is_of_input_method(keyboard);
+        let past = &mut self.inner.key_queue.borrow_mut().past_grab;
+        if sent_on {
+            past.insert(key);
+        }
+        if pressed {
+            past.0.contains(&key)
+        } else {
+            past.remove(key)
+        }
+    }
+
+    /// The keyboard that gives a key on `keyboard` its meaning: that one, or another with
+    /// the same keymap if the modifiers on it are more recent. So a modifier on one of
+    /// the user's keyboards goes for the keys of the others. One that a client brought
+    /// along is on its own.
+    pub(crate) fn read_by(
+        &self,
+        keyboard: NonNull<sys::wlr_keyboard>,
+    ) -> NonNull<sys::wlr_keyboard> {
+        if self.is_virtual_keyboard(keyboard) {
+            return keyboard;
+        }
+        let modified = self.inner.key_queue.borrow().modified;
+        // SAFETY: both are live.
+        let same_keymap = |it: &NonNull<sys::wlr_keyboard>| unsafe {
+            (*it.as_ptr()).keymap == (*keyboard.as_ptr()).keymap
+        };
+        self.keyboard_at(modified)
+            .filter(same_keymap)
+            .unwrap_or(keyboard)
+    }
+
+    /// The modifiers of `keyboard` changed.
+    pub(crate) fn note_modifiers(&self, keyboard: NonNull<sys::wlr_keyboard>) {
+        if !self.is_virtual_keyboard(keyboard) {
+            self.inner.key_queue.borrow_mut().modified = keyboard.as_ptr() as usize;
+        }
     }
 
     /// Whether to go on with a key. `counts` tells whether its keyboard does now.
@@ -779,22 +863,21 @@ impl Runtime {
         }
     }
 
-    /// The seat's keyboard sent a key. Returns what the handler's answer is to be
-    /// given with.
+    /// A keyboard sent a key. Returns what the handler's answer is to be given with.
     ///
     /// # Safety
     ///
-    /// `current` must be live. `key` is by the keyboard that it came from.
+    /// `read_by` must be live. `key` is by the keyboard that it came from.
     pub(crate) unsafe fn queue_key(
         &self,
         key: Key,
-        current: NonNull<sys::wlr_keyboard>,
+        read_by: NonNull<sys::wlr_keyboard>,
         pressed: bool,
         time_msec: u32,
     ) -> Option<u64> {
         self.end_overdue_hold();
         // SAFETY: the caller guarantees it.
-        let modifiers = unsafe { ModifierState::of(current) };
+        let modifiers = unsafe { ModifierState::of(read_by) };
         let mut queue = self.inner.key_queue.borrow_mut();
         queue.push(key, pressed, time_msec, modifiers)
     }
@@ -816,7 +899,7 @@ impl Runtime {
         self.send_queued_keys();
     }
 
-    /// The modifiers of the seat's keyboard changed.
+    /// The modifiers changed.
     pub(crate) fn queue_modifiers(&self, modifiers: ModifierState) {
         let now = self.inner.key_queue.borrow_mut().push_modifiers(modifiers);
         if let Some(modifiers) = now {
@@ -841,12 +924,13 @@ impl Runtime {
                 crate::backend::forward_modifiers(self, modifiers);
             }
             Step::Key {
-                keycode,
+                key,
                 pressed,
                 time_msec,
+                modifiers,
                 consumed,
             } => {
-                crate::backend::forward_key(self, keycode, pressed, time_msec, consumed);
+                crate::backend::forward_key(self, key, pressed, time_msec, modifiers, consumed);
             }
         }
     }
@@ -857,8 +941,9 @@ impl Runtime {
 
     /// Whatever modifiers are sent to is another one than before.
     pub(crate) fn repeat_modifiers(&self) {
-        if let Some(modifiers) = self.current_modifiers() {
-            self.queue_modifiers(modifiers);
+        if let Some(keyboard) = self.typed_on() {
+            // SAFETY: a keyboard that is there is live.
+            self.queue_modifiers(unsafe { ModifierState::of(keyboard) });
         }
     }
 
@@ -867,16 +952,13 @@ impl Runtime {
         NonNull::new(unsafe { sys::wlr_seat_get_keyboard(self.seat_ptr()?.as_ptr()) })
     }
 
-    fn current_modifiers(&self) -> Option<ModifierState> {
-        // SAFETY: the seat's keyboard is live.
-        self.seat_keyboard()
-            .map(|keyboard| unsafe { ModifierState::of(keyboard) })
-    }
-
-    fn catch_up_with_modifiers(&self) {
-        if let Some(modifiers) = self.current_modifiers() {
-            self.forward_modifiers(modifiers);
-        }
+    /// What the modifiers are now, of the same keyboard if that is there still.
+    fn modifiers_since(&self, last: ModifierState) -> Option<ModifierState> {
+        let keyboard = self
+            .keyboard_at(last.keyboard)
+            .or_else(|| self.typed_on())?;
+        // SAFETY: a keyboard that is there is live.
+        Some(unsafe { ModifierState::of(keyboard) })
     }
 
     /// Give `surface` the keyboard focus of `seat` with `enter`, and tell it which
@@ -1034,7 +1116,7 @@ mod tests {
 
         fn tell(&mut self, step: Step, keyboard: usize) {
             let Step::Key {
-                keycode,
+                key: (_, keycode),
                 pressed,
                 consumed: false,
                 ..
