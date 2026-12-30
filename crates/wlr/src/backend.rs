@@ -7273,7 +7273,30 @@ pub(crate) unsafe fn resync_input_method_grab_keyboard(
     if let Some(grab) = key_receiving_grab(runtime) {
         // SAFETY: the caller guarantees the keyboard. The grab is live, as its
         // destroy listener takes it out first.
-        unsafe { sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb) };
+        unsafe { set_grab_keyboard(runtime, grab, NonNull::new_unchecked(kb)) };
+    }
+}
+
+/// Have `grab` read keys by `kb`, with the modifiers that a key on it is typed with.
+///
+/// # Safety
+///
+/// Both must be live.
+unsafe fn set_grab_keyboard(
+    runtime: &Runtime,
+    grab: NonNull<sys::wlr_input_method_keyboard_grab_v2>,
+    kb: NonNull<sys::wlr_keyboard>,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb.as_ptr());
+        // It has told of those on this one alone.
+        let modifiers = runtime.modifiers_of(kb);
+        if modifiers != ModifierState::of(kb) {
+            let mut modifiers = modifiers.to_raw();
+            let modifiers = &raw mut modifiers;
+            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(grab.as_ptr(), modifiers);
+        }
     }
 }
 
@@ -7345,7 +7368,7 @@ unsafe extern "C" fn on_input_method_grab_keyboard<S: Handlers>(
         if !runtime.is_session_locked()
             && let Some(kb) = runtime.typed_on()
         {
-            sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb.as_ptr());
+            set_grab_keyboard(runtime, grab, kb);
         }
         // Linked on the grab's own `destroy`. No `alive` backstop: the grab
         // cannot be freed by anything other than the `destroy` this listener
@@ -7408,7 +7431,7 @@ unsafe extern "C" fn on_input_method_grab_destroy<S: Handlers>(
         }
         // Whatever has the focus missed those that the grab was told of.
         match kb.and_then(|kb| runtime.keyboard_at(kb)) {
-            Some(kb) => runtime.queue_modifiers(ModifierState::of(kb)),
+            Some(kb) => runtime.queue_modifiers(runtime.modifiers_of(kb)),
             None => runtime.repeat_modifiers(),
         }
     }
@@ -9368,11 +9391,10 @@ unsafe extern "C" fn on_session_unlock<S: Handlers>(
         // Its modifiers were zeroed for the lock, and its keyboard may have
         // changed since.
         if let (Some(grab), Some(kb)) = (input_method_grab(runtime), runtime.typed_on()) {
-            sys::wlr_input_method_keyboard_grab_v2_set_keyboard(grab.as_ptr(), kb.as_ptr());
-            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(
-                grab.as_ptr(),
-                &raw mut (*kb.as_ptr()).modifiers,
-            );
+            set_grab_keyboard(runtime, grab, kb);
+            let mut modifiers = runtime.modifiers_of(kb).to_raw();
+            let modifiers = &raw mut modifiers;
+            sys::wlr_input_method_keyboard_grab_v2_send_modifiers(grab.as_ptr(), modifiers);
         }
 
         let deliver = (*session).deliver;
@@ -11528,6 +11550,30 @@ unsafe fn keysym_for_keycode(kb: *mut sys::wlr_keyboard, keycode: u32) -> u32 {
     }
 }
 
+/// Whether a key with this symbol is for the ones after it, and so leaves alone what is latched.
+fn is_modifier(keysym: u32) -> bool {
+    // Shift to Hyper, those of ISO 9995, Mode_switch and Num_Lock.
+    matches!(keysym, 0xffe1..=0xffee | 0xfe01..=0xfe13 | 0xff7e | 0xff7f)
+}
+
+/// What `wlr_keyboard_get_modifiers` would say if these were the modifiers of `kb`.
+///
+/// # Safety
+///
+/// `kb` must be live.
+pub(crate) unsafe fn modifier_mask(
+    kb: NonNull<sys::wlr_keyboard>,
+    modifiers: ModifierState,
+) -> u32 {
+    let down = modifiers.depressed | modifiers.latched | modifiers.locked;
+    // SAFETY: the caller's.
+    let indexes = unsafe { (*kb.as_ptr()).mod_indexes };
+    let bits = indexes.iter().enumerate();
+    let is_down = |index: u32| down.checked_shr(index).is_some_and(|rest| rest & 1 != 0);
+    bits.filter(|(_, index)| is_down(**index))
+        .fold(0, |mask, (bit, _)| mask | 1 << bit)
+}
+
 /// A client created a virtual keyboard. Attach its embedded `wlr_keyboard` to
 /// the seat exactly as a physical keyboard from the backend would be, so the
 /// seat gains keyboard capability and its enter/key events mint input serials
@@ -12055,6 +12101,7 @@ unsafe extern "C" fn on_new_input<S: Handlers>(
                     runtime.forget_virtual_keyboards_for_keyboard(kb_nn);
                     runtime.share_keymap(kb_nn);
                     runtime.record_keyboard(kb_nn);
+                    runtime.adopt_locks(kb_nn);
                     runtime.begin_keyboard(kb_nn);
                     keyboard = Some(kb_nn);
 
@@ -12393,6 +12440,9 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
         if let Some(entry) = removed {
             keep_capabilities_of(runtime, &entry);
             if let Some(kb) = entry.keyboard {
+                let modifiers = ModifierState::of(kb);
+                let held = modifiers.depressed | modifiers.latched != 0;
+                let held = held && !runtime.is_virtual_keyboard(kb);
                 runtime.forget_keys_of(kb);
                 runtime.forget_keyboard(kb);
                 // The virtual keyboard's destroy path: it dies with its
@@ -12404,6 +12454,9 @@ unsafe extern "C" fn on_input_destroy<S: Handlers>(
                 // wlroots only takes this one from the seat, which would leave
                 // it without a keyboard, and what is typed on others unheard.
                 runtime.settle_seat_keyboard();
+                if held {
+                    runtime.repeat_modifiers();
+                }
             }
             if let Some(p) = entry.pointer {
                 runtime.forget_pointer(p);
@@ -12505,7 +12558,7 @@ unsafe fn let_go_of_refused_input<S: Handlers>(session: *const Session<'_, S>) {
                 queued: None,
                 keycode,
                 keysym: keysym_for_keycode(kb.as_ptr(), keycode),
-                modifiers_raw: sys::wlr_keyboard_get_modifiers(kb.as_ptr()),
+                modifiers_raw: modifier_mask(kb, runtime.modifiers_of(kb)),
                 pressed: false,
                 time_msec: 0,
             };
@@ -12557,10 +12610,8 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
             }
             return;
         }
-        let kb = runtime.read_by(source);
-
-        let keysym = keysym_for_keycode(kb.as_ptr(), (*ev).keycode);
-        let modifiers_raw = sys::wlr_keyboard_get_modifiers(kb.as_ptr());
+        let keysym = keysym_for_keycode(source.as_ptr(), (*ev).keycode);
+        let modifiers_raw = modifier_mask(source, runtime.modifiers_of(source));
 
         // From here on it has its place in the order in which keys are sent on,
         // whenever the handler gets to answer: now, or if another one is running
@@ -12569,7 +12620,7 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
         let queued = if repeated {
             None
         } else {
-            runtime.queue_key(key, kb, pressed, (*ev).time_msec)
+            runtime.queue_key(key, source, pressed, (*ev).time_msec)
         };
         let deliver = (*session).deliver;
         (*session).dispatcher.emit(
@@ -12584,6 +12635,9 @@ unsafe extern "C" fn on_key<S: Handlers>(l: *mut sys::wl_listener, data: *mut st
             },
             deliver,
         );
+        if pressed && !is_modifier(keysym) {
+            runtime.spend_latches(source);
+        }
     }
 }
 
@@ -12613,7 +12667,8 @@ unsafe fn read_keys_by(
             Some(grab) => (*grab.as_ptr()).keyboard,
             None => sys::wlr_seat_get_keyboard(seat.as_ptr()),
         };
-        if current == kb.as_ptr() {
+        // The user's keyboards with the same keymap are as one, and it knows the modifiers.
+        if runtime.alike(kb).iter().any(|it| it.as_ptr() == current) {
             return false;
         }
         let is_later = ModifierState::of(kb) != modifiers;
@@ -12716,6 +12771,7 @@ unsafe extern "C" fn on_keymap<S: Handlers>(l: *mut sys::wl_listener, data: *mut
         if let Some(kb) = NonNull::new(data.cast::<sys::wlr_keyboard>()) {
             // This can be called again in here, for the same keymap.
             runtime.share_keymap(kb);
+            runtime.adopt_locks(kb);
             // A virtual keyboard can be typed on from its first one on.
             if runtime.note_keymap(kb) {
                 runtime.begin_keyboard(kb);
@@ -12744,11 +12800,19 @@ unsafe extern "C" fn on_modifiers<S: Handlers>(
             return;
         };
         let runtime = (*session).runtime;
-        runtime.note_modifiers(source);
-        let modifiers = ModifierState::of(source);
+        if runtime.is_sharing_locks() {
+            // It is told of those of the other one.
+            return;
+        }
+        runtime.share_locks(source);
+        let modifiers = runtime.modifiers_of(source);
         if runtime.has_receiving_grab() && runtime.is_of_input_method(source) {
             // Those of the keys that are past it too, for which nothing waits.
+            runtime.note_handed_back(source);
             forward_modifiers(runtime, modifiers);
+        } else if runtime.hands_keys_back(source) && runtime.seat_keyboard() != Some(source) {
+            // The grab is gone, and what is typed now comes from the user's keyboards, with
+            // their modifiers. This is late.
         } else {
             runtime.queue_modifiers(modifiers);
         }

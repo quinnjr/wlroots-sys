@@ -21,6 +21,7 @@ use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use crate::key_queue::ModifierState;
 use crate::runtime::{VirtualKeyboardEntry, VirtualPointerEntry};
 use crate::security_context::{SecurityContext, client_of, credentials};
 use crate::{Runtime, VirtualKeyboardId, VirtualPointerId, sys};
@@ -376,6 +377,48 @@ impl Runtime {
         }
     }
 
+    /// Whether this is a keyboard that an input method has sent keys or modifiers on with, past
+    /// its grab. That is so also once the grab or the input method is gone.
+    pub(crate) fn hands_keys_back(&self, keyboard: NonNull<sys::wlr_keyboard>) -> bool {
+        self.is_virtual_keyboard(keyboard)
+            && self.if_virtual_keyboard(keyboard, |it| it.hands_back.get())
+    }
+
+    pub(crate) fn note_handed_back(&self, keyboard: NonNull<sys::wlr_keyboard>) {
+        self.if_virtual_keyboard(keyboard, |it| !it.hands_back.replace(true));
+    }
+
+    /// `keyboard`, and the user's other ones if it is one of them and they have the same keymap.
+    /// One that a client brought along is on its own.
+    pub(crate) fn alike(
+        &self,
+        keyboard: NonNull<sys::wlr_keyboard>,
+    ) -> Vec<NonNull<sys::wlr_keyboard>> {
+        let mut all = vec![keyboard];
+        if self.is_virtual_keyboard(keyboard) {
+            return all;
+        }
+        // SAFETY: the caller has a live one, and those that are watched are live.
+        let keymap_of = |it: NonNull<sys::wlr_keyboard>| unsafe { (*it.as_ptr()).keymap };
+        let keymap = keymap_of(keyboard);
+        if !keymap.is_null() {
+            let keyboards = self.inner.keyboards.borrow();
+            let others = keyboards.iter().filter(|it| it.watched).map(|it| it.raw);
+            all.extend(others.filter(|it| {
+                *it != keyboard && keymap_of(*it) == keymap && !self.is_virtual_keyboard(*it)
+            }));
+        }
+        all
+    }
+
+    /// The user's own keyboard: the seat's, or the last if that is one that a client brought
+    /// along.
+    pub(crate) fn own_keyboard(&self) -> Option<NonNull<sys::wlr_keyboard>> {
+        let is_own = |it: &NonNull<_>| !self.is_virtual_keyboard(*it);
+        let current = self.seat_keyboard().filter(is_own);
+        current.or_else(|| self.last_keyboard(|it| is_own(&it)))
+    }
+
     /// The keyboard at that address, if it is there and counts.
     pub(crate) fn keyboard_at(&self, address: usize) -> Option<NonNull<sys::wlr_keyboard>> {
         self.last_keyboard(|it| it.as_ptr() as usize == address)
@@ -457,7 +500,13 @@ impl Runtime {
         // SAFETY: the seat is live, and the caller guarantees the keyboard.
         unsafe {
             sys::wlr_seat_set_keyboard(seat.as_ptr(), raw);
-            if !raw.is_null() {
+            if let Some(keyboard) = keyboard {
+                // It has told of those on this one alone.
+                let modifiers = self.modifiers_of(keyboard);
+                if modifiers != ModifierState::of(keyboard) {
+                    let modifiers = modifiers.to_raw();
+                    sys::wlr_seat_keyboard_notify_modifiers(seat.as_ptr(), &raw const modifiers);
+                }
                 crate::backend::resync_input_method_grab_keyboard(self, raw);
             }
         }

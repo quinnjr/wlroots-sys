@@ -51,7 +51,12 @@ const LONG: Duration = Duration::from_secs(20);
 const A: u32 = 30;
 const B: u32 = 48;
 const C: u32 = 46;
+const CTRL: u32 = 29;
 const SHIFT: u32 = 42;
+const CAPS_LOCK: u32 = 58;
+const NUM_LOCK: u32 = 69;
+/// It goes to the next of the two layouts.
+const MENU: u32 = 127;
 
 /// One that no real keyboard has.
 const KEYMAP: &str = r#"xkb_keymap {
@@ -98,7 +103,11 @@ impl App {
     }
 
     fn unplug(&mut self) {
-        let keyboard = self.keyboards.pop().expect("one");
+        self.unplug_at(self.keyboards.len() - 1);
+    }
+
+    fn unplug_at(&mut self, keyboard: usize) {
+        let keyboard = self.keyboards.remove(keyboard);
         // SAFETY: `plug_in` made it, and nothing has it after this.
         unsafe {
             sys::wlr_keyboard_finish(keyboard);
@@ -119,6 +128,23 @@ impl App {
         };
         // SAFETY: it is live.
         unsafe { sys::wlr_keyboard_notify_key(self.keyboards[keyboard], &raw mut event) };
+    }
+
+    /// Change the modifiers of a keyboard as they are, by themselves.
+    fn set_modifiers(&mut self, keyboard: usize, latched: u32) {
+        let keyboard = self.keyboards[keyboard];
+        // SAFETY: it is live.
+        unsafe { sys::wlr_keyboard_notify_modifiers(keyboard, 0, latched, 0, 0) };
+    }
+
+    /// What is locked on each keyboard, the layout, and the lights.
+    fn locks(&self) -> Vec<(u32, u32, u32)> {
+        let keyboards = self.keyboards.iter();
+        // SAFETY: they are live.
+        let keyboards = keyboards.map(|it| unsafe { &**it });
+        keyboards
+            .map(|it| (it.modifiers.locked, it.modifiers.group, it.leds))
+            .collect()
     }
 
     fn focus(&self, window: usize) {
@@ -197,6 +223,8 @@ struct Engine {
     down: BTreeSet<u32>,
     /// Keys that it could do nothing with.
     lost: usize,
+    /// It takes back its modifiers in the end.
+    is_tidy: bool,
     /// It is slow, and has not sent these on yet.
     is_slow: bool,
     late: Vec<(u32, u32)>,
@@ -254,6 +282,11 @@ impl Engine {
             for keycode in std::mem::take(&mut self.down) {
                 self.send(keycode, 0);
             }
+            if self.is_tidy
+                && let Some(keyboard) = &self.keyboard
+            {
+                keyboard.modifiers(0, 0, 0, 0);
+            }
             if !self.keeps_keyboard
                 && let Some(keyboard) = self.keyboard.take()
             {
@@ -286,7 +319,7 @@ fn send_keymap(keyboard: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, keymap:
 }
 
 /// What a client was told, in short: `+30` and `-30` for a key, `^1` for the
-/// modifiers, `focus [30]` and `leave` for the focus, `real`, `theirs` and `none` for
+/// modifiers that are held, `^0 locked 2 layout 1` if there are any others, `focus [30]` and `leave` for the focus, `real`, `theirs` and `none` for
 /// a keymap, each time, and `field written` for what an input method wrote.
 #[derive(Default)]
 struct Log {
@@ -321,8 +354,13 @@ impl Log {
     }
 
     /// Only when they are others.
-    fn modifiers(&mut self, depressed: u32) {
-        let line = format!("^{depressed}");
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, layout: u32) {
+        let mut line = format!("^{depressed}");
+        for (name, value) in [("latched", latched), ("locked", locked), ("layout", layout)] {
+            if value != 0 {
+                line += &format!(" {name} {value}");
+            }
+        }
         if self.modifiers.as_ref() != Some(&line) {
             self.lines.push(line.clone());
             self.modifiers = Some(line);
@@ -503,8 +541,27 @@ impl Stage {
     }
 
     fn tap(&mut self, keycode: u32) {
-        self.key(keycode, true);
-        self.key(keycode, false);
+        self.tap_on(0, keycode);
+    }
+
+    fn tap_on(&mut self, keyboard: usize, keycode: u32) {
+        self.key_of(keyboard, keycode, true);
+        self.key_of(keyboard, keycode, false);
+    }
+
+    /// The modifiers that the window has a key on `keyboard` with.
+    fn typed_with(&mut self, keyboard: usize) -> String {
+        self.told();
+        let mut had = self.window.log.modifiers.clone().expect("some");
+        self.key_of(keyboard, A, true);
+        let told = self.told();
+        let before = told.split(|line| line == "+30").next().expect("one");
+        assert_ne!(before.len(), told.len(), "no key: {told:?}");
+        if let Some(line) = before.iter().rfind(|line| line.starts_with('^')) {
+            had.clone_from(line);
+        }
+        self.key_of(keyboard, A, false);
+        had
     }
 
     fn heard(&mut self) -> Vec<String> {
@@ -553,6 +610,11 @@ fn run<T: Send + 'static>(
 fn with_stage(body: impl FnOnce(&mut Stage) + Send + 'static) {
     let _serial = common::headless_guard();
     common::headless_env();
+    // SAFETY: as in `headless_env`; the guard is held.
+    unsafe {
+        std::env::set_var("XKB_DEFAULT_LAYOUT", "us,de");
+        std::env::set_var("XKB_DEFAULT_OPTIONS", "grp:menu_toggle");
+    }
     let dir = common::isolated_runtime_dir();
     let display = Display::new().expect("display");
     let backend = Backend::autocreate(&display.event_loop()).expect("backend");
@@ -980,6 +1042,246 @@ fn a_modifier_on_one_keyboard_goes_for_the_others() {
     });
 }
 
+/// What is locked on one keyboard is so on all, and the layout is that of all, whichever has the
+/// next key and whatever is typed on the others. That is so for one that is plugged in later, and
+/// when the one it was locked on goes.
+// Mutation checks: do not share the locks; give a new keyboard none; have the modifiers of the one
+// that changed last be all there are.
+#[test]
+fn what_is_locked_on_one_keyboard_is_on_all() {
+    for (key, locked, layout, lights) in [
+        (NUM_LOCK, " locked 16", 0, 1),
+        (CAPS_LOCK, " locked 2", 0, 2),
+        (MENU, " layout 1", 1, 0),
+    ] {
+        for (first, second) in [(0, 1), (1, 0)] {
+            with_stage(move |stage| {
+                stage.run(App::plug_in);
+                stage.tap_on(first, key);
+                let is_locked = format!("^0{locked}");
+                for in_field in [false, true] {
+                    if in_field {
+                        stage.enter_field();
+                    }
+                    for other in [second, first] {
+                        stage.tap_on(other, SHIFT);
+                        assert_eq!(stage.typed_with(first), is_locked);
+                        assert_eq!(stage.typed_with(second), is_locked);
+                    }
+                }
+                let locks = stage.run(|app| app.locks());
+                assert_eq!(locks[0], locks[1]);
+                assert_eq!((locks[0].1, locks[0].2), (layout, lights));
+
+                // At the lock screen, where nobody else hears of it.
+                let mut locker = Client::connect(&stage.path);
+                let lock = locker.lock();
+                stage.tap_on(second, SHIFT);
+                assert_eq!(stage.run(|app| app.locks()), locks);
+                stage.run(App::plug_in);
+                assert_eq!(stage.run(|app| app.locks()), [locks[0]; 3]);
+                lock.unlock_and_destroy();
+                locker.sync();
+                stage.settle();
+                assert_eq!(stage.typed_with(2), is_locked);
+
+                stage.run(App::unplug);
+                stage.run(App::unplug);
+                assert_eq!(stage.typed_with(0), is_locked);
+                stage.run(App::plug_in);
+                assert_eq!(stage.typed_with(1), is_locked);
+                // It ends on another one than it began.
+                stage.tap_on(1, key);
+                assert_eq!(stage.typed_with(0), "^0");
+                assert_eq!(stage.typed_with(1), "^0");
+                assert_eq!(stage.run(|app| app.locks()), [(0, 0, 0); 2]);
+            });
+        }
+    }
+}
+
+/// What is held on one keyboard is held for all, until it is let go of there or that keyboard is
+/// gone.
+// Mutation checks: take what is held on the one that changed last for all there is; say nothing
+// as the keyboard goes; leave out the others as the seat gets a new keyboard.
+#[test]
+fn what_is_held_on_one_keyboard_is_held_for_all() {
+    for (first, second) in [(0, 1), (1, 0)] {
+        with_stage(move |stage| {
+            stage.run(App::plug_in);
+            for in_field in [false, true] {
+                if in_field {
+                    stage.enter_field();
+                }
+                stage.key_of(first, SHIFT, true);
+                stage.tap_on(second, CTRL);
+                stage.heard();
+                assert_eq!(stage.typed_with(first), "^1");
+                assert_eq!(stage.typed_with(second), "^1");
+                assert_eq!(stage.heard(), ["^+30", "^-30", "^+30", "^-30"]);
+                stage.key_of(second, SHIFT, true);
+                stage.key_of(first, SHIFT, false);
+                assert_eq!(stage.typed_with(first), "^1", "of the other one");
+                stage.key_of(second, SHIFT, false);
+                assert_eq!(stage.typed_with(first), "^0");
+            }
+            // One comes, and one goes with it held.
+            stage.window.leave_field();
+            stage.settle();
+            stage.key_of(first, SHIFT, true);
+            stage.run(App::plug_in);
+            stage.settle();
+            assert_eq!(stage.window.log.modifiers.as_deref(), Some("^1"));
+            assert_eq!(stage.typed_with(2), "^1");
+            stage.key_of(first, SHIFT, false);
+            for goes in [2, 0] {
+                stage.key_of(goes, SHIFT, true);
+                assert_eq!(stage.typed_with(1), "^1");
+                stage.run(move |app| app.unplug_at(goes));
+                stage.settle();
+                assert_eq!(stage.window.log.modifiers.as_deref(), Some("^0"));
+            }
+            stage.run(App::plug_in);
+
+            // At the lock screen.
+            let mut locker = Client::connect(&stage.path);
+            let lock = locker.lock();
+            stage.heard();
+            stage.key_of(first, SHIFT, true);
+            stage.tap_on(second, CTRL);
+            stage.tap_on(second, A);
+            stage.tap_on(first, B);
+            let all = ["+42", "^+29", "^-29", "^+30", "^-30", "^+48", "^-48"];
+            assert_eq!(stage.heard(), all);
+            lock.unlock_and_destroy();
+            locker.sync();
+            stage.settle();
+            assert_eq!(stage.window.log.modifiers.as_deref(), Some("^1"));
+        });
+    }
+}
+
+/// A modifier that is latched is for the next key, and for one alone, whichever keyboard has it.
+// Mutation check: leave it to the keyboard that it is on.
+#[test]
+fn what_is_latched_is_for_one_key_of_any_keyboard() {
+    with_stage(|stage| {
+        stage.run(App::plug_in);
+        stage.run(|app| app.set_modifiers(0, 1));
+        stage.told();
+        stage.tap_on(1, CTRL);
+        assert_eq!(stage.window.log.modifiers.as_deref(), Some("^0 latched 1"));
+        assert_eq!(stage.typed_with(1), "^0 latched 1");
+        assert_eq!(stage.window.log.modifiers.as_deref(), Some("^0"));
+        assert_eq!(stage.typed_with(1), "^0");
+        assert_eq!(stage.typed_with(0), "^0");
+    });
+}
+
+/// A window that gets the focus is told of every key that is down, whichever keyboard it is on.
+// Mutation check: tell of the seat's keyboard alone.
+#[test]
+fn keys_that_are_down_on_all_keyboards_go_with_the_focus() {
+    with_stage(|stage| {
+        stage.run(App::plug_in);
+        let mut other = Client::connect(&stage.path);
+        other.open_window();
+        for (keyboard, key) in [(0, A), (1, B), (0, C), (1, C)] {
+            stage.key_of(keyboard, key, true);
+        }
+        stage.run(|app| app.focus(1));
+        let mut told = other.told();
+        told.retain(|line| line.starts_with("focus"));
+        // By the keyboard, the seat's first.
+        assert_eq!(told, ["focus [48, 46, 30]"]);
+    });
+}
+
+/// A keyboard that a client brought along has its own modifiers, and changes nothing about those
+/// of the user, nor about the state that the compositor is told of.
+// Mutation checks: have it be like the others; tell of the seat's keyboard.
+#[test]
+fn a_clients_keyboard_has_its_own_locks() {
+    with_stage(|stage| {
+        let mut typist = Client::connect(&stage.path);
+        let keyboard = typist.keyboard();
+        stage.tap(CAPS_LOCK);
+        stage.key(SHIFT, true);
+        keyboard.0.modifiers(4, 0, 16, 0);
+        keyboard.tap(A);
+        typist.sync();
+        stage.settle();
+        assert_eq!(
+            stage.window.log.modifiers.as_deref(),
+            Some("^4 locked 16"),
+            "its own"
+        );
+        let is_shift = |app: &mut App| {
+            let state = app.runtime.keyboard_state().expect("a keyboard");
+            state.modifiers.shift() && !state.modifiers.ctrl()
+        };
+        assert!(stage.run(is_shift));
+        assert_eq!(stage.typed_with(0), "^1 locked 2");
+        assert_eq!(stage.run(|app| app.locks()), [(2, 0, 2)]);
+
+        // Also with the keymap of the user's.
+        stage.enter_field();
+        let keymap = stage.engine.log.engine.keymap.clone().expect("a keymap");
+        stage.window.leave_field();
+        stage.settle();
+        send_keymap(&keyboard.0, &keymap);
+        keyboard.0.modifiers(4, 0, 16, 0);
+        keyboard.0.key(1, C, 1);
+        typist.sync();
+        stage.settle();
+        let its_own = Some("^4 locked 16");
+        assert_eq!(stage.window.log.modifiers.as_deref(), its_own);
+        assert!(stage.run(is_shift));
+        assert_eq!(stage.typed_with(0), "^1 locked 2");
+        assert_eq!(stage.run(|app| app.locks()), [(2, 0, 2)]);
+    });
+}
+
+/// The input method takes back its modifiers after it let go of the keyboard, while the user still
+/// has one down.
+// Mutation check: send them on.
+#[test]
+fn late_modifiers_of_an_input_method_do_not_count() {
+    with_stage(|stage| {
+        let qh = stage.engine.queue.handle();
+        let engine = &mut stage.engine.log.engine;
+        (engine.is_tidy, engine.keeps_keyboard) = (true, true);
+        engine.make_keyboard(&stage.engine.seat, &qh);
+        stage.enter_field();
+        stage.key(CTRL, true);
+        stage.window.leave_field();
+        stage.settle();
+        assert_eq!(stage.window.log.modifiers.as_deref(), Some("^4"));
+        assert_eq!(stage.typed_with(0), "^4");
+        stage.key(CTRL, false);
+        assert_eq!(stage.window.log.modifiers.as_deref(), Some("^0"));
+    });
+}
+
+/// Nothing that is held was typed with the keyboard of an input method.
+// Mutation check: go by what is an input method's now.
+#[test]
+fn a_hold_goes_on_as_an_input_method_dies() {
+    with_stage(|stage| {
+        stage.enter_field();
+        stage.tap(A);
+        stage.forget();
+        stage.run(|app| app.runtime.hold_keys(LONG).expect("a hold"));
+        stage.tap(B);
+        stage.engine = Client::connect(&stage.path);
+        stage.settle();
+        assert_eq!(stage.told(), [""; 0]);
+        let sent = stage.run(|app| app.runtime.send_held_keys(app.windows[0]));
+        assert_eq!(sent, Some(1));
+        assert_eq!(stage.told(), ["+48", "-48"]);
+    });
+}
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Log {
     fn event(
         _: &mut Self,
@@ -1018,7 +1320,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Log {
             wl_keyboard::Event::Key { key, state, .. } => {
                 log.key(key, state == WEnum::Value(wl_keyboard::KeyState::Pressed));
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => log.modifiers(mods_depressed),
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => log.modifiers(mods_depressed, mods_latched, mods_locked, group),
             _ => {}
         }
     }
@@ -1075,7 +1383,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                 group,
                 ..
             } => {
-                log.modifiers(mods_depressed);
+                log.modifiers(mods_depressed, mods_latched, mods_locked, group);
                 if let Some(keyboard) = log.engine.keyboard.as_ref().filter(|_| log.engine.is_ready)
                 {
                     keyboard.modifiers(mods_depressed, mods_latched, mods_locked, group);
