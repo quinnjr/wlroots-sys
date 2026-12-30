@@ -561,6 +561,25 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
+## 0.20.46 — input methods that hand keys back
+
+### Fixed
+
+- With fcitx5 running, almost no key got to a text field. Such an input method grabs the keyboard, and sends on what it does not use with a virtual keyboard of its own. Those keys and modifiers go to what has the focus now. They used to go to the grab again, so the program got the releases only, and a password field nothing at all.
+- An input method that makes its virtual keyboard before it grabs was told that there is no keymap, and could not read a key. A virtual keyboard becomes the seat's once it has a keymap, not as it is made, and the one of the input method not before it sends a key.
+- The user's keyboards with the same keymap are as one. A modifier that is held or latched on one counts for keys on the others, and what is locked (Caps Lock, Num Lock) and the layout are the same on all, with their lights, also on one that is plugged in later. Only the modifiers of the keyboard that was attached last were sent on and were in `KeyEvent::modifiers`. Virtual keyboards have their own.
+- A window that got the focus was told only of the keys that were down on one of the keyboards.
+- A key is read by the keymap of the keyboard that it was typed on. `KeyEvent::keysym` and the client went by that of the keyboard that was attached last, so what a program typed with a keymap of its own came out wrong after another one was attached.
+
+### Changed behaviour
+
+- `SeatHandler::key` is not called for what an input method sends on past its grab, as it was called when the user typed it. It is still called for virtual keyboards of other clients.
+- After an unlock the seat keeps the keyboard that it has, until a key comes from another one. It went back to the last that was attached.
+- `Runtime::keyboard_state` and `pending_keyboard_state` are of the user's own keyboard, if there is one. They were of a virtual keyboard if that was attached last.
+- A client is told of a keymap when what is typed next is by another one. Keyboards with the same keymap count as one.
+
+No public signatures changed.
+
 ## 0.20.45 — sliders and menus with the button held
 
 ### Fixed

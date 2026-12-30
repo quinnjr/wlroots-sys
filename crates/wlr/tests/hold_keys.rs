@@ -1,8 +1,9 @@
 //! Which keys a client is told of, and when: with [`wlr::Runtime::hold_keys`], and
 //! for keys that come while a handler runs.
 //!
-//! The client is a real one. It has a window, a menu, and the virtual keyboards
-//! that it types on, and logs what its `wl_keyboard` says.
+//! The client is a real one. It has a window and a menu, and logs what its
+//! `wl_keyboard` says. The virtual keyboards that are typed on are another one's: the
+//! keys of an input method's own do not go to its grab.
 
 mod common;
 
@@ -207,7 +208,34 @@ impl Log {
     }
 }
 
+/// The one that types.
+struct Typist {
+    queue: EventQueue<Log>,
+    log: Log,
+    seat: wl_seat::WlSeat,
+    manager: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+}
+
+impl Typist {
+    fn new(stream: UnixStream) -> Self {
+        let connection = Connection::from_socket(stream).expect("connection");
+        let (globals, queue) = registry_queue_init::<Log>(&connection).expect("globals");
+        let qh = queue.handle();
+        Self {
+            seat: globals.bind(&qh, 1..=5, ()).expect("wl_seat"),
+            manager: globals.bind(&qh, 1..=1, ()).expect("virtual keyboards"),
+            queue,
+            log: Log::default(),
+        }
+    }
+
+    fn sync(&mut self) {
+        self.queue.roundtrip(&mut self.log).expect("roundtrip");
+    }
+}
+
 struct Client {
+    typist: Typist,
     queue: EventQueue<Log>,
     globals: GlobalList,
     compositor: wl_compositor::WlCompositor,
@@ -225,12 +253,13 @@ struct Client {
 }
 
 impl Client {
-    fn new(stream: UnixStream, commands: Sender<Command>, wake: UnixStream) -> Self {
+    fn new([stream, typist]: [UnixStream; 2], commands: Sender<Command>, wake: UnixStream) -> Self {
         let connection = Connection::from_socket(stream).expect("connection");
         let (globals, queue) = registry_queue_init::<Log>(&connection).expect("globals");
         let qh = queue.handle();
         let seat = globals.bind(&qh, 1..=5, ()).expect("wl_seat");
         let mut client = Self {
+            typist: Typist::new(typist),
             compositor: globals.bind(&qh, 1..=4, ()).expect("compositor"),
             shell: globals.bind(&qh, 1..=1, ()).expect("xdg"),
             window: None,
@@ -284,12 +313,15 @@ impl Client {
         client
     }
 
+    /// Have all that was typed until now arrive, and then what the client asked for.
     fn sync(&mut self) {
+        self.typist.sync();
         self.queue.roundtrip(&mut self.log).expect("roundtrip");
     }
 
     /// Open a popup of the window, which grabs.
     fn open_popup(&mut self) {
+        self.sync();
         let qh = self.queue.handle();
         let positioner = self.shell.create_positioner(&qh, ());
         positioner.set_size(64, 64);
@@ -313,15 +345,18 @@ impl Client {
 
     /// Bind an input method that grabs the keyboard, until it is deactivated.
     fn add_input_method(&mut self) {
+        self.sync();
         let qh = self.queue.handle();
         let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 =
             self.globals.bind(&qh, 1..=1, ()).expect("input methods");
         let input_method = manager.get_input_method(&self.seat, &qh, ());
         self.log.grab = Some(input_method.grab_keyboard(&qh, ()));
         self.input_method = Some(input_method);
+        self.sync();
     }
 
     fn grab_again(&mut self) {
+        self.sync();
         let input_method = self.input_method.as_ref().expect("an input method");
         self.log.grab = Some(input_method.grab_keyboard(&self.queue.handle(), ()));
         self.told();
@@ -335,6 +370,7 @@ impl Client {
         field.commit();
         field.enable();
         field.commit();
+        self.sync();
     }
 
     /// Have a text field in the window, which has the focus.
@@ -363,10 +399,9 @@ impl Client {
 
     /// Add a keyboard, which becomes the seat's.
     fn add_keyboard(&mut self) {
-        let qh = self.queue.handle();
-        let manager: zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 =
-            self.globals.bind(&qh, 1..=1, ()).expect("manager");
-        let keyboard = manager.create_virtual_keyboard(&self.seat, &qh, ());
+        let qh = self.typist.queue.handle();
+        let manager = &self.typist.manager;
+        let keyboard = manager.create_virtual_keyboard(&self.typist.seat, &qh, ());
         self.keyboards.push(keyboard);
         self.keymap(self.keyboards.len() - 1, false);
         self.sync();
@@ -463,13 +498,13 @@ fn with_client(body: impl FnOnce(&mut Client) + Send + 'static) {
     assert_eq!(runtime.hold_keys(LONG), None, "no run");
     let socket = display.add_socket_auto().expect("socket");
     let path = dir.join(socket);
-    let stream = common::connect_socket(&path);
+    let streams = [(); 2].map(|()| common::connect_socket(&path));
     let (commands, receiver) = channel();
     let (wake, woken) = UnixStream::pair().expect("a pair of sockets");
     let fd = woken.try_clone().expect("clone");
     runtime.add_fd(fd.into(), Interest::READABLE);
     let thread = ClientThread::spawn(&path, move || {
-        let mut client = Client::new(stream, commands, wake);
+        let mut client = Client::new(streams, commands, wake);
         body(&mut client);
     });
     let mut app = App {

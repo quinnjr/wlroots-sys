@@ -969,7 +969,8 @@ fn a_program_can_type_again_after_the_unlock() {
         assert_eq!(stage.heard(), ["unlock?", "unlocked"]);
         let told = window.told();
         assert!(told.contains(&"window []".into()), "{told:?}");
-        assert_eq!(window.log.keymap, Some("theirs"), "{told:?}");
+        // The seat keeps the keyboard that it has, until another one is typed on.
+        assert_eq!(window.log.keymap, Some("real"), "{told:?}");
         keyboard.release(A);
         keyboard.release(C);
         typist.sync();
@@ -981,7 +982,9 @@ fn a_program_can_type_again_after_the_unlock() {
         typist.sync();
         let all = ["+30", "-30", "+48", "-48", "+46", "-46"];
         assert_eq!(stage.heard(), all);
-        assert_eq!(window.told(), all);
+        let told = window.told();
+        assert_eq!(told[0], "theirs");
+        assert_eq!(told[1..], all);
     });
 }
 

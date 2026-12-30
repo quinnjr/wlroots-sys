@@ -1438,6 +1438,9 @@ pub trait SeatHandler {
     /// whatever you return, as `wl_keyboard` has no such thing. Up to 0.20.42 it
     /// was.
     ///
+    /// Not called for what an input method that has grabbed the keyboard sends on with
+    /// a virtual keyboard of its own: it was called for the key as the user typed it.
+    ///
     /// # A key that comes while another handler runs
     ///
     /// Events are queued behind a handler that is already running (see
