@@ -561,7 +561,7 @@ pre-map commit listener that calls the new
 `Runtime::schedule_frame_all(&self) -> usize` so XWayland's handshake frame
 callback is answered. Bounded to the handshake commits; never busy-loops.
 
-## Unreleased — input methods that hand keys back
+## 0.20.46 — input methods that hand keys back
 
 ### Fixed
 
