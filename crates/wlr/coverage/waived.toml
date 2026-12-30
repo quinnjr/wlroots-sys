@@ -1010,12 +1010,6 @@ reason    = "not-yet"
 note      = "Keyboard depth, tablet, and the input-method/text-input pair."
 milestone = "M8"
 
-[[waived]]
-symbol    = "wlr_keyboard_notify_modifiers"
-reason    = "not-yet"
-note      = "Keyboard depth, tablet, and the input-method/text-input pair."
-milestone = "M8"
-
 
 
 [[waived]]

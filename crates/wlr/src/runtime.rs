@@ -294,9 +294,10 @@ pub(crate) struct InputMethodEntry {
     /// destroy) sound too: the grab is still alive then, so the listener is
     /// unlinked while its owner stands.
     pub(crate) keyboard_grab_destroy: Option<crate::backend::Registration>,
-    /// The keys `keyboard_grab` was sent the press of, and no release yet.
-    /// Only those are released for it; the others are the seat's.
-    pub(crate) grab_keys: Vec<u32>,
+    /// The keys `keyboard_grab` was sent the press of, and no release yet, each by
+    /// the keyboard that it is on. Only those are released for it; the others are the
+    /// seat's.
+    pub(crate) grab_keys: Vec<crate::key_queue::Key>,
     pub(crate) _listeners: Vec<crate::backend::Registration>,
 }
 
@@ -871,6 +872,10 @@ pub(crate) struct KeyboardEntry {
 /// run's input entry) is reachable — never the virtual keyboard itself.
 pub(crate) struct VirtualKeyboardEntry {
     pub(crate) keyboard: NonNull<sys::wlr_keyboard>,
+    /// Whether it got a keymap, which it does not have at first.
+    pub(crate) has_keymap: std::cell::Cell<bool>,
+    /// See [`Runtime::hands_keys_back`].
+    pub(crate) hands_back: std::cell::Cell<bool>,
     pub(crate) source: crate::virtual_input::VirtualSource,
 }
 
@@ -9533,15 +9538,16 @@ impl Runtime {
     /// tracked (no device announced, or every keyboard unplugged). The
     /// committed half of the pending/committed pair — never feed the staged
     /// half to a committed-only path, the types make that a compile error.
-    /// Copied out of the seat's active keyboard when a seat exists, otherwise
-    /// the first tracked keyboard, matching `on_key`'s own `wlr_seat_get_keyboard`
-    /// resolution; `None` mirrors the IME state readers' miss shape.
+    /// It is one of the user's own keyboards if there is one, the one that was typed on last or
+    /// one with the same keymap, and not one that a client brought along. The modifiers are those
+    /// that a key on it is typed with. `None` mirrors the IME state readers' miss shape.
     pub fn keyboard_state(&self) -> Option<KeyboardState> {
         let kb = self.keyboard_raw()?;
         // SAFETY: `keyboard_raw` returned a live keyboard; reading its fields is a
         // borrowed read of wlroots-owned memory, never freed by this crate.
-        let kb_ref = unsafe { &*kb.as_ptr() };
-        Some(KeyboardState::from_raw(kb_ref))
+        let mut state = KeyboardState::from_raw(unsafe { &*kb.as_ptr() });
+        state.modifiers = self.modifiers_on(kb);
+        Some(state)
     }
 
     /// The staged keyboard state, or `None` when no keyboard is tracked.
@@ -9553,8 +9559,15 @@ impl Runtime {
     pub fn pending_keyboard_state(&self) -> Option<PendingKeyboardState> {
         let kb = self.keyboard_raw()?;
         // SAFETY: as for `keyboard_state`.
-        let kb_ref = unsafe { &*kb.as_ptr() };
-        Some(PendingKeyboardState::from_raw(kb_ref))
+        let mut state = PendingKeyboardState::from_raw(unsafe { &*kb.as_ptr() });
+        state.modifiers = self.modifiers_on(kb);
+        Some(state)
+    }
+
+    fn modifiers_on(&self, kb: NonNull<sys::wlr_keyboard>) -> crate::seat::Modifiers {
+        // SAFETY: `keyboard_raw` returned a live keyboard.
+        let mask = unsafe { crate::backend::modifier_mask(kb, self.modifiers_of(kb)) };
+        crate::seat::Modifiers::from_mask(mask)
     }
 
     /// The `wlr_keyboard` behind a tracked [`KeyboardGroupId`], or `None` for
@@ -9604,17 +9617,13 @@ impl Runtime {
         self.inner.keyboard_groups.borrow().len()
     }
 
-    /// Resolve the live keyboard for snapshots: the seat's active keyboard when
-    /// a seat exists (the same `wlr_seat_get_keyboard` `on_key` funnels through),
-    /// otherwise the first device in [`RuntimeInner::keyboards`].
+    /// Resolve the live keyboard for snapshots: the user's own if there is one, or the seat's
+    /// when a seat exists, otherwise the first device in [`RuntimeInner::keyboards`].
     fn keyboard_raw(&self) -> Option<NonNull<sys::wlr_keyboard>> {
-        if let Some(seat) = self.seat_ptr() {
-            // SAFETY: `seat` is live per `seat_ptr`; `wlr_seat_get_keyboard` returns a
-            // borrowed `wlr_keyboard` or null, which this crate never frees.
-            let kb = unsafe { sys::wlr_seat_get_keyboard(seat.as_ptr()) };
-            if let Some(kb) = NonNull::new(kb) {
-                return Some(kb);
-            }
+        if self.seat_ptr().is_some()
+            && let Some(kb) = self.own_keyboard().or_else(|| self.seat_keyboard())
+        {
+            return Some(kb);
         }
         // Copy the entry out, drop the borrow before return — no borrow crosses FFI.
         let keyboards = self.inner.keyboards.borrow();
@@ -12696,10 +12705,15 @@ impl Runtime {
         let source = unsafe {
             crate::virtual_input::VirtualSource::of(self, (*vk.as_ptr()).resource, device)
         };
-        self.inner
-            .virtual_keyboards
-            .borrow_mut()
-            .insert(key, VirtualKeyboardEntry { keyboard, source });
+        self.inner.virtual_keyboards.borrow_mut().insert(
+            key,
+            VirtualKeyboardEntry {
+                keyboard,
+                has_keymap: std::cell::Cell::new(false),
+                hands_back: std::cell::Cell::new(false),
+                source,
+            },
+        );
         id
     }
 
@@ -12756,6 +12770,15 @@ impl Runtime {
         // own contract for this lookup, which is what `try_virtual_keyboard`
         // requires.
         unsafe { self.try_virtual_keyboard(vk) }
+    }
+
+    /// `kb` got a keymap. Returns whether it is a virtual keyboard's first.
+    pub(crate) fn note_keymap(&self, kb: NonNull<sys::wlr_keyboard>) -> bool {
+        let entries = self.inner.virtual_keyboards.borrow();
+        entries
+            .values()
+            .find(|entry| entry.keyboard == kb)
+            .is_some_and(|entry| !entry.has_keymap.replace(true))
     }
 
     /// Forget every virtual keyboard whose embedded keyboard is `kb`, called
@@ -17978,7 +18001,7 @@ mod tests {
         impl crate::LoopHandler for App {
             fn should_stop(&mut self) -> bool {
                 if let Some(entry) = self.0.inner.input_method.borrow_mut().as_mut() {
-                    entry.grab_keys = vec![30];
+                    entry.grab_keys = vec![(0, 30)];
                     entry.focused_text_input = Some(1);
                 }
                 false
