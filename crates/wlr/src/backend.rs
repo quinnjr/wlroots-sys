@@ -11565,7 +11565,8 @@ pub(crate) unsafe fn modifier_mask(
     kb: NonNull<sys::wlr_keyboard>,
     modifiers: ModifierState,
 ) -> u32 {
-    let down = modifiers.depressed | modifiers.latched | modifiers.locked;
+    // Not what is locked: a shortcut is the same with a lock on.
+    let down = modifiers.depressed | modifiers.latched;
     // SAFETY: the caller's.
     let indexes = unsafe { (*kb.as_ptr()).mod_indexes };
     let bits = indexes.iter().enumerate();

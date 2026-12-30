@@ -131,10 +131,10 @@ impl App {
     }
 
     /// Change the modifiers of a keyboard as they are, by themselves.
-    fn set_modifiers(&mut self, keyboard: usize, latched: u32) {
+    fn set_modifiers(&mut self, keyboard: usize, latched: u32, locked: u32) {
         let keyboard = self.keyboards[keyboard];
         // SAFETY: it is live.
-        unsafe { sys::wlr_keyboard_notify_modifiers(keyboard, 0, latched, 0, 0) };
+        unsafe { sys::wlr_keyboard_notify_modifiers(keyboard, 0, latched, locked, 0) };
     }
 
     /// What is locked on each keyboard, the layout, and the lights.
@@ -1161,6 +1161,30 @@ fn what_is_held_on_one_keyboard_is_held_for_all() {
     }
 }
 
+/// With Shift locked, as `caps:shiftlock` does, the client writes in capitals, and a shortcut is
+/// the same as ever.
+// Mutation check: count what is locked.
+#[test]
+fn a_locked_modifier_is_not_one_of_a_shortcut() {
+    with_stage(|stage| {
+        stage.run(App::plug_in);
+        stage.run(|app| app.set_modifiers(0, 0, 1));
+        stage.told();
+        for keyboard in [0, 1] {
+            assert_eq!(stage.typed_with(keyboard), "^0 locked 1");
+            assert_eq!(stage.heard(), ["+30", "-30"]);
+        }
+        let state = stage.run(|app| app.runtime.keyboard_state().expect("a keyboard"));
+        assert!(!state.modifiers.shift());
+        stage.key_of(1, SHIFT, true);
+        stage.heard();
+        assert_eq!(stage.typed_with(0), "^1 locked 1");
+        assert_eq!(stage.heard(), ["^+30", "^-30"]);
+        let state = stage.run(|app| app.runtime.keyboard_state().expect("a keyboard"));
+        assert!(state.modifiers.shift());
+    });
+}
+
 /// The same bit may be another modifier there, and the second layout another one.
 // Mutation check: have all of the user's keyboards be alike.
 #[test]
@@ -1189,7 +1213,7 @@ fn a_keyboard_with_another_keymap_has_its_own_modifiers() {
 fn what_is_latched_is_for_one_key_of_any_keyboard() {
     with_stage(|stage| {
         stage.run(App::plug_in);
-        stage.run(|app| app.set_modifiers(0, 1));
+        stage.run(|app| app.set_modifiers(0, 1, 0));
         stage.told();
         stage.tap_on(1, CTRL);
         assert_eq!(stage.window.log.modifiers.as_deref(), Some("^0 latched 1"));
