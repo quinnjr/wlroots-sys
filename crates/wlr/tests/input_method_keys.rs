@@ -1161,6 +1161,28 @@ fn what_is_held_on_one_keyboard_is_held_for_all() {
     }
 }
 
+/// The same bit may be another modifier there, and the second layout another one.
+// Mutation check: have all of the user's keyboards be alike.
+#[test]
+fn a_keyboard_with_another_keymap_has_its_own_modifiers() {
+    with_stage(|stage| {
+        stage.run(|app| {
+            // SAFETY: the thread that has the guard, which is the one that reads it.
+            unsafe { std::env::set_var("XKB_DEFAULT_LAYOUT", "fr") };
+            app.plug_in();
+        });
+        stage.tap(CAPS_LOCK);
+        stage.tap(MENU);
+        stage.key(SHIFT, true);
+        assert_eq!(stage.typed_with(1), "^0");
+        assert_eq!(stage.typed_with(0), "^1 locked 2 layout 1");
+        stage.tap_on(1, NUM_LOCK);
+        assert_eq!(stage.typed_with(1), "^0 locked 16");
+        assert_eq!(stage.typed_with(0), "^1 locked 2 layout 1");
+        assert_eq!(stage.run(|app| app.locks()), [(2, 1, 2), (16, 0, 1)]);
+    });
+}
+
 /// A modifier that is latched is for the next key, and for one alone, whichever keyboard has it.
 // Mutation check: leave it to the keyboard that it is on.
 #[test]
